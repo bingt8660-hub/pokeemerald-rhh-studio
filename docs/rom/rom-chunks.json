@@ -1,0 +1,18 @@
+{
+  "totalGzBytes": 17547554,
+  "rawRomBytes": 33554432,
+  "chunks": [
+    {
+      "file": "pokeemerald-rhh.gz.part0",
+      "bytes": 5849185
+    },
+    {
+      "file": "pokeemerald-rhh.gz.part1",
+      "bytes": 5849185
+    },
+    {
+      "file": "pokeemerald-rhh.gz.part2",
+      "bytes": 5849184
+    }
+  ]
+}

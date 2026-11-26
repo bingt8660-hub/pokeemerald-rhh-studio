@@ -1,0 +1,2219 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  Brush,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  FolderOpen,
+  Gamepad2,
+  Grid,
+  Hand,
+  Layers,
+  Map as MapIcon,
+  MapPin,
+  PackagePlus,
+  PaintBucket,
+  Pipette,
+  Plus,
+  Redo2,
+  RotateCcw,
+  Search,
+  Sliders,
+  Square,
+  Trash2,
+  Undo2,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { EmulatorModal } from './components/EmulatorModal';
+import { TileImportModal } from './components/TileImportModal';
+import {
+  exportDecompMapZip,
+  npcBitmapToCanvas,
+  packBlock,
+  renderMetatileAtlas,
+  unpackBlock,
+} from './rom/canvasRenderer';
+import {
+  applySnapshotToMap,
+  cloneDecodedTileset,
+  createMapSnapshot,
+  RhhRomEngine,
+} from './rom/rhhRomEngine';
+import {
+  clearWorkingRomCache,
+  fetchBuiltInRhhRom,
+  fetchManifest,
+  loadWorkingRomFromCache,
+  saveWorkingRomToCache,
+} from './rom/romStorage';
+import type { MultiTileStamp } from './rom/tileImporter';
+import type {
+  EditableMapState,
+  MapHistorySnapshot,
+  RhhManifest,
+} from './rom/types';
+
+type EditLayer = 'metatile' | 'collision' | 'events' | 'header';
+type MapTool = 'brush' | 'bucket' | 'rect' | 'picker' | 'pan';
+
+interface MapHistoryQueues {
+  undo: MapHistorySnapshot[];
+  redo: MapHistorySnapshot[];
+}
+
+const MAX_UNDO_STEPS = 60;
+
+export function App() {
+  const [manifest, setManifest] = useState<RhhManifest | null>(null);
+  const [engine, setEngine] = useState<RhhRomEngine | null>(null);
+  const [romSourceLabel, setRomSourceLabel] = useState<string>('');
+
+  const [bootPhase, setBootPhase] = useState<string>('正在初始化引擎配置...');
+  const [bootPct, setBootPct] = useState<number>(0);
+  const [isDownloadingRom, setIsDownloadingRom] = useState<boolean>(false);
+  const [bootError, setBootError] = useState<string>('');
+
+  // Map Working States & Per-Map Undo/Redo History
+  const [activeMap, setActiveMap] = useState<EditableMapState | null>(null);
+  const modifiedMapsRef = useRef<Map<string, EditableMapState>>(new Map());
+  const dirtyMapKeysRef = useRef<Set<string>>(new Set());
+  const historyMapRef = useRef<Map<string, MapHistoryQueues>>(new Map());
+  const [historyUi, setHistoryUi] = useState<{
+    undoCount: number;
+    redoCount: number;
+    lastUndoDesc: string;
+    dirtyKeys: string[];
+  }>({ undoCount: 0, redoCount: 0, lastUndoDesc: '', dirtyKeys: [] });
+
+  // UI & Tool State
+  const [layer, setLayer] = useState<EditLayer>('metatile');
+  const [tool, setTool] = useState<MapTool>('brush');
+  const [zoom, setZoom] = useState<number>(2);
+  const [showGrid, setShowGrid] = useState<boolean>(true);
+  const [mapSearch, setMapSearch] = useState<string>('');
+  const [mobileMapDrawerOpen, setMobileMapDrawerOpen] = useState<boolean>(false);
+  const [mobileSheetCollapsed, setMobileSheetCollapsed] = useState<boolean>(false);
+
+  // Active Stamp & Collision Brush
+  const [stamp, setStamp] = useState<MultiTileStamp>({
+    width: 1,
+    height: 1,
+    metatileIds: [1],
+  });
+  const [palSelRect, setPalSelRect] = useState<{ x0: number; y0: number; x1: number; y1: number }>({
+    x0: 1,
+    y0: 0,
+    x1: 1,
+    y1: 0,
+  });
+  const [selectedCollision, setSelectedCollision] = useState<number>(0);
+  const [selectedElevation, setSelectedElevation] = useState<number>(3);
+  const [hoverCell, setHoverCell] = useState<{ x: number; y: number } | null>(null);
+
+  // Selected Event State
+  const [selectedEvent, setSelectedEvent] = useState<{
+    kind: 'npc' | 'warp' | 'coord' | 'bg';
+    index: number;
+  } | null>(null);
+
+  // Modals & Toast
+  const [showImportModal, setShowImportModal] = useState<boolean>(false);
+  const [emulatorRomBytes, setEmulatorRomBytes] = useState<Uint8Array | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Refs for Canvas & Atomic Gesture Handling
+  const mapCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const palCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const borderCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const strokeSnapRef = useRef<MapHistorySnapshot | null>(null);
+  const strokeMutatedRef = useRef<boolean>(false);
+  const isDrawingRef = useRef<boolean>(false);
+  const rectStartRef = useRef<{ x: number; y: number } | null>(null);
+  const lastPaintedCellRef = useRef<{ x: number; y: number } | null>(null);
+  const panStartRef = useRef<{
+    clientX: number;
+    clientY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+  const palDragStartRef = useRef<{ cx: number; cy: number } | null>(null);
+
+  // Resize inputs
+  const [resizeW, setResizeW] = useState<number>(20);
+  const [resizeH, setResizeH] = useState<number>(20);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const getHistoryQueues = (mapKey: string): MapHistoryQueues => {
+    let q = historyMapRef.current.get(mapKey);
+    if (!q) {
+      q = { undo: [], redo: [] };
+      historyMapRef.current.set(mapKey, q);
+    }
+    return q;
+  };
+
+  const syncHistoryUi = useCallback((mapKey: string) => {
+    const q = getHistoryQueues(mapKey);
+    setHistoryUi({
+      undoCount: q.undo.length,
+      redoCount: q.redo.length,
+      lastUndoDesc: q.undo.length > 0 ? q.undo[q.undo.length - 1].description : '',
+      dirtyKeys: Array.from(dirtyMapKeysRef.current),
+    });
+  }, []);
+
+  // 1. Initial Manifest + Cached ROM Check
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const mf = await fetchManifest();
+        if (!mounted) return;
+        setManifest(mf);
+
+        const cached = await loadWorkingRomFromCache();
+        if (!mounted) return;
+        if (cached) {
+          const eng = new RhhRomEngine(cached.bytes, mf);
+          setEngine(eng);
+          setRomSourceLabel(cached.sourceLabel);
+          const initialMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
+          modifiedMapsRef.current.set(initialMap.key, initialMap);
+          setActiveMap(initialMap);
+          setResizeW(initialMap.width);
+          setResizeH(initialMap.height);
+          syncHistoryUi(initialMap.key);
+        } else {
+          setBootPhase('准备就绪');
+        }
+      } catch (err: any) {
+        if (mounted) setBootError(err?.message || String(err));
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, [syncHistoryUi]);
+
+  const mountRomBuffer = useCallback(
+    async (bytes: Uint8Array, label: string, persistCache = true) => {
+      if (!manifest) return;
+      const eng = new RhhRomEngine(bytes, manifest);
+      modifiedMapsRef.current.clear();
+      dirtyMapKeysRef.current.clear();
+      historyMapRef.current.clear();
+      setEngine(eng);
+      setRomSourceLabel(label);
+
+      const startMap = eng.readMap(0, 9); // LittlerootTown
+      modifiedMapsRef.current.set(startMap.key, startMap);
+      setActiveMap(startMap);
+      setResizeW(startMap.width);
+      setResizeH(startMap.height);
+      setSelectedEvent(null);
+      syncHistoryUi(startMap.key);
+
+      if (persistCache) {
+        await saveWorkingRomToCache(eng.rom, label);
+      }
+      notify(`成功读取 ROM：${label} (${eng.getRomHeaderInfo().code})，共 518 张地图已就绪！`);
+    },
+    [manifest, notify, syncHistoryUi]
+  );
+
+  const handleLoadBuiltInRom = async () => {
+    if (!manifest || isDownloadingRom) return;
+    try {
+      setBootError('');
+      setIsDownloadingRom(true);
+      const romBytes = await fetchBuiltInRhhRom((phase, pct) => {
+        setBootPhase(phase);
+        setBootPct(pct);
+      });
+      await mountRomBuffer(romBytes, 'pokeemerald-expansion (RHH 内置原版)', true);
+    } catch (err: any) {
+      setBootError(err?.message || String(err));
+    } finally {
+      setIsDownloadingRom(false);
+    }
+  };
+
+  const handleLocalRomFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !manifest) return;
+    try {
+      setBootError('');
+      const buf = new Uint8Array(await file.arrayBuffer());
+      await mountRomBuffer(buf, file.name, true);
+    } catch (err: any) {
+      setBootError(err?.message || String(err));
+      notify(`读取 ROM 失败: ${err?.message || String(err)}`);
+    }
+  };
+
+  // Switch Map preserving edits & Undo history per map
+  const selectMap = useCallback(
+    (group: number, num: number) => {
+      if (!engine) return;
+      const key = `${group}:${num}`;
+      let next = modifiedMapsRef.current.get(key);
+      if (!next) {
+        next = engine.readMap(group, num);
+        modifiedMapsRef.current.set(key, next);
+      }
+      setActiveMap(next);
+      setResizeW(next.width);
+      setResizeH(next.height);
+      setSelectedEvent(null);
+      setMobileMapDrawerOpen(false);
+      syncHistoryUi(key);
+    },
+    [engine, syncHistoryUi]
+  );
+
+  // ==================== HISTORY (UNDO / REDO) ====================
+  const pushSnapshotToUndo = useCallback(
+    (mapKey: string, snap: MapHistorySnapshot) => {
+      const q = getHistoryQueues(mapKey);
+      q.undo.push(snap);
+      if (q.undo.length > MAX_UNDO_STEPS) q.undo.shift();
+      q.redo = [];
+      dirtyMapKeysRef.current.add(mapKey);
+      syncHistoryUi(mapKey);
+    },
+    [syncHistoryUi]
+  );
+
+  const applyAtomicMutation = useCallback(
+    (
+      description: string,
+      mutator: (draft: EditableMapState) => void,
+      newStamp?: MultiTileStamp,
+      recommendedCollision?: number
+    ) => {
+      if (!activeMap) return;
+      const before = createMapSnapshot(activeMap, description);
+      const draft: EditableMapState = {
+        ...activeMap,
+        blockdata: new Uint16Array(activeMap.blockdata),
+        border: new Uint16Array(activeMap.border),
+        secondaryTileset: cloneDecodedTileset(activeMap.secondaryTileset),
+        objectEvents: activeMap.objectEvents.map((x) => ({ ...x })),
+        warps: activeMap.warps.map((x) => ({ ...x })),
+        coordEvents: activeMap.coordEvents.map((x) => ({ ...x })),
+        bgEvents: activeMap.bgEvents.map((x) => ({ ...x })),
+        connections: activeMap.connections.map((x) => ({ ...x })),
+      };
+      mutator(draft);
+      pushSnapshotToUndo(activeMap.key, before);
+      modifiedMapsRef.current.set(draft.key, draft);
+      setActiveMap(draft);
+      setResizeW(draft.width);
+      setResizeH(draft.height);
+
+      if (newStamp) {
+        setStamp(newStamp);
+        const firstId = newStamp.metatileIds[0] || 0;
+        const x0 = firstId % 8;
+        const y0 = Math.floor(firstId / 8);
+        setPalSelRect({
+          x0,
+          y0,
+          x1: Math.min(7, x0 + newStamp.width - 1),
+          y1: y0 + newStamp.height - 1,
+        });
+        setLayer('metatile');
+        setTool('brush');
+      }
+      if (typeof recommendedCollision === 'number') {
+        setSelectedCollision(recommendedCollision);
+      }
+    },
+    [activeMap, pushSnapshotToUndo]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (!activeMap) return;
+    const q = getHistoryQueues(activeMap.key);
+    if (q.undo.length === 0) return;
+    const snap = q.undo.pop()!;
+    q.redo.push(createMapSnapshot(activeMap, snap.description));
+    const restored = applySnapshotToMap(activeMap, snap);
+    dirtyMapKeysRef.current.add(restored.key);
+    modifiedMapsRef.current.set(restored.key, restored);
+    setActiveMap(restored);
+    setResizeW(restored.width);
+    setResizeH(restored.height);
+    syncHistoryUi(restored.key);
+    notify(`已撤销：${snap.description}`);
+  }, [activeMap, notify, syncHistoryUi]);
+
+  const handleRedo = useCallback(() => {
+    if (!activeMap) return;
+    const q = getHistoryQueues(activeMap.key);
+    if (q.redo.length === 0) return;
+    const snap = q.redo.pop()!;
+    q.undo.push(createMapSnapshot(activeMap, snap.description));
+    const restored = applySnapshotToMap(activeMap, snap);
+    dirtyMapKeysRef.current.add(restored.key);
+    modifiedMapsRef.current.set(restored.key, restored);
+    setActiveMap(restored);
+    setResizeW(restored.width);
+    setResizeH(restored.height);
+    syncHistoryUi(restored.key);
+    notify(`已重做：${snap.description}`);
+  }, [activeMap, notify, syncHistoryUi]);
+
+  // Keyboard shortcuts: Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (showImportModal || emulatorRomBytes) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo, showImportModal, emulatorRomBytes]);
+
+  // ==================== REBUILD ATLAS & RENDER PALETTE / BORDER / MAP ====================
+  const primaryTileset = activeMap?.primaryTileset ?? null;
+  const secondaryTileset = activeMap?.secondaryTileset ?? null;
+  const atlasInfo = useMemo(() => {
+    if (!primaryTileset || !secondaryTileset) return null;
+    return renderMetatileAtlas(primaryTileset, secondaryTileset);
+  }, [primaryTileset, secondaryTileset]);
+
+  // Render Palette Canvas & Border Preview
+  useEffect(() => {
+    const palCanvas = palCanvasRef.current;
+    if (!palCanvas || !atlasInfo || !activeMap) return;
+
+    const scale = 2; // 8 * 32 = 256px
+    palCanvas.width = atlasInfo.canvas.width * scale;
+    palCanvas.height = atlasInfo.canvas.height * scale;
+    const ctx = palCanvas.getContext('2d')!;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(atlasInfo.canvas, 0, 0, palCanvas.width, palCanvas.height);
+
+    // Draw divider line between Primary (0..511) and Secondary (512+)
+    const secStartY = Math.floor(atlasInfo.numPrimary / 8) * 32;
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.75)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, secStartY);
+    ctx.lineTo(palCanvas.width, secStartY);
+    ctx.stroke();
+
+    // Highlight active stamp selection box
+    const minX = Math.min(palSelRect.x0, palSelRect.x1);
+    const maxX = Math.max(palSelRect.x0, palSelRect.x1);
+    const minY = Math.min(palSelRect.y0, palSelRect.y1);
+    const maxY = Math.max(palSelRect.y0, palSelRect.y1);
+    ctx.strokeStyle = '#29e39a';
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(
+      minX * 32 + 1,
+      minY * 32 + 1,
+      (maxX - minX + 1) * 32 - 2,
+      (maxY - minY + 1) * 32 - 2
+    );
+
+    // Render 2x2 Border Canvas if mounted
+    const bCanvas = borderCanvasRef.current;
+    if (bCanvas) {
+      const bw = activeMap.borderWidth || 2;
+      const bh = activeMap.borderHeight || 2;
+      bCanvas.width = bw * 32;
+      bCanvas.height = bh * 32;
+      const bCtx = bCanvas.getContext('2d')!;
+      bCtx.imageSmoothingEnabled = false;
+      for (let by = 0; by < bh; by++) {
+        for (let bx = 0; bx < bw; bx++) {
+          const mId = activeMap.border[by * bw + bx] & 0x03ff;
+          bCtx.drawImage(
+            atlasInfo.canvas,
+            (mId % 8) * 16,
+            Math.floor(mId / 8) * 16,
+            16,
+            16,
+            bx * 32,
+            by * 32,
+            32,
+            32
+          );
+        }
+      }
+    }
+  }, [activeMap, atlasInfo, palSelRect, layer, mobileSheetCollapsed]);
+
+  // Render Main Map Canvas (including Real ROM NPC Sprites & Stamp Ghost!)
+  useEffect(() => {
+    const canvas = mapCanvasRef.current;
+    if (!canvas || !atlasInfo || !activeMap || !engine) return;
+
+    const w = activeMap.width;
+    const h = activeMap.height;
+    const tilePx = 16 * zoom;
+    canvas.width = w * tilePx;
+    canvas.height = h * tilePx;
+
+    const ctx = canvas.getContext('2d')!;
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = '#070b0a';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // 1. Draw Map Metatiles & Collision Overlay
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const word = activeMap.blockdata[y * w + x] || 0;
+        const u = unpackBlock(word);
+        const ax = (u.metatileId % 8) * 16;
+        const ay = Math.floor(u.metatileId / 8) * 16;
+        ctx.drawImage(atlasInfo.canvas, ax, ay, 16, 16, x * tilePx, y * tilePx, tilePx, tilePx);
+
+        if (layer === 'collision') {
+          ctx.fillStyle =
+            u.collision === 0 ? 'rgba(34, 197, 126, 0.25)' : 'rgba(239, 68, 68, 0.56)';
+          ctx.fillRect(x * tilePx, y * tilePx, tilePx, tilePx);
+          if (zoom >= 2) {
+            ctx.fillStyle = '#fff';
+            ctx.font = `600 ${Math.max(9, zoom * 5)}px JetBrains Mono, monospace`;
+            ctx.fillText(String(u.elevation), x * tilePx + 3, y * tilePx + tilePx - 3);
+          }
+        }
+      }
+    }
+
+    // 2. Grid Overlay
+    if (showGrid) {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.13)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let x = 0; x <= w; x++) {
+        ctx.moveTo(x * tilePx + 0.5, 0);
+        ctx.lineTo(x * tilePx + 0.5, canvas.height);
+      }
+      for (let y = 0; y <= h; y++) {
+        ctx.moveTo(0, y * tilePx + 0.5);
+        ctx.lineTo(canvas.width, y * tilePx + 0.5);
+      }
+      ctx.stroke();
+    }
+
+    // 3. Real GBA Sprites & Event Markers
+    const showEventsFull = layer === 'events';
+    if (showEventsFull || zoom >= 2) {
+      ctx.save();
+      ctx.globalAlpha = showEventsFull ? 0.96 : 0.78;
+
+      // Warps
+      activeMap.warps.forEach((wp, idx) => {
+        const isSel = selectedEvent?.kind === 'warp' && selectedEvent.index === idx;
+        ctx.fillStyle = 'rgba(217, 119, 6, 0.85)';
+        ctx.fillRect(wp.x * tilePx + 2, wp.y * tilePx + 2, tilePx - 4, tilePx - 4);
+        ctx.strokeStyle = isSel ? '#ffffff' : '#fbbf24';
+        ctx.lineWidth = isSel ? 2.5 : 1;
+        ctx.strokeRect(wp.x * tilePx + 2, wp.y * tilePx + 2, tilePx - 4, tilePx - 4);
+        ctx.fillStyle = '#fff';
+        ctx.font = `700 ${Math.max(9, zoom * 5)}px JetBrains Mono, monospace`;
+        ctx.fillText('W', wp.x * tilePx + tilePx * 0.34, wp.y * tilePx + tilePx * 0.68);
+      });
+
+      // Coord Triggers
+      activeMap.coordEvents.forEach((ce, idx) => {
+        const isSel = selectedEvent?.kind === 'coord' && selectedEvent.index === idx;
+        ctx.fillStyle = 'rgba(22, 163, 74, 0.82)';
+        ctx.fillRect(ce.x * tilePx + 2, ce.y * tilePx + 2, tilePx - 4, tilePx - 4);
+        if (isSel) {
+          ctx.strokeStyle = '#fff';
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(ce.x * tilePx + 2, ce.y * tilePx + 2, tilePx - 4, tilePx - 4);
+        }
+        ctx.fillStyle = '#fff';
+        ctx.font = `700 ${Math.max(9, zoom * 5)}px JetBrains Mono, monospace`;
+        ctx.fillText('T', ce.x * tilePx + tilePx * 0.35, ce.y * tilePx + tilePx * 0.68);
+      });
+
+      // BG Signs / Hidden Items
+      activeMap.bgEvents.forEach((bg, idx) => {
+        const isSel = selectedEvent?.kind === 'bg' && selectedEvent.index === idx;
+        ctx.fillStyle = 'rgba(14, 165, 233, 0.82)';
+        ctx.fillRect(bg.x * tilePx + 2, bg.y * tilePx + 2, tilePx - 4, tilePx - 4);
+        if (isSel) {
+          ctx.strokeStyle = '#fff';
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(bg.x * tilePx + 2, bg.y * tilePx + 2, tilePx - 4, tilePx - 4);
+        }
+        ctx.fillStyle = '#fff';
+        ctx.font = `700 ${Math.max(9, zoom * 5)}px JetBrains Mono, monospace`;
+        ctx.fillText('S', bg.x * tilePx + tilePx * 0.35, bg.y * tilePx + tilePx * 0.68);
+      });
+
+      // Real Pixel-Accurate NPC Overworld Sprites!
+      activeMap.objectEvents.forEach((ev, idx) => {
+        const isSel = selectedEvent?.kind === 'npc' && selectedEvent.index === idx;
+        let bmp = engine.decodeNpcSprite(ev.graphicsId, ev.movementType);
+        // Fallback preview for dynamic variable sprites (e.g. Rival VAR_0)
+        if (!bmp && ev.graphicsId >= 240) {
+          bmp = engine.decodeNpcSprite(0, ev.movementType);
+        }
+        if (bmp) {
+          const spCanvas = npcBitmapToCanvas(bmp);
+          const drawW = bmp.width * zoom;
+          const drawH = bmp.height * zoom;
+          // Anchor bottom-center of sprite to bottom-center of the 16x16 map tile!
+          const dx = ev.x * tilePx + (tilePx - drawW) / 2;
+          const dy = ev.y * tilePx + tilePx - drawH;
+          ctx.drawImage(spCanvas, dx, dy, drawW, drawH);
+        } else {
+          ctx.fillStyle = 'rgba(220, 38, 38, 0.85)';
+          ctx.fillRect(ev.x * tilePx + 2, ev.y * tilePx + 2, tilePx - 4, tilePx - 4);
+        }
+
+        if (isSel || showEventsFull) {
+          ctx.strokeStyle = isSel ? '#29e39a' : 'rgba(255, 255, 255, 0.55)';
+          ctx.lineWidth = isSel ? 2.5 : 1;
+          ctx.strokeRect(ev.x * tilePx + 1, ev.y * tilePx + 1, tilePx - 2, tilePx - 2);
+        }
+      });
+
+      ctx.restore();
+    }
+
+    // 4. Stamp Ghost Preview on Hover
+    if (hoverCell && layer === 'metatile' && (tool === 'brush' || tool === 'rect')) {
+      ctx.save();
+      ctx.globalAlpha = 0.65;
+      for (let sy = 0; sy < stamp.height; sy++) {
+        for (let sx = 0; sx < stamp.width; sx++) {
+          const tx = hoverCell.x + sx;
+          const ty = hoverCell.y + sy;
+          if (tx >= w || ty >= h) continue;
+          const mId = stamp.metatileIds[sy * stamp.width + sx] ?? stamp.metatileIds[0] ?? 0;
+          ctx.drawImage(
+            atlasInfo.canvas,
+            (mId % 8) * 16,
+            Math.floor(mId / 8) * 16,
+            16,
+            16,
+            tx * tilePx,
+            ty * tilePx,
+            tilePx,
+            tilePx
+          );
+        }
+      }
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = '#29e39a';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(
+        hoverCell.x * tilePx + 1,
+        hoverCell.y * tilePx + 1,
+        Math.min(stamp.width, w - hoverCell.x) * tilePx - 2,
+        Math.min(stamp.height, h - hoverCell.y) * tilePx - 2
+      );
+      ctx.restore();
+    } else if (hoverCell) {
+      ctx.strokeStyle = '#29e39a';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(hoverCell.x * tilePx + 1, hoverCell.y * tilePx + 1, tilePx - 2, tilePx - 2);
+    }
+  }, [activeMap, atlasInfo, engine, zoom, showGrid, layer, tool, stamp, selectedEvent, hoverCell]);
+
+  // ==================== MAP CANVAS POINTER / TOUCH INTERACTION ====================
+  const getMapCellFromClient = (clientX: number, clientY: number) => {
+    const canvas = mapCanvasRef.current;
+    if (!canvas || !activeMap) return null;
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.floor(((clientX - rect.left) / rect.width) * activeMap.width);
+    const y = Math.floor(((clientY - rect.top) / rect.height) * activeMap.height);
+    if (x < 0 || y < 0 || x >= activeMap.width || y >= activeMap.height) return null;
+    return { x, y };
+  };
+
+  const paintStampAt = (blocks: Uint16Array, mapW: number, mapH: number, gx: number, gy: number): boolean => {
+    let mutated = false;
+    if (layer === 'metatile') {
+      for (let sy = 0; sy < stamp.height; sy++) {
+        for (let sx = 0; sx < stamp.width; sx++) {
+          const tx = gx + sx;
+          const ty = gy + sy;
+          if (tx < 0 || ty < 0 || tx >= mapW || ty >= mapH) continue;
+          const idx = ty * mapW + tx;
+          const cur = unpackBlock(blocks[idx]);
+          const newMeta = stamp.metatileIds[sy * stamp.width + sx] ?? stamp.metatileIds[0] ?? 0;
+          const packed = packBlock(newMeta, cur.collision, cur.elevation);
+          if (blocks[idx] !== packed) {
+            blocks[idx] = packed;
+            mutated = true;
+          }
+        }
+      }
+    } else if (layer === 'collision') {
+      const idx = gy * mapW + gx;
+      const cur = unpackBlock(blocks[idx]);
+      const packed = packBlock(cur.metatileId, selectedCollision, selectedElevation);
+      if (blocks[idx] !== packed) {
+        blocks[idx] = packed;
+        mutated = true;
+      }
+    }
+    return mutated;
+  };
+
+  const runFloodFill = (startX: number, startY: number) => {
+    if (!activeMap) return;
+    const w = activeMap.width;
+    const h = activeMap.height;
+    const startU = unpackBlock(activeMap.blockdata[startY * w + startX]);
+    const fillMeta = stamp.metatileIds[0] ?? 0;
+
+    const targetKey =
+      layer === 'metatile'
+        ? startU.metatileId
+        : (startU.collision << 4) | startU.elevation;
+    const replaceKey =
+      layer === 'metatile'
+        ? fillMeta
+        : (selectedCollision << 4) | selectedElevation;
+
+    if (targetKey === replaceKey) return;
+
+    const before = createMapSnapshot(activeMap, '油漆桶区域填充');
+    const nextBlocks = new Uint16Array(activeMap.blockdata);
+    const queue: [number, number][] = [[startX, startY]];
+    const visited = new Uint8Array(w * h);
+
+    while (queue.length > 0) {
+      const [cx, cy] = queue.shift()!;
+      const idx = cy * w + cx;
+      if (visited[idx]) continue;
+      visited[idx] = 1;
+
+      const u = unpackBlock(nextBlocks[idx]);
+      const k = layer === 'metatile' ? u.metatileId : (u.collision << 4) | u.elevation;
+      if (k !== targetKey) continue;
+
+      nextBlocks[idx] =
+        layer === 'metatile'
+          ? packBlock(fillMeta, u.collision, u.elevation)
+          : packBlock(u.metatileId, selectedCollision, selectedElevation);
+
+      if (cx > 0) queue.push([cx - 1, cy]);
+      if (cx < w - 1) queue.push([cx + 1, cy]);
+      if (cy > 0) queue.push([cx, cy - 1]);
+      if (cy < h - 1) queue.push([cx, cy + 1]);
+    }
+
+    pushSnapshotToUndo(activeMap.key, before);
+    const updated = { ...activeMap, blockdata: nextBlocks };
+    modifiedMapsRef.current.set(updated.key, updated);
+    setActiveMap(updated);
+  };
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!activeMap) return;
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    // Multi-touch safety: if second finger lands, rollback accidental 1st-finger dot immediately!
+    if (activePointersRef.current.size >= 2) {
+      if (isDrawingRef.current && strokeSnapRef.current) {
+        const rolledBack = applySnapshotToMap(activeMap, strokeSnapRef.current);
+        modifiedMapsRef.current.set(rolledBack.key, rolledBack);
+        setActiveMap(rolledBack);
+      }
+      isDrawingRef.current = false;
+      strokeSnapRef.current = null;
+      strokeMutatedRef.current = false;
+      rectStartRef.current = null;
+      return;
+    }
+
+    // Pan tool
+    if (tool === 'pan' || e.button === 1) {
+      const scroller = canvasScrollRef.current;
+      if (scroller) {
+        panStartRef.current = {
+          clientX: e.clientX,
+          clientY: e.clientY,
+          scrollLeft: scroller.scrollLeft,
+          scrollTop: scroller.scrollTop,
+        };
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }
+      return;
+    }
+
+    const pt = getMapCellFromClient(e.clientX, e.clientY);
+    if (!pt) return;
+    setHoverCell(pt);
+
+    // Right click OR Eyedropper Picker
+    if (e.button === 2 || tool === 'picker') {
+      const u = unpackBlock(activeMap.blockdata[pt.y * activeMap.width + pt.x]);
+      setStamp({ width: 1, height: 1, metatileIds: [u.metatileId] });
+      setPalSelRect({
+        x0: u.metatileId % 8,
+        y0: Math.floor(u.metatileId / 8),
+        x1: u.metatileId % 8,
+        y1: Math.floor(u.metatileId / 8),
+      });
+      setSelectedCollision(u.collision);
+      setSelectedElevation(u.elevation);
+      if (tool === 'picker') setTool('brush');
+      notify(`已吸取图块 0x${u.metatileId.toString(16).toUpperCase().padStart(3, '0')} (碰撞:${u.collision}, 海拔:${u.elevation})`);
+      return;
+    }
+
+    // Events Layer: Select & Drag NPC / Warp / Trigger / Sign
+    if (layer === 'events') {
+      const npcIdx = activeMap.objectEvents.findIndex((ev) => ev.x === pt.x && ev.y === pt.y);
+      if (npcIdx >= 0) {
+        setSelectedEvent({ kind: 'npc', index: npcIdx });
+        strokeSnapRef.current = createMapSnapshot(activeMap, `移动 NPC #${npcIdx + 1}`);
+        strokeMutatedRef.current = false;
+        isDrawingRef.current = true;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+      const warpIdx = activeMap.warps.findIndex((wp) => wp.x === pt.x && wp.y === pt.y);
+      if (warpIdx >= 0) {
+        setSelectedEvent({ kind: 'warp', index: warpIdx });
+        strokeSnapRef.current = createMapSnapshot(activeMap, `移动传送点 #${warpIdx + 1}`);
+        strokeMutatedRef.current = false;
+        isDrawingRef.current = true;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+      const coordIdx = activeMap.coordEvents.findIndex((ce) => ce.x === pt.x && ce.y === pt.y);
+      if (coordIdx >= 0) {
+        setSelectedEvent({ kind: 'coord', index: coordIdx });
+        strokeSnapRef.current = createMapSnapshot(activeMap, `移动触发器 #${coordIdx + 1}`);
+        strokeMutatedRef.current = false;
+        isDrawingRef.current = true;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+      const bgIdx = activeMap.bgEvents.findIndex((bg) => bg.x === pt.x && bg.y === pt.y);
+      if (bgIdx >= 0) {
+        setSelectedEvent({ kind: 'bg', index: bgIdx });
+        strokeSnapRef.current = createMapSnapshot(activeMap, `移动告示牌 #${bgIdx + 1}`);
+        strokeMutatedRef.current = false;
+        isDrawingRef.current = true;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+      setSelectedEvent(null);
+      return;
+    }
+
+    if (layer !== 'metatile' && layer !== 'collision') return;
+
+    if (tool === 'bucket') {
+      runFloodFill(pt.x, pt.y);
+      return;
+    }
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    isDrawingRef.current = true;
+    strokeMutatedRef.current = false;
+
+    if (tool === 'rect') {
+      strokeSnapRef.current = createMapSnapshot(activeMap, '矩形区域绘制');
+      rectStartRef.current = pt;
+      const nextBlocks = new Uint16Array(activeMap.blockdata);
+      if (paintStampAt(nextBlocks, activeMap.width, activeMap.height, pt.x, pt.y)) {
+        strokeMutatedRef.current = true;
+        const updated = { ...activeMap, blockdata: nextBlocks };
+        modifiedMapsRef.current.set(updated.key, updated);
+        setActiveMap(updated);
+      }
+      return;
+    }
+
+    // Brush stroke
+    strokeSnapRef.current = createMapSnapshot(
+      activeMap,
+      layer === 'collision' ? '涂刷通行碰撞' : '画笔绘制图块'
+    );
+    lastPaintedCellRef.current = pt;
+    const nextBlocks = new Uint16Array(activeMap.blockdata);
+    if (paintStampAt(nextBlocks, activeMap.width, activeMap.height, pt.x, pt.y)) {
+      strokeMutatedRef.current = true;
+      const updated = { ...activeMap, blockdata: nextBlocks };
+      modifiedMapsRef.current.set(updated.key, updated);
+      setActiveMap(updated);
+    }
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+    if (activePointersRef.current.size >= 2) return;
+
+    if (panStartRef.current && canvasScrollRef.current) {
+      const dx = e.clientX - panStartRef.current.clientX;
+      const dy = e.clientY - panStartRef.current.clientY;
+      canvasScrollRef.current.scrollLeft = panStartRef.current.scrollLeft - dx;
+      canvasScrollRef.current.scrollTop = panStartRef.current.scrollTop - dy;
+      return;
+    }
+
+    const pt = getMapCellFromClient(e.clientX, e.clientY);
+    setHoverCell(pt);
+    if (!pt || !activeMap || !isDrawingRef.current) return;
+
+    // Read latest synchronous state so rapid 120Hz touch/mouse moves never drop intermediate cells
+    const latestMap = modifiedMapsRef.current.get(activeMap.key) || activeMap;
+
+    if (layer === 'events' && selectedEvent) {
+      const { kind, index } = selectedEvent;
+      if (kind === 'npc' && latestMap.objectEvents[index]) {
+        const cur = latestMap.objectEvents[index];
+        if (cur.x !== pt.x || cur.y !== pt.y) {
+          const list = latestMap.objectEvents.map((it, i) =>
+            i === index ? { ...it, x: pt.x, y: pt.y } : it
+          );
+          strokeMutatedRef.current = true;
+          const updated = { ...latestMap, objectEvents: list };
+          modifiedMapsRef.current.set(updated.key, updated);
+          setActiveMap(updated);
+        }
+      } else if (kind === 'warp' && latestMap.warps[index]) {
+        const cur = latestMap.warps[index];
+        if (cur.x !== pt.x || cur.y !== pt.y) {
+          const list = latestMap.warps.map((it, i) =>
+            i === index ? { ...it, x: pt.x, y: pt.y } : it
+          );
+          strokeMutatedRef.current = true;
+          const updated = { ...latestMap, warps: list };
+          modifiedMapsRef.current.set(updated.key, updated);
+          setActiveMap(updated);
+        }
+      } else if (kind === 'coord' && latestMap.coordEvents[index]) {
+        const cur = latestMap.coordEvents[index];
+        if (cur.x !== pt.x || cur.y !== pt.y) {
+          const list = latestMap.coordEvents.map((it, i) =>
+            i === index ? { ...it, x: pt.x, y: pt.y } : it
+          );
+          strokeMutatedRef.current = true;
+          const updated = { ...latestMap, coordEvents: list };
+          modifiedMapsRef.current.set(updated.key, updated);
+          setActiveMap(updated);
+        }
+      } else if (kind === 'bg' && latestMap.bgEvents[index]) {
+        const cur = latestMap.bgEvents[index];
+        if (cur.x !== pt.x || cur.y !== pt.y) {
+          const list = latestMap.bgEvents.map((it, i) =>
+            i === index ? { ...it, x: pt.x, y: pt.y } : it
+          );
+          strokeMutatedRef.current = true;
+          const updated = { ...latestMap, bgEvents: list };
+          modifiedMapsRef.current.set(updated.key, updated);
+          setActiveMap(updated);
+        }
+      }
+      return;
+    }
+
+    if (tool === 'rect' && rectStartRef.current && strokeSnapRef.current) {
+      const baseBlocks = new Uint16Array(strokeSnapRef.current.blockdata);
+      const x0 = Math.min(rectStartRef.current.x, pt.x);
+      const x1 = Math.max(rectStartRef.current.x, pt.x);
+      const y0 = Math.min(rectStartRef.current.y, pt.y);
+      const y1 = Math.max(rectStartRef.current.y, pt.y);
+
+      let changed = false;
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const idx = y * latestMap.width + x;
+          const cur = unpackBlock(baseBlocks[idx]);
+          let packed: number;
+          if (layer === 'metatile') {
+            const sx = (x - x0) % stamp.width;
+            const sy = (y - y0) % stamp.height;
+            const mId = stamp.metatileIds[sy * stamp.width + sx] ?? stamp.metatileIds[0] ?? 0;
+            packed = packBlock(mId, cur.collision, cur.elevation);
+          } else {
+            packed = packBlock(cur.metatileId, selectedCollision, selectedElevation);
+          }
+          if (baseBlocks[idx] !== packed) {
+            baseBlocks[idx] = packed;
+            changed = true;
+          }
+        }
+      }
+      strokeMutatedRef.current = changed;
+      const updated = { ...latestMap, blockdata: baseBlocks };
+      modifiedMapsRef.current.set(updated.key, updated);
+      setActiveMap(updated);
+      return;
+    }
+
+    if (tool === 'brush') {
+      const nextBlocks = new Uint16Array(latestMap.blockdata);
+      let anyMutated = false;
+
+      // Interpolate continuous Bresenham line for 1x1 brushes so fast finger swipes leave zero gaps
+      const prev = lastPaintedCellRef.current;
+      if (prev && stamp.width === 1 && stamp.height === 1) {
+        let cx = prev.x;
+        let cy = prev.y;
+        const dx = Math.abs(pt.x - cx);
+        const dy = Math.abs(pt.y - cy);
+        const sx = cx < pt.x ? 1 : -1;
+        const sy = cy < pt.y ? 1 : -1;
+        let err = dx - dy;
+        while (true) {
+          if (paintStampAt(nextBlocks, latestMap.width, latestMap.height, cx, cy)) {
+            anyMutated = true;
+          }
+          if (cx === pt.x && cy === pt.y) break;
+          const e2 = 2 * err;
+          if (e2 > -dy) {
+            err -= dy;
+            cx += sx;
+          }
+          if (e2 < dx) {
+            err += dx;
+            cy += sy;
+          }
+        }
+      } else {
+        anyMutated = paintStampAt(nextBlocks, latestMap.width, latestMap.height, pt.x, pt.y);
+      }
+      lastPaintedCellRef.current = pt;
+
+      if (anyMutated) {
+        strokeMutatedRef.current = true;
+        const updated = { ...latestMap, blockdata: nextBlocks };
+        modifiedMapsRef.current.set(updated.key, updated);
+        setActiveMap(updated);
+      }
+    }
+  };
+
+  const finishCanvasPointer = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    panStartRef.current = null;
+
+    if (isDrawingRef.current && activeMap) {
+      if (strokeMutatedRef.current && strokeSnapRef.current) {
+        pushSnapshotToUndo(activeMap.key, strokeSnapRef.current);
+      }
+      isDrawingRef.current = false;
+      strokeSnapRef.current = null;
+      strokeMutatedRef.current = false;
+      rectStartRef.current = null;
+      lastPaintedCellRef.current = null;
+    }
+  };
+
+  // ==================== PALETTE MULTI-TILE STAMP SELECTION ====================
+  const palCellFromClient = (clientX: number, clientY: number) => {
+    const palCanvas = palCanvasRef.current;
+    if (!palCanvas || !atlasInfo) return null;
+    const rect = palCanvas.getBoundingClientRect();
+    const totalRows = Math.ceil(atlasInfo.totalMetatiles / 8);
+    const cx = Math.max(0, Math.min(7, Math.floor(((clientX - rect.left) / rect.width) * 8)));
+    const cy = Math.max(
+      0,
+      Math.min(totalRows - 1, Math.floor(((clientY - rect.top) / rect.height) * totalRows))
+    );
+    return { cx, cy };
+  };
+
+  const updateStampFromPalRect = (r: { x0: number; y0: number; x1: number; y1: number }) => {
+    if (!atlasInfo) return;
+    const minX = Math.min(r.x0, r.x1);
+    const maxX = Math.max(r.x0, r.x1);
+    const minY = Math.min(r.y0, r.y1);
+    const maxY = Math.max(r.y0, r.y1);
+    const ids: number[] = [];
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        const id = Math.min(atlasInfo.totalMetatiles - 1, y * 8 + x);
+        ids.push(id);
+      }
+    }
+    setStamp({
+      width: maxX - minX + 1,
+      height: maxY - minY + 1,
+      metatileIds: ids,
+    });
+  };
+
+  // ==================== COMMIT ALL DIRTY MAPS TO ROM & EXPORT / TEST ====================
+  const commitAllEditsToRom = async (): Promise<Uint8Array | null> => {
+    if (!engine) return null;
+    for (const key of dirtyMapKeysRef.current) {
+      const m = modifiedMapsRef.current.get(key);
+      if (m) {
+        engine.writeMapToRom(m);
+      }
+    }
+    dirtyMapKeysRef.current.clear();
+    if (activeMap) {
+      syncHistoryUi(activeMap.key);
+    }
+    await saveWorkingRomToCache(engine.rom, romSourceLabel || 'pokeemerald-rhh.gba');
+    return engine.rom;
+  };
+
+  const handleExportGbaRom = async () => {
+    try {
+      const romBytes = await commitAllEditsToRom();
+      if (!romBytes) return;
+      const copy = new Uint8Array(romBytes.byteLength);
+      copy.set(romBytes);
+      const url = URL.createObjectURL(new Blob([copy], { type: 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'pokeemerald-rhh-edited.gba';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      notify('已将全部修改写入并导出 32MB pokeemerald-rhh-edited.gba！');
+    } catch (err: any) {
+      notify(`导出 ROM 失败: ${err?.message || String(err)}`);
+    }
+  };
+
+  const handleLaunchEmulator = async () => {
+    try {
+      const romBytes = await commitAllEditsToRom();
+      if (!romBytes) return;
+      setEmulatorRomBytes(new Uint8Array(romBytes));
+    } catch (err: any) {
+      notify(`准备测试 ROM 失败: ${err?.message || String(err)}`);
+    }
+  };
+
+  const handleExportDecompZip = async () => {
+    if (!activeMap || !manifest) return;
+    const blob = await exportDecompMapZip(activeMap, manifest);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeMap.name}-decomp-patch.zip`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    notify(`已导出 ${activeMap.name} 标准反编译源码包 (.zip)！`);
+  };
+
+  // Filtered Map Groups
+  const filteredGroups = useMemo(() => {
+    if (!manifest) return [];
+    const q = mapSearch.trim().toLowerCase();
+    if (!q) return manifest.groups;
+    return manifest.groups
+      .map((g) => ({
+        ...g,
+        maps: g.maps.filter(
+          (m) =>
+            m.label.toLowerCase().includes(q) ||
+            m.name.toLowerCase().includes(q) ||
+            m.id.toLowerCase().includes(q)
+        ),
+      }))
+      .filter((g) => g.maps.length > 0);
+  }, [manifest, mapSearch]);
+
+  // ==================== RENDER WELCOME / ROM LOADER SCREEN ====================
+  if (!engine || !activeMap || !manifest) {
+    return (
+      <div className="app-shell">
+        <header className="topbar">
+          <div className="brand-row">
+            <div className="brand-logo">RHH</div>
+            <h1 className="brand-name">RHH Emerald Map Studio</h1>
+          </div>
+          <span className="rom-pill">pokeemerald-expansion · 方案A公网版</span>
+        </header>
+
+        <div className="welcome-wrap">
+          <div className="welcome-card">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div className="brand-logo" style={{ width: 42, height: 42, fontSize: 14 }}>
+                RHH
+              </div>
+              <div>
+                <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>
+                  绿宝石 RHH 拓展版 · 网页地图与图块改版引擎
+                </h2>
+                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  真实二进制读写 <code>pokeemerald-expansion</code> 32MB ROM · 多步撤销重做 · 跨集/PNG图块导入
+                </div>
+              </div>
+            </div>
+
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 8,
+                background: 'var(--bg-input)',
+                border: '1px solid var(--border-default)',
+                fontSize: 12.5,
+                color: 'var(--text-secondary)',
+                lineHeight: 1.6,
+              }}
+            >
+              <div>• <b>内置预编译基底</b>：已内置我们第一次对话选定的最新 <b>绿宝石 RHH 拓展版 (`pokeemerald-expansion`)</b> 完整 32MB ROM（首次载入后自动缓存于浏览器，下次秒开）。</div>
+              <div>• <b>支持读取任意本地 ROM</b>：随时可打开你之前导出的 <code>.gba</code> 接着编辑，所有导入的自定义图块与地图修改 100% 无损回读。</div>
+            </div>
+
+            {isDownloadingRom ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                  <span>{bootPhase}</span>
+                  <span className="mono">{bootPct}%</span>
+                </div>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${bootPct}%` }} />
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <button
+                  className="btn btn-primary"
+                  id="btn-load-builtin-rhh"
+                  style={{ height: 44, fontSize: 14 }}
+                  disabled={!manifest}
+                  onClick={() => void handleLoadBuiltInRom()}
+                >
+                  <Gamepad2 size={18} />
+                  {manifest ? '一键载入内置绿宝石 RHH 拓展版 ROM (推荐)' : '正在连接引擎清单...'}
+                </button>
+
+                <label
+                  className="btn"
+                  style={{ height: 40, fontSize: 13, cursor: 'pointer' }}
+                >
+                  <FolderOpen size={16} />
+                  从手机/电脑读取本地 .gba ROM 文件...
+                  <input
+                    type="file"
+                    accept=".gba,application/octet-stream"
+                    style={{ display: 'none' }}
+                    onChange={handleLocalRomFile}
+                  />
+                </label>
+              </div>
+            )}
+
+            {bootError && (
+              <div
+                style={{
+                  padding: 10,
+                  borderRadius: 6,
+                  background: 'var(--accent-danger-soft)',
+                  border: '1px solid var(--accent-danger)',
+                  color: 'var(--accent-danger)',
+                  fontSize: 12,
+                }}
+              >
+                {bootError}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const selectedMetatileId = stamp.metatileIds[0] ?? 0;
+
+  return (
+    <div className="app-shell">
+      {/* ==================== TOP COMMAND BAR ==================== */}
+      <header className="topbar">
+        <div className="brand-row">
+          <div className="brand-logo">RHH</div>
+          <div>
+            <h1 className="brand-name">RHH 地图改版引擎</h1>
+          </div>
+          <span className="rom-pill desktop-only" title={romSourceLabel}>
+            {engine.getRomHeaderInfo().code} · 剩余空间{' '}
+            {(engine.getRomHeaderInfo().freeRemainingBytes / 1024 / 1024).toFixed(2)} MB
+          </span>
+        </div>
+
+        <div className="action-cluster">
+          {/* Atomic Undo / Redo */}
+          <button
+            className="btn btn-sm"
+            id="btn-undo"
+            disabled={historyUi.undoCount === 0}
+            onClick={handleUndo}
+            title={
+              historyUi.undoCount > 0
+                ? `撤销: ${historyUi.lastUndoDesc} (Ctrl+Z)`
+                : '暂无可撤销操作'
+            }
+          >
+            <Undo2 size={14} />
+            撤销{historyUi.undoCount > 0 ? ` (${historyUi.undoCount})` : ''}
+          </button>
+
+          <button
+            className="btn btn-sm"
+            id="btn-redo"
+            disabled={historyUi.redoCount === 0}
+            onClick={handleRedo}
+            title="重做 (Ctrl+Y)"
+          >
+            <Redo2 size={14} />
+            重做{historyUi.redoCount > 0 ? ` (${historyUi.redoCount})` : ''}
+          </button>
+
+          {/* Import Other Map Tiles */}
+          <button
+            className="btn btn-sm btn-amber"
+            id="btn-open-import-tiles"
+            onClick={() => setShowImportModal(true)}
+          >
+            <PackagePlus size={14} /> 导入其他图块
+          </button>
+
+          {/* Read Another ROM */}
+          <label className="btn btn-sm" style={{ cursor: 'pointer' }} title="读取手机/电脑本地 .gba ROM 文件">
+            <FolderOpen size={14} /> 读取ROM
+            <input
+              type="file"
+              accept=".gba,application/octet-stream"
+              style={{ display: 'none' }}
+              onChange={handleLocalRomFile}
+            />
+          </label>
+
+          {/* Test in Built-in mGBA */}
+          <button
+            className="btn btn-sm btn-primary"
+            id="btn-play-mgba"
+            onClick={() => void handleLaunchEmulator()}
+          >
+            <Gamepad2 size={14} /> 实机运行
+          </button>
+
+          {/* Export Modified .gba ROM */}
+          <button
+            className="btn btn-sm"
+            id="btn-export-gba"
+            onClick={() => void handleExportGbaRom()}
+            title="写入所有地图修改并下载 32MB .gba ROM"
+          >
+            <Download size={14} /> 导出 .gba
+          </button>
+
+          <button
+            className="btn btn-sm desktop-only"
+            onClick={() => void handleExportDecompZip()}
+            title="导出 pokeemerald-expansion 反编译源码文件包 (.zip)"
+          >
+            <Archive size={14} /> 源码包
+          </button>
+        </div>
+      </header>
+
+      {/* ==================== SUB-TOOLBAR (MAP SWITCHER, LAYERS, TOOLS, ZOOM) ==================== */}
+      <div className="subbar">
+        <div className="tool-strip">
+          <button
+            className="btn btn-sm mobile-only"
+            onClick={() => setMobileMapDrawerOpen(true)}
+          >
+            <MapIcon size={13} />
+            {activeMap.label.split(' · ')[0]} ▾
+          </button>
+
+          <button
+            className={`btn btn-sm ${layer === 'metatile' ? 'active' : ''}`}
+            onClick={() => setLayer('metatile')}
+          >
+            <Layers size={13} /> 图块
+          </button>
+          <button
+            className={`btn btn-sm ${layer === 'collision' ? 'active' : ''}`}
+            onClick={() => setLayer('collision')}
+          >
+            碰撞墙
+          </button>
+          <button
+            className={`btn btn-sm ${layer === 'events' ? 'active' : ''}`}
+            onClick={() => setLayer('events')}
+          >
+            <MapPin size={13} /> 事件({activeMap.objectEvents.length + activeMap.warps.length})
+          </button>
+          <button
+            className={`btn btn-sm ${layer === 'header' ? 'active' : ''}`}
+            onClick={() => setLayer('header')}
+          >
+            <Sliders size={13} /> 尺寸与属性
+          </button>
+
+          {layer !== 'header' && (
+            <>
+              <div className="sep-v" />
+              {layer !== 'events' && (
+                <>
+                  <button
+                    className={`btn btn-sm btn-icon ${tool === 'brush' ? 'active' : ''}`}
+                    onClick={() => setTool('brush')}
+                    title="画笔涂刷 (右键吸取)"
+                  >
+                    <Brush size={14} />
+                  </button>
+                  <button
+                    className={`btn btn-sm btn-icon ${tool === 'bucket' ? 'active' : ''}`}
+                    onClick={() => setTool('bucket')}
+                    title="油漆桶填充"
+                  >
+                    <PaintBucket size={14} />
+                  </button>
+                  <button
+                    className={`btn btn-sm btn-icon ${tool === 'rect' ? 'active' : ''}`}
+                    onClick={() => setTool('rect')}
+                    title="矩形框选铺设"
+                  >
+                    <Square size={14} />
+                  </button>
+                  <button
+                    className={`btn btn-sm btn-icon ${tool === 'picker' ? 'active' : ''}`}
+                    onClick={() => setTool('picker')}
+                    title="吸管吸取图块"
+                  >
+                    <Pipette size={14} />
+                  </button>
+                </>
+              )}
+              <button
+                className={`btn btn-sm ${tool === 'pan' ? 'active' : ''}`}
+                onClick={() => setTool(tool === 'pan' ? 'brush' : 'pan')}
+                title="手抓拖动画布模式（手机单指安全滑动不误涂）"
+              >
+                <Hand size={14} /> 拖动
+              </button>
+
+              <div className="sep-v" />
+              <button
+                className={`btn btn-sm btn-icon ${showGrid ? 'active' : ''}`}
+                onClick={() => setShowGrid(!showGrid)}
+                title="显示/隐藏网格"
+              >
+                <Grid size={14} />
+              </button>
+              <button
+                className="btn btn-sm btn-icon"
+                onClick={() => setZoom((z) => Math.max(1, z - 1))}
+              >
+                <ZoomOut size={14} />
+              </button>
+              <span className="badge">{zoom}x</span>
+              <button
+                className="btn btn-sm btn-icon"
+                onClick={() => setZoom((z) => Math.min(4, z + 1))}
+              >
+                <ZoomIn size={14} />
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className="tool-strip desktop-only">
+          {hoverCell && (
+            <span className="badge">
+              坐标 ({hoverCell.x}, {hoverCell.y})
+            </span>
+          )}
+          <span className="badge">
+            {activeMap.width}×{activeMap.height} · {activeMap.secondaryTileset.name.replace('gTileset_', '')}
+          </span>
+        </div>
+      </div>
+
+      {/* ==================== MAIN 3-COLUMN WORKSPACE ==================== */}
+      <div className="studio-main">
+        {/* LEFT SIDEBAR: ALL 518 HOENN MAPS IN ROM */}
+        <aside className={`sidebar-left ${mobileMapDrawerOpen ? '' : 'mobile-hidden'}`}>
+          <div className="panel-head">
+            <span>ROM 全地图目录 (518张)</span>
+            <button
+              className="btn btn-sm mobile-only"
+              onClick={() => setMobileMapDrawerOpen(false)}
+            >
+              关闭
+            </button>
+          </div>
+          <div style={{ padding: 8, borderBottom: '1px solid var(--border-subtle)' }}>
+            <div style={{ position: 'relative' }}>
+              <Search
+                size={13}
+                style={{ position: 'absolute', left: 8, top: 9, color: 'var(--text-muted)' }}
+              />
+              <input
+                className="input"
+                style={{ paddingLeft: 26 }}
+                placeholder="搜中文或英文 (未白镇 / 101 / Sootopolis)"
+                value={mapSearch}
+                onChange={(e) => setMapSearch(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="panel-body">
+            {filteredGroups.map((grp) => (
+              <div key={grp.index} style={{ marginBottom: 10 }}>
+                <div
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 600,
+                    color: 'var(--text-muted)',
+                    padding: '3px 6px',
+                  }}
+                >
+                  {grp.label} ({grp.maps.length})
+                </div>
+                {grp.maps.map((m) => {
+                  const k = `${m.group}:${m.num}`;
+                  const isDirty = historyUi.dirtyKeys.includes(k);
+                  return (
+                    <button
+                      key={k}
+                      className={`map-tree-btn ${activeMap.key === k ? 'active' : ''}`}
+                      onClick={() => selectMap(m.group, m.num)}
+                    >
+                      <span
+                        style={{
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {m.label}
+                      </span>
+                      {isDirty && (
+                        <span
+                          className="badge"
+                          style={{ color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }}
+                        >
+                          已改
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+
+          <div
+            style={{
+              padding: 8,
+              borderTop: '1px solid var(--border-subtle)',
+              display: 'flex',
+              justifyContent: 'space-between',
+            }}
+          >
+            <button
+              className="btn btn-sm btn-danger"
+              style={{ width: '100%' }}
+              onClick={async () => {
+                if (!confirm('确定要清除浏览器缓存并重置回初始内置 RHH 原版 ROM 吗？')) return;
+                await clearWorkingRomCache();
+                await handleLoadBuiltInRom();
+              }}
+            >
+              <RotateCcw size={12} /> 重置回初始原版 ROM
+            </button>
+          </div>
+        </aside>
+
+        {/* CENTER STAGE: MAP CANVAS OR MAP HEADER SETTINGS */}
+        <main className="canvas-stage">
+          {layer === 'header' ? (
+            <div className="panel-body" style={{ padding: 18, maxWidth: 780, margin: '0 auto', width: '100%' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div className="card-box">
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>
+                    地图尺寸与边界块 ({activeMap.label})
+                  </div>
+                  <div className="field-grid-2">
+                    <div>
+                      <label className="field-lbl">地图宽度 (格, 1..120)</label>
+                      <input
+                        type="number"
+                        className="input mono"
+                        value={resizeW}
+                        onChange={(e) => setResizeW(parseInt(e.target.value, 10) || 1)}
+                      />
+                    </div>
+                    <div>
+                      <label className="field-lbl">地图高度 (格, 1..120)</label>
+                      <input
+                        type="number"
+                        className="input mono"
+                        value={resizeH}
+                        onChange={(e) => setResizeH(parseInt(e.target.value, 10) || 1)}
+                      />
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => {
+                      const nw = Math.max(1, Math.min(120, resizeW));
+                      const nh = Math.max(1, Math.min(120, resizeH));
+                      if (nw * nh > 10240) {
+                        notify('GBA 硬件单张地图最大块数不能超过 10,240 (如 100×100)！');
+                        return;
+                      }
+                      applyAtomicMutation(`调整地图尺寸为 ${nw}×${nh}`, (draft) => {
+                        const next = new Uint16Array(nw * nh);
+                        const fillWord = draft.border[0] || 1;
+                        next.fill(fillWord);
+                        for (let y = 0; y < Math.min(draft.height, nh); y++) {
+                          for (let x = 0; x < Math.min(draft.width, nw); x++) {
+                            next[y * nw + x] = draft.blockdata[y * draft.width + x];
+                          }
+                        }
+                        draft.width = nw;
+                        draft.height = nh;
+                        draft.blockdata = next;
+                      });
+                      notify(`地图尺寸已更新为 ${nw}×${nh}（可随时撤销）`);
+                    }}
+                  >
+                    应用新地图尺寸
+                  </button>
+                </div>
+
+                <div className="card-box">
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>环境天气、类型与地图连接</div>
+                  <div className="field-grid-2">
+                    <div>
+                      <label className="field-lbl">天气 (Weather)</label>
+                      <select
+                        className="select mono"
+                        value={activeMap.weather}
+                        onChange={(e) => {
+                          const val = parseInt(e.target.value, 10);
+                          applyAtomicMutation('修改地图天气', (d) => {
+                            d.weather = val;
+                          });
+                        }}
+                      >
+                        {manifest.constants.weather.map((w) => (
+                          <option key={w.id} value={w.id}>
+                            {w.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="field-lbl">区域类型 (Map Type)</label>
+                      <select
+                        className="select mono"
+                        value={activeMap.mapType}
+                        onChange={(e) => {
+                          const val = parseInt(e.target.value, 10);
+                          applyAtomicMutation('修改地图类型', (d) => {
+                            d.mapType = val;
+                          });
+                        }}
+                      >
+                        {manifest.constants.mapTypes.map((mt) => (
+                          <option key={mt.id} value={mt.id}>
+                            {mt.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12.5, paddingTop: 4 }}>
+                    {[
+                      [1, '允许骑自行车'],
+                      [2, '允许穿洞绳/挖洞'],
+                      [4, '允许按B键跑步'],
+                      [8, '进图弹出地名框'],
+                    ].map(([bit, lbl]) => (
+                      <label key={bit} style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                        <input
+                          type="checkbox"
+                          checked={(activeMap.flagsByte & Number(bit)) !== 0}
+                          onChange={(e) => {
+                            const mask = Number(bit);
+                            applyAtomicMutation(`切换 ${lbl}`, (d) => {
+                              d.flagsByte = e.target.checked
+                                ? d.flagsByte | mask
+                                : d.flagsByte & ~mask;
+                            });
+                          }}
+                        />
+                        {lbl}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Seamless Neighbor Map Connections */}
+                <div className="card-box">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontWeight: 600 }}>无缝邻接地图 (Map Connections: {activeMap.connections.length})</span>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() =>
+                        applyAtomicMutation('新增地图连接', (d) => {
+                          d.connections.push({ direction: 2, offset: 0, mapGroup: 0, mapNum: 16 });
+                        })
+                      }
+                    >
+                      <Plus size={12} /> 新增连接
+                    </button>
+                  </div>
+                  {activeMap.connections.map((cn, idx) => {
+                    const targetMap = manifest.groups
+                      .find((g) => g.index === cn.mapGroup)
+                      ?.maps.find((m) => m.num === cn.mapNum);
+                    return (
+                      <div
+                        key={idx}
+                        style={{
+                          display: 'flex',
+                          gap: 6,
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          background: 'var(--bg-input)',
+                          padding: 8,
+                          borderRadius: 6,
+                        }}
+                      >
+                        <select
+                          className="select"
+                          style={{ width: 110 }}
+                          value={cn.direction}
+                          onChange={(e) => {
+                            const dir = parseInt(e.target.value, 10);
+                            applyAtomicMutation('修改地图连接方向', (d) => {
+                              d.connections[idx].direction = dir;
+                            });
+                          }}
+                        >
+                          <option value={2}>↑ 北 (Up)</option>
+                          <option value={1}>↓ 南 (Down)</option>
+                          <option value={3}>← 西 (Left)</option>
+                          <option value={4}>→ 东 (Right)</option>
+                          <option value={5}>潜水 (Dive)</option>
+                          <option value={6}>浮出 (Emerge)</option>
+                        </select>
+                        <span className="badge" style={{ flex: 1 }}>
+                          目标: {targetMap ? targetMap.label : `(${cn.mapGroup}, ${cn.mapNum})`} · 偏移:{' '}
+                          {cn.offset}
+                        </span>
+                        {targetMap && (
+                          <button
+                            className="btn btn-sm"
+                            onClick={() => selectMap(cn.mapGroup, cn.mapNum)}
+                          >
+                            跳转该地图 →
+                          </button>
+                        )}
+                        <button
+                          className="btn btn-sm btn-danger btn-icon"
+                          onClick={() =>
+                            applyAtomicMutation('删除地图连接', (d) => {
+                              d.connections.splice(idx, 1);
+                            })
+                          }
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="canvas-scroll" ref={canvasScrollRef}>
+              <div className="canvas-frame">
+                <canvas
+                  ref={mapCanvasRef}
+                  id="rhh-map-canvas"
+                  className="pixelated"
+                  style={{
+                    display: 'block',
+                    cursor: tool === 'pan' ? 'grab' : 'crosshair',
+                    touchAction: tool === 'pan' ? 'pan-x pan-y' : 'none',
+                  }}
+                  onContextMenu={(e) => e.preventDefault()}
+                  onPointerDown={handleCanvasPointerDown}
+                  onPointerMove={handleCanvasPointerMove}
+                  onPointerUp={finishCanvasPointer}
+                  onPointerCancel={finishCanvasPointer}
+                  onPointerLeave={() => setHoverCell(null)}
+                />
+              </div>
+            </div>
+          )}
+        </main>
+
+        {/* RIGHT / BOTTOM INSPECTOR: METATILE STAMP PALETTE / COLLISION / EVENTS */}
+        <aside className={`sidebar-right ${mobileSheetCollapsed ? 'sheet-collapsed' : ''}`}>
+          <div
+            className="panel-head"
+            style={{ cursor: 'pointer' }}
+            onClick={() => setMobileSheetCollapsed(!mobileSheetCollapsed)}
+          >
+            <span>
+              {layer === 'collision'
+                ? '通行碰撞与海拔画笔'
+                : layer === 'events'
+                  ? '实体事件检查器 (真实行走图)'
+                  : `图块印章盘 (${stamp.width}×${stamp.height} · 0x${selectedMetatileId.toString(16).toUpperCase().padStart(3, '0')})`}
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <button
+                className="btn btn-sm btn-amber"
+                style={{ height: 23, padding: '0 6px', fontSize: 11 }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowImportModal(true);
+                }}
+              >
+                + 导入图块
+              </button>
+              <span className="mobile-only">
+                {mobileSheetCollapsed ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+              </span>
+            </div>
+          </div>
+
+          {!mobileSheetCollapsed && (
+            <div className="panel-body">
+              {(layer === 'metatile' || layer === 'header') && (
+                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
+                  <div
+                    style={{
+                      width: '100%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      fontSize: 11.5,
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    <span>点选或拖拽框选多格组合印章:</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span>边界块:</span>
+                      <canvas
+                        ref={borderCanvasRef}
+                        className="pixelated"
+                        title="点击将当前选中图块写入地图边界块 (Border)"
+                        style={{
+                          width: 32,
+                          height: 32,
+                          border: '1px solid var(--border-strong)',
+                          cursor: 'pointer',
+                        }}
+                        onClick={() => {
+                          applyAtomicMutation('更新地图边界图块 (Border)', (d) => {
+                            for (let i = 0; i < d.border.length; i++) {
+                              d.border[i] = stamp.metatileIds[i % stamp.metatileIds.length] ?? 1;
+                            }
+                          });
+                          notify('已将当前印章设为地图外围边界图块！');
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <canvas
+                    ref={palCanvasRef}
+                    id="rhh-palette-canvas"
+                    className="pixelated"
+                    style={{
+                      border: '1px solid var(--border-strong)',
+                      cursor: 'pointer',
+                      touchAction: 'none',
+                    }}
+                    onPointerDown={(e) => {
+                      e.currentTarget.setPointerCapture(e.pointerId);
+                      const pt = palCellFromClient(e.clientX, e.clientY);
+                      if (!pt) return;
+                      palDragStartRef.current = pt;
+                      const nextRect = { x0: pt.cx, y0: pt.cy, x1: pt.cx, y1: pt.cy };
+                      setPalSelRect(nextRect);
+                      updateStampFromPalRect(nextRect);
+                      if (tool === 'pan' || tool === 'picker') setTool('brush');
+                    }}
+                    onPointerMove={(e) => {
+                      if (!palDragStartRef.current) return;
+                      const pt = palCellFromClient(e.clientX, e.clientY);
+                      if (!pt) return;
+                      const nextRect = {
+                        x0: palDragStartRef.current.cx,
+                        y0: palDragStartRef.current.cy,
+                        x1: pt.cx,
+                        y1: pt.cy,
+                      };
+                      setPalSelRect(nextRect);
+                      updateStampFromPalRect(nextRect);
+                    }}
+                    onPointerUp={() => {
+                      palDragStartRef.current = null;
+                    }}
+                    onPointerCancel={() => {
+                      palDragStartRef.current = null;
+                    }}
+                  />
+                </div>
+              )}
+
+              {layer === 'collision' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="card-box">
+                    <div className="field-lbl">通行状态 (Collision)</div>
+                    <div className="field-grid-2">
+                      <button
+                        className={`btn ${selectedCollision === 0 ? 'btn-primary' : ''}`}
+                        onClick={() => setSelectedCollision(0)}
+                      >
+                        0 · 可通行 (绿)
+                      </button>
+                      <button
+                        className={`btn ${selectedCollision === 1 ? 'btn-danger' : ''}`}
+                        onClick={() => setSelectedCollision(1)}
+                      >
+                        1 · 不可通行墙 (红)
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="card-box">
+                    <div className="field-lbl">海拔高度层 (Elevation: {selectedElevation})</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 5 }}>
+                      {Array.from({ length: 16 }, (_, i) => (
+                        <button
+                          key={i}
+                          className={`btn btn-sm ${selectedElevation === i ? 'active' : ''}`}
+                          onClick={() => setSelectedElevation(i)}
+                        >
+                          {i === 0 ? '0过渡' : i === 1 ? '1冲浪' : i === 3 ? '3地面' : i}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {layer === 'events' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="field-grid-2">
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => {
+                        applyAtomicMutation('新增地图 NPC', (d) => {
+                          d.objectEvents.push({
+                            localId: d.objectEvents.length + 1,
+                            graphicsId: 7, // BOY_1
+                            kind: 0,
+                            x: Math.min(d.width - 1, 8),
+                            y: Math.min(d.height - 1, 8),
+                            elevation: 3,
+                            movementType: 8, // FACE_DOWN
+                            movementRangeX: 1,
+                            movementRangeY: 1,
+                            trainerType: 0,
+                            trainerRangeOrBerryId: 0,
+                            scriptPtr: 0,
+                            flagId: 0,
+                          });
+                        });
+                        setSelectedEvent({ kind: 'npc', index: activeMap.objectEvents.length });
+                      }}
+                    >
+                      <Plus size={12} /> 新增 NPC
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => {
+                        applyAtomicMutation('新增地图传送点', (d) => {
+                          d.warps.push({
+                            x: Math.min(d.width - 1, 6),
+                            y: Math.min(d.height - 1, 6),
+                            elevation: 0,
+                            destWarpId: 0,
+                            destMapGroup: 1,
+                            destMapNum: 0,
+                          });
+                        });
+                        setSelectedEvent({ kind: 'warp', index: activeMap.warps.length });
+                      }}
+                    >
+                      <Plus size={12} /> 新增传送门
+                    </button>
+                  </div>
+
+                  {selectedEvent?.kind === 'npc' && activeMap.objectEvents[selectedEvent.index] && (
+                    <div className="card-box">
+                      {(() => {
+                        const idx = selectedEvent.index;
+                        const ev = activeMap.objectEvents[idx];
+                        return (
+                          <>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <span style={{ fontWeight: 600 }}>
+                                NPC #{idx + 1} (坐标 {ev.x}, {ev.y})
+                              </span>
+                              <button
+                                className="btn btn-sm btn-danger"
+                                onClick={() => {
+                                  applyAtomicMutation(`删除 NPC #${idx + 1}`, (d) => {
+                                    d.objectEvents.splice(idx, 1);
+                                  });
+                                  setSelectedEvent(null);
+                                }}
+                              >
+                                <Trash2 size={12} /> 删除
+                              </button>
+                            </div>
+
+                            <div>
+                              <label className="field-lbl">NPC 外观行走图 (直接渲染自 ROM)</label>
+                              <select
+                                className="select mono"
+                                value={ev.graphicsId}
+                                onChange={(e) => {
+                                  const gid = parseInt(e.target.value, 10);
+                                  applyAtomicMutation('更换 NPC 外观贴图', (d) => {
+                                    d.objectEvents[idx].graphicsId = gid;
+                                  });
+                                }}
+                              >
+                                {manifest.constants.objectGfx.map((g) => (
+                                  <option key={g.id} value={g.id}>
+                                    {g.id} · {g.name.replace('OBJ_EVENT_GFX_', '')}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="field-lbl">朝向与移动方式 (Movement)</label>
+                              <select
+                                className="select mono"
+                                value={ev.movementType}
+                                onChange={(e) => {
+                                  const mt = parseInt(e.target.value, 10);
+                                  applyAtomicMutation('修改 NPC 移动方式', (d) => {
+                                    d.objectEvents[idx].movementType = mt;
+                                  });
+                                }}
+                              >
+                                {manifest.constants.movements.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.name.replace('MOVEMENT_TYPE_', '')}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div className="field-grid-2">
+                              <div>
+                                <label className="field-lbl">隐藏控制 Flag ID</label>
+                                <input
+                                  type="number"
+                                  className="input mono"
+                                  value={ev.flagId}
+                                  onChange={(e) => {
+                                    const flg = parseInt(e.target.value, 10) || 0;
+                                    applyAtomicMutation('修改 NPC Flag', (d) => {
+                                      d.objectEvents[idx].flagId = flg;
+                                    });
+                                  }}
+                                />
+                              </div>
+                              <div>
+                                <label className="field-lbl">脚本 ROM 地址 (Hex)</label>
+                                <input
+                                  className="input mono"
+                                  value={`0x${ev.scriptPtr.toString(16).toUpperCase()}`}
+                                  onChange={(e) => {
+                                    const ptr = parseInt(e.target.value, 16) || 0;
+                                    applyAtomicMutation('修改 NPC 脚本指针', (d) => {
+                                      d.objectEvents[idx].scriptPtr = ptr;
+                                    });
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          </>
+                        );
+                      })()}
+                    </div>
+                  )}
+
+                  {selectedEvent?.kind === 'warp' && activeMap.warps[selectedEvent.index] && (
+                    <div className="card-box">
+                      {(() => {
+                        const idx = selectedEvent.index;
+                        const wp = activeMap.warps[idx];
+                        const destMap = manifest.groups
+                          .find((g) => g.index === wp.destMapGroup)
+                          ?.maps.find((m) => m.num === wp.destMapNum);
+                        return (
+                          <>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <span style={{ fontWeight: 600 }}>
+                                传送门 #{idx} ({wp.x}, {wp.y})
+                              </span>
+                              <button
+                                className="btn btn-sm btn-danger"
+                                onClick={() => {
+                                  applyAtomicMutation('删除传送门', (d) => {
+                                    d.warps.splice(idx, 1);
+                                  });
+                                  setSelectedEvent(null);
+                                }}
+                              >
+                                <Trash2 size={12} /> 删除
+                              </button>
+                            </div>
+
+                            <div>
+                              <label className="field-lbl">传送目标地图分组 (Group)</label>
+                              <select
+                                className="select"
+                                value={wp.destMapGroup}
+                                onChange={(e) => {
+                                  const g = parseInt(e.target.value, 10);
+                                  applyAtomicMutation('修改传送目标组', (d) => {
+                                    d.warps[idx].destMapGroup = g;
+                                    d.warps[idx].destMapNum = 0;
+                                  });
+                                }}
+                              >
+                                {manifest.groups.map((g) => (
+                                  <option key={g.index} value={g.index}>
+                                    {g.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="field-lbl">传送目标地图</label>
+                              <select
+                                className="select"
+                                value={wp.destMapNum}
+                                onChange={(e) => {
+                                  const n = parseInt(e.target.value, 10);
+                                  applyAtomicMutation('修改传送目标地图', (d) => {
+                                    d.warps[idx].destMapNum = n;
+                                  });
+                                }}
+                              >
+                                {(
+                                  manifest.groups.find((g) => g.index === wp.destMapGroup)?.maps ||
+                                  []
+                                ).map((m) => (
+                                  <option key={m.num} value={m.num}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="field-lbl">目标入口编号 (Dest Warp ID)</label>
+                              <input
+                                type="number"
+                                className="input mono"
+                                value={wp.destWarpId}
+                                onChange={(e) => {
+                                  const wid = parseInt(e.target.value, 10) || 0;
+                                  applyAtomicMutation('修改目标传送点序号', (d) => {
+                                    d.warps[idx].destWarpId = wid;
+                                  });
+                                }}
+                              />
+                            </div>
+
+                            {destMap && (
+                              <button
+                                className="btn btn-primary btn-sm"
+                                onClick={() => selectMap(wp.destMapGroup, wp.destMapNum)}
+                              >
+                                进门编辑目标地图 ({destMap.label.split(' · ')[0]}) →
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
+                    </div>
+                  )}
+
+                  {!selectedEvent && (
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: 6 }}>
+                      在地图上直接<b>点击或按住拖动</b>真实的 NPC 角色或橙色 <b>W</b> 传送门即可移动位置；点击传送门还可直接进门编辑室内地图！
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </aside>
+      </div>
+
+      {/* ==================== MODALS & TOAST ==================== */}
+      {showImportModal && (
+        <TileImportModal
+          engine={engine}
+          manifest={manifest}
+          currentMap={activeMap}
+          selectedMetatileId={selectedMetatileId}
+          onApplyMapMutation={applyAtomicMutation}
+          onNotify={notify}
+          onClose={() => setShowImportModal(false)}
+        />
+      )}
+
+      {emulatorRomBytes && (
+        <EmulatorModal
+          patchedRomBytes={emulatorRomBytes}
+          activeMapLabel={activeMap.label}
+          onNotify={notify}
+          onClose={() => setEmulatorRomBytes(null)}
+        />
+      )}
+
+      {toast && <div className="toast-float">{toast}</div>}
+    </div>
+  );
+}
+
+export default App;

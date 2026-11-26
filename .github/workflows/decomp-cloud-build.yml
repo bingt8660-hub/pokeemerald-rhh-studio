@@ -1,0 +1,35 @@
+name: Cloud Compile pokeemerald-expansion ROM
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_version:
+        description: 'pokeemerald-expansion 目标版本'
+        required: true
+        default: 'EMERALD'
+
+jobs:
+  build-rhh-rom:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Studio Repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM GBA GCC Toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils-arm-none-eabi gcc-arm-none-eabi libnewlib-arm-none-eabi libpng-dev pkg-config
+
+      - name: Clone & Compile rh-hideout/pokeemerald-expansion
+        run: |
+          git clone --depth 1 https://github.com/rh-hideout/pokeemerald-expansion.git /tmp/rhh
+          if [ -d "decomp-patches/data" ]; then
+            cp -r decomp-patches/data/* /tmp/rhh/data/
+          fi
+          make -C /tmp/rhh -j$(nproc)
+
+      - name: Upload Compiled 32MB GBA ROM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pokeemerald-rhh-compiled-gba
+          path: /tmp/rhh/pokeemerald.gba
