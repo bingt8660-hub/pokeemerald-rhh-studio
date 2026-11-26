@@ -4,6 +4,8 @@ const DB_NAME = 'rhh_emerald_studio_db_v1';
 const STORE_NAME = 'rom_blobs';
 const KEY_WORKING_ROM = 'working_rom_bytes';
 const KEY_WORKING_META = 'working_rom_meta';
+const KEY_CLEAN_BASE_ROM = 'clean_rhh_base_rom_bytes';
+const EXPECTED_FULL_ROM_BYTES = 32 * 1024 * 1024;
 
 export function resolvePublicUrl(relPath: string): string {
   const clean = relPath.replace(/^\/+/, '');
@@ -76,7 +78,58 @@ export async function loadWorkingRomFromCache(): Promise<{
   }
 }
 
-export async function clearWorkingRomCache(): Promise<void> {
+export async function saveCleanBaseRomToCache(romBytes: Uint8Array): Promise<void> {
+  try {
+    const db = await openIdb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put(new Uint8Array(romBytes), KEY_CLEAN_BASE_ROM);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // Ignore quota limits
+  }
+}
+
+export async function loadCleanBaseRomFromCache(): Promise<Uint8Array | null> {
+  try {
+    const db = await openIdb();
+    const bytes = await new Promise<Uint8Array | undefined>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(KEY_CLEAN_BASE_ROM);
+      tx.oncomplete = () => resolve(req.result);
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    if (bytes && bytes.byteLength === EXPECTED_FULL_ROM_BYTES) {
+      return new Uint8Array(bytes);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearWorkingRomOnly(): Promise<void> {
+  try {
+    const db = await openIdb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.delete(KEY_WORKING_ROM);
+      store.delete(KEY_WORKING_META);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore
+  }
+}
+
+export async function clearAllRomCaches(): Promise<void> {
   try {
     const db = await openIdb();
     await new Promise<void>((resolve, reject) => {
@@ -132,7 +185,7 @@ export async function fetchBuiltInRhhRom(
           writeCursor += value.byteLength;
           const dlPct = Math.min(85, Math.round((writeCursor / meta.totalGzBytes) * 82) + 5);
           onProgress(
-            `正在下载内置 pokeemerald-expansion ROM (${(writeCursor / 1024 / 1024).toFixed(1)} / ${(meta.totalGzBytes / 1024 / 1024).toFixed(1)} MB)...`,
+            `正在下载内置 pokeemerald-expansion 原版底座 (${(writeCursor / 1024 / 1024).toFixed(1)} / ${(meta.totalGzBytes / 1024 / 1024).toFixed(1)} MB)...`,
             dlPct
           );
         }
@@ -144,7 +197,7 @@ export async function fetchBuiltInRhhRom(
     }
   }
 
-  onProgress('正在解压 32MB 绿宝石 RHH 拓展版 ROM 镜像...', 90);
+  onProgress('正在解压 32MB 绿宝石 RHH 拓展版原版底座...', 90);
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('当前浏览器不支持原生 Gzip 解压，请点击「读取本地 .gba 文件」载入 ROM');
   }
@@ -155,6 +208,29 @@ export async function fetchBuiltInRhhRom(
     .pipeThrough(ds);
   const rawBuffer = await new Response(decompressedStream).arrayBuffer();
   const romBytes = new Uint8Array(rawBuffer);
-  onProgress('ROM 载入完成！正在解析 518 张地图...', 100);
+  if (romBytes.byteLength !== EXPECTED_FULL_ROM_BYTES) {
+    throw new Error(`内置原版底座解压大小异常 (${romBytes.byteLength} 字节)，请重试`);
+  }
+  await saveCleanBaseRomToCache(romBytes);
+  onProgress('原版底座就绪！正在解析 518 张地图...', 100);
   return romBytes;
+}
+
+/**
+ * Returns an untouched copy of the built-in 32MB RHH pokeemerald-expansion base ROM.
+ * Uses the dedicated clean IndexedDB cache for instant offline restore unless `forceRefetch` is true.
+ */
+export async function getOrFetchCleanBaseRom(
+  onProgress: (phase: string, percent: number) => void,
+  forceRefetch = false
+): Promise<Uint8Array> {
+  if (!forceRefetch) {
+    onProgress('正在从本地安全副本恢复纯净 RHH 原版底座...', 45);
+    const cachedClean = await loadCleanBaseRomFromCache();
+    if (cachedClean) {
+      onProgress('已从本地安全副本秒速恢复 32MB 原版底座！', 100);
+      return cachedClean;
+    }
+  }
+  return fetchBuiltInRhhRom(onProgress);
 }

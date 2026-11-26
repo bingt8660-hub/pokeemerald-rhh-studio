@@ -19,10 +19,12 @@ import {
   Redo2,
   RotateCcw,
   Search,
+  ShieldCheck,
   Sliders,
   Square,
   Trash2,
   Undo2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -42,9 +44,10 @@ import {
   RhhRomEngine,
 } from './rom/rhhRomEngine';
 import {
-  clearWorkingRomCache,
-  fetchBuiltInRhhRom,
+  clearAllRomCaches,
+  clearWorkingRomOnly,
   fetchManifest,
+  getOrFetchCleanBaseRom,
   loadWorkingRomFromCache,
   saveWorkingRomToCache,
 } from './rom/romStorage';
@@ -120,6 +123,7 @@ export function App() {
 
   // Modals & Toast
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
+  const [showRomManagerModal, setShowRomManagerModal] = useState<boolean>(false);
   const [emulatorRomBytes, setEmulatorRomBytes] = useState<Uint8Array | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -176,7 +180,7 @@ export function App() {
     });
   }, []);
 
-  // 1. Initial Manifest + Cached ROM Check
+  // 1. Initial Manifest + Cached ROM Check (auto-recovers if cached ROM is corrupted/incompatible)
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -188,15 +192,26 @@ export function App() {
         const cached = await loadWorkingRomFromCache();
         if (!mounted) return;
         if (cached) {
-          const eng = new RhhRomEngine(cached.bytes, mf);
-          setEngine(eng);
-          setRomSourceLabel(cached.sourceLabel);
-          const initialMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
-          modifiedMapsRef.current.set(initialMap.key, initialMap);
-          setActiveMap(initialMap);
-          setResizeW(initialMap.width);
-          setResizeH(initialMap.height);
-          syncHistoryUi(initialMap.key);
+          try {
+            const eng = new RhhRomEngine(cached.bytes, mf);
+            const initialMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
+            setEngine(eng);
+            setRomSourceLabel(cached.sourceLabel);
+            modifiedMapsRef.current.set(initialMap.key, initialMap);
+            setActiveMap(initialMap);
+            setResizeW(initialMap.width);
+            setResizeH(initialMap.height);
+            syncHistoryUi(initialMap.key);
+          } catch (cacheErr: any) {
+            // Cached working ROM was incompatible/corrupted — auto-clean so user is never stuck!
+            await clearWorkingRomOnly();
+            if (mounted) {
+              setBootPhase('准备就绪');
+              setBootError(
+                `上次缓存的外部 ROM 不兼容 (${cacheErr?.message || String(cacheErr)})，已自动清除损坏缓存。请直接点下方绿色按钮恢复内置 RHH 原版底座！`
+              );
+            }
+          }
         } else {
           setBootPhase('准备就绪');
         }
@@ -212,19 +227,23 @@ export function App() {
   const mountRomBuffer = useCallback(
     async (bytes: Uint8Array, label: string, persistCache = true) => {
       if (!manifest) return;
+      // Validate engine & map parsing BEFORE mutating any state or overwriting IndexedDB cache!
       const eng = new RhhRomEngine(bytes, manifest);
+      const startMap = eng.readMap(0, 9); // LittlerootTown
+
       modifiedMapsRef.current.clear();
       dirtyMapKeysRef.current.clear();
       historyMapRef.current.clear();
       setEngine(eng);
       setRomSourceLabel(label);
 
-      const startMap = eng.readMap(0, 9); // LittlerootTown
       modifiedMapsRef.current.set(startMap.key, startMap);
       setActiveMap(startMap);
       setResizeW(startMap.width);
       setResizeH(startMap.height);
       setSelectedEvent(null);
+      setShowRomManagerModal(false);
+      setMobileMapDrawerOpen(false);
       syncHistoryUi(startMap.key);
 
       if (persistCache) {
@@ -235,18 +254,56 @@ export function App() {
     [manifest, notify, syncHistoryUi]
   );
 
-  const handleLoadBuiltInRom = async () => {
+  const handleRestoreBuiltInBaseRom = async (forceRefetch = false) => {
     if (!manifest || isDownloadingRom) return;
     try {
       setBootError('');
       setIsDownloadingRom(true);
-      const romBytes = await fetchBuiltInRhhRom((phase, pct) => {
+      setBootPct(5);
+      setBootPhase(forceRefetch ? '正在清空缓存并重新拉取原版底座...' : '正在准备内置 RHH 原版底座...');
+      if (forceRefetch) {
+        await clearAllRomCaches();
+      } else {
+        await clearWorkingRomOnly();
+      }
+      const romBytes = await getOrFetchCleanBaseRom((phase, pct) => {
         setBootPhase(phase);
         setBootPct(pct);
-      });
+      }, forceRefetch);
       await mountRomBuffer(romBytes, 'pokeemerald-expansion (RHH 内置原版)', true);
     } catch (err: any) {
-      setBootError(err?.message || String(err));
+      const msg = err?.message || String(err);
+      setBootError(msg);
+      notify(`恢复原版底座失败: ${msg}`);
+    } finally {
+      setIsDownloadingRom(false);
+    }
+  };
+
+  const handleDownloadCleanBaseRom = async () => {
+    if (isDownloadingRom) return;
+    try {
+      setBootError('');
+      setIsDownloadingRom(true);
+      setBootPct(5);
+      setBootPhase('正在准备 32MB 纯净原版 RHH 底座 (.gba)...');
+      const cleanBytes = await getOrFetchCleanBaseRom((phase, pct) => {
+        setBootPhase(phase);
+        setBootPct(pct);
+      }, false);
+      const copy = new Uint8Array(cleanBytes.byteLength);
+      copy.set(cleanBytes);
+      const url = URL.createObjectURL(new Blob([copy], { type: 'application/octet-stream' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'pokeemerald-rhh-base.gba';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      notify('已导出纯净 32MB 绿宝石 RHH 拓展版原版底座 (pokeemerald-rhh-base.gba)！');
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      setBootError(msg);
+      notify(`下载原版底座失败: ${msg}`);
     } finally {
       setIsDownloadingRom(false);
     }
@@ -261,8 +318,9 @@ export function App() {
       const buf = new Uint8Array(await file.arrayBuffer());
       await mountRomBuffer(buf, file.name, true);
     } catch (err: any) {
-      setBootError(err?.message || String(err));
-      notify(`读取 ROM 失败: ${err?.message || String(err)}`);
+      const msg = err?.message || String(err);
+      setBootError(msg);
+      notify(`读取 ROM 失败 (已保留当前底座): ${msg}`);
     }
   };
 
@@ -273,8 +331,15 @@ export function App() {
       const key = `${group}:${num}`;
       let next = modifiedMapsRef.current.get(key);
       if (!next) {
-        next = engine.readMap(group, num);
-        modifiedMapsRef.current.set(key, next);
+        try {
+          next = engine.readMap(group, num);
+          modifiedMapsRef.current.set(key, next);
+        } catch (err: any) {
+          notify(
+            `读取该地图失败（可能加载了非 RHH 底座 ROM）：${err?.message || String(err)}，可点顶部「恢复原版」切回内置底座！`
+          );
+          return;
+        }
       }
       setActiveMap(next);
       setResizeW(next.width);
@@ -283,7 +348,7 @@ export function App() {
       setMobileMapDrawerOpen(false);
       syncHistoryUi(key);
     },
-    [engine, syncHistoryUi]
+    [engine, notify, syncHistoryUi]
   );
 
   // ==================== HISTORY (UNDO / REDO) ====================
@@ -382,7 +447,7 @@ export function App() {
   // Keyboard shortcuts: Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (showImportModal || emulatorRomBytes) return;
+      if (showImportModal || showRomManagerModal || emulatorRomBytes) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -397,7 +462,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo, showImportModal, emulatorRomBytes]);
+  }, [handleUndo, handleRedo, showImportModal, showRomManagerModal, emulatorRomBytes]);
 
   // ==================== REBUILD ATLAS & RENDER PALETTE / BORDER / MAP ====================
   const primaryTileset = activeMap?.primaryTileset ?? null;
@@ -1203,10 +1268,21 @@ export function App() {
                   id="btn-load-builtin-rhh"
                   style={{ height: 44, fontSize: 14 }}
                   disabled={!manifest}
-                  onClick={() => void handleLoadBuiltInRom()}
+                  onClick={() => void handleRestoreBuiltInBaseRom(false)}
                 >
                   <Gamepad2 size={18} />
-                  {manifest ? '一键载入内置绿宝石 RHH 拓展版 ROM (推荐)' : '正在连接引擎清单...'}
+                  {manifest ? '一键载入内置绿宝石 RHH 拓展版原版底座 (推荐)' : '正在连接引擎清单...'}
+                </button>
+
+                <button
+                  className="btn btn-amber"
+                  id="btn-download-clean-base"
+                  style={{ height: 40, fontSize: 13 }}
+                  disabled={!manifest}
+                  onClick={() => void handleDownloadCleanBaseRom()}
+                >
+                  <Download size={16} />
+                  下载 32MB 纯净原版 RHH 底座 (.gba) 到手机/电脑
                 </button>
 
                 <label
@@ -1241,11 +1317,13 @@ export function App() {
             )}
           </div>
         </div>
+        {toast && <div className="toast-float">{toast}</div>}
       </div>
     );
   }
 
   const selectedMetatileId = stamp.metatileIds[0] ?? 0;
+  const isExternalRom = Boolean(romSourceLabel && !romSourceLabel.includes('RHH 内置原版'));
 
   return (
     <div className="app-shell">
@@ -1309,6 +1387,16 @@ export function App() {
               onChange={handleLocalRomFile}
             />
           </label>
+
+          {/* Restore Clean Base ROM / Base ROM Manager (Always visible on mobile & desktop!) */}
+          <button
+            className={`btn btn-sm ${isExternalRom ? 'btn-danger' : ''}`}
+            id="btn-rom-manager"
+            onClick={() => setShowRomManagerModal(true)}
+            title="恢复内置 RHH 原版底座 ROM 或下载纯净原版底座 .gba"
+          >
+            <RotateCcw size={14} /> 恢复原版
+          </button>
 
           {/* Test in Built-in mGBA */}
           <button
@@ -1539,15 +1627,14 @@ export function App() {
             }}
           >
             <button
-              className="btn btn-sm btn-danger"
+              className="btn btn-sm btn-amber"
               style={{ width: '100%' }}
-              onClick={async () => {
-                if (!confirm('确定要清除浏览器缓存并重置回初始内置 RHH 原版 ROM 吗？')) return;
-                await clearWorkingRomCache();
-                await handleLoadBuiltInRom();
+              onClick={() => {
+                setMobileMapDrawerOpen(false);
+                setShowRomManagerModal(true);
               }}
             >
-              <RotateCcw size={12} /> 重置回初始原版 ROM
+              <RotateCcw size={12} /> 恢复原版底座 / 下载底座 ROM
             </button>
           </div>
         </aside>
@@ -2200,6 +2287,145 @@ export function App() {
           onNotify={notify}
           onClose={() => setShowImportModal(false)}
         />
+      )}
+
+      {showRomManagerModal && (
+        <div
+          className="modal-overlay"
+          onClick={() => {
+            if (!isDownloadingRom) setShowRomManagerModal(false);
+          }}
+        >
+          <div
+            className="modal-window"
+            style={{ width: 'min(520px, 100%)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="panel-head" style={{ height: 44, padding: '0 14px' }}>
+              <span
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  color: 'var(--text-primary)',
+                  fontSize: 13.5,
+                }}
+              >
+                <ShieldCheck size={16} color="var(--accent-jade-bright)" />
+                原版底座 ROM 恢复与下载管理
+              </span>
+              <button
+                className="btn btn-sm btn-icon"
+                disabled={isDownloadingRom}
+                onClick={() => setShowRomManagerModal(false)}
+                aria-label="关闭"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div
+              className="panel-body"
+              style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}
+            >
+              <div className="card-box">
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>当前正在编辑的 ROM：</div>
+                <div style={{ fontWeight: 600, fontSize: 13.5, wordBreak: 'break-all' }}>
+                  {romSourceLabel || 'pokeemerald-expansion (RHH 内置原版)'}
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="badge">游戏代号: {engine.getRomHeaderInfo().code || 'BPEE'}</span>
+                  <span className="badge">
+                    剩余可写空间: {(engine.getRomHeaderInfo().freeRemainingBytes / 1024 / 1024).toFixed(2)} MB
+                  </span>
+                </div>
+                {!romSourceLabel.includes('RHH 内置原版') && (
+                  <div
+                    style={{
+                      padding: 8,
+                      borderRadius: 6,
+                      background: 'var(--accent-amber-soft)',
+                      border: '1px solid hsla(38, 92%, 56%, 0.45)',
+                      color: 'var(--accent-amber)',
+                      fontSize: 12,
+                    }}
+                  >
+                    检测到当前加载的是外部本地 ROM；如果是不小心选错或显示异常，点下方绿色按钮即可秒速切回纯净的内置绿宝石 RHH 拓展版原版底座！
+                  </div>
+                )}
+              </div>
+
+              <div className="card-box" style={{ gap: 10 }}>
+                <button
+                  className="btn btn-primary"
+                  id="btn-confirm-restore-base"
+                  style={{ height: 42, fontSize: 13.5 }}
+                  disabled={isDownloadingRom}
+                  onClick={() => void handleRestoreBuiltInBaseRom(false)}
+                >
+                  <RotateCcw size={16} /> 一键恢复内置绿宝石 RHH 原版底座
+                </button>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: -4 }}>
+                  会清空当前误加载的其他 ROM 或未导出修改，直接恢复回干净完整的 518 张丰缘原版地图（若本地已有纯净副本可秒恢复，不耗流量）。
+                </div>
+
+                <button
+                  className="btn btn-amber"
+                  id="btn-modal-download-base"
+                  style={{ height: 40, fontSize: 13 }}
+                  disabled={isDownloadingRom}
+                  onClick={() => void handleDownloadCleanBaseRom()}
+                >
+                  <Download size={16} /> 下载纯净原版 RHH 底座 (.gba · 32MB) 到本地
+                </button>
+                <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: -4 }}>
+                  没有原版底座文件？点这里直接把干净未修改的 <code>pokeemerald-rhh-base.gba</code> 保存到手机/电脑，不影响当前画布上的编辑进度。
+                </div>
+
+                <label
+                  className="btn"
+                  style={{ height: 38, fontSize: 13, cursor: 'pointer' }}
+                >
+                  <FolderOpen size={15} /> 读取手机/电脑本地 .gba 文件...
+                  <input
+                    type="file"
+                    accept=".gba,application/octet-stream"
+                    style={{ display: 'none' }}
+                    onChange={handleLocalRomFile}
+                  />
+                </label>
+
+                <button
+                  className="btn btn-sm btn-danger"
+                  disabled={isDownloadingRom}
+                  onClick={() => void handleRestoreBuiltInBaseRom(true)}
+                >
+                  强制清空全部缓存并从云端重新下载原版底座
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isDownloadingRom && (
+        <div className="modal-overlay" style={{ zIndex: 700 }}>
+          <div
+            className="modal-window"
+            style={{ width: 'min(440px, 100%)', padding: 20, gap: 12 }}
+          >
+            <div style={{ fontWeight: 600, fontSize: 14 }}>
+              正在处理绿宝石 RHH 原版底座 ROM...
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+              <span>{bootPhase}</span>
+              <span className="mono">{bootPct}%</span>
+            </div>
+            <div className="progress-track">
+              <div className="progress-fill" style={{ width: `${bootPct}%` }} />
+            </div>
+          </div>
+        </div>
       )}
 
       {emulatorRomBytes && (
