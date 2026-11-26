@@ -3,14 +3,18 @@ import type {
   BgEventData,
   CoordEventData,
   DecodedTileset,
+  DecompMapScriptsEntry,
   EditableMapState,
   MapConnectionData,
   MapHistorySnapshot,
+  MapWildEncounters,
   NpcSpriteBitmap,
   ObjectEventData,
   RgbColor,
   RhhManifest,
   WarpEventData,
+  WildEncounterAreaData,
+  WildMonSlot,
 } from './types';
 
 const ROM_BASE = 0x08000000;
@@ -54,6 +58,58 @@ export function cloneDecodedTileset(ts: DecodedTileset): DecodedTileset {
   };
 }
 
+export function cloneWildArea(area: WildEncounterAreaData | null): WildEncounterAreaData | null {
+  if (!area) return null;
+  return {
+    encounterRate: area.encounterRate,
+    mons: area.mons.map((m) => ({ ...m })),
+  };
+}
+
+export function cloneWildEncounters(enc: MapWildEncounters | null): MapWildEncounters | null {
+  if (!enc) return null;
+  return {
+    land: cloneWildArea(enc.land),
+    water: cloneWildArea(enc.water),
+    rockSmash: cloneWildArea(enc.rockSmash),
+    fishing: cloneWildArea(enc.fishing),
+  };
+}
+
+export function attachDecompMetadataToMap(
+  map: EditableMapState,
+  decomp?: DecompMapScriptsEntry
+): EditableMapState {
+  if (!decomp) return map;
+  return {
+    ...map,
+    scriptsInc: map.scriptsInc ?? decomp.scriptsInc ?? '',
+    objectEvents: map.objectEvents.map((ev, idx) => {
+      const mIdx = typeof ev.origIndex === 'number' ? ev.origIndex : idx;
+      const meta = decomp.objectEventsMeta[mIdx];
+      if (!meta) return ev;
+      return {
+        ...ev,
+        origIndex: mIdx,
+        localIdSymbol: ev.localIdSymbol ?? meta.localIdSymbol,
+        scriptSymbol: ev.scriptSymbol ?? meta.scriptSymbol,
+        flagSymbol: ev.flagSymbol ?? meta.flagSymbol,
+        trainerTypeSymbol: ev.trainerTypeSymbol ?? meta.trainerTypeSymbol,
+      };
+    }),
+    coordEvents: map.coordEvents.map((ce, idx) => {
+      const mIdx = typeof ce.origIndex === 'number' ? ce.origIndex : idx;
+      const meta = decomp.coordEventsMeta[mIdx];
+      return meta ? { ...ce, origIndex: mIdx, scriptSymbol: ce.scriptSymbol ?? meta.scriptSymbol } : ce;
+    }),
+    bgEvents: map.bgEvents.map((bg, idx) => {
+      const mIdx = typeof bg.origIndex === 'number' ? bg.origIndex : idx;
+      const meta = decomp.bgEventsMeta[mIdx];
+      return meta ? { ...bg, origIndex: mIdx, scriptSymbol: bg.scriptSymbol ?? meta.scriptSymbol } : bg;
+    }),
+  };
+}
+
 export function createMapSnapshot(map: EditableMapState, description: string): MapHistorySnapshot {
   return {
     description,
@@ -74,6 +130,10 @@ export function createMapSnapshot(map: EditableMapState, description: string): M
     weather: map.weather,
     mapType: map.mapType,
     flagsByte: map.flagsByte,
+    scriptsInc: map.scriptsInc,
+    scriptsDirty: map.scriptsDirty,
+    wildEncounters: cloneWildEncounters(map.wildEncounters),
+    wildEncountersDirty: map.wildEncountersDirty,
   };
 }
 
@@ -97,6 +157,10 @@ export function applySnapshotToMap(map: EditableMapState, snap: MapHistorySnapsh
     weather: snap.weather,
     mapType: snap.mapType,
     flagsByte: snap.flagsByte,
+    scriptsInc: snap.scriptsInc,
+    scriptsDirty: snap.scriptsDirty,
+    wildEncounters: cloneWildEncounters(snap.wildEncounters),
+    wildEncountersDirty: snap.wildEncountersDirty,
   };
 }
 
@@ -105,6 +169,9 @@ export class RhhRomEngine {
   public dv: DataView;
   public manifest: RhhManifest;
   public gMapGroupsOffset: number;
+  public gWildMonHeadersOffset: number;
+  private wildHeadersCapacity: number;
+  private allocHeaderOffset: number;
   private nextFreeOffset: number;
   private primaryTilesetCache = new Map<number, DecodedTileset>();
   private npcSpriteCache = new Map<string, NpcSpriteBitmap | null>();
@@ -131,8 +198,9 @@ export class RhhRomEngine {
     // Locate gMapGroups (exact manifest offset first, heuristic scan fallback for recompiled RHH ROMs)
     this.gMapGroupsOffset = this.resolveMapGroupsOffset();
 
-    // Initialize free-space allocator at 0x01A00000
+    // Initialize free-space allocator at manifest.freeSpaceStart (default 0x01A00000)
     const allocHeaderOff = manifest.freeSpaceStart;
+    this.allocHeaderOffset = allocHeaderOff;
     const magic = this.dv.getUint32(allocHeaderOff, true);
     if (magic === STUDIO_ALLOC_MAGIC) {
       const savedNext = this.dv.getUint32(allocHeaderOff + 4, true);
@@ -142,14 +210,26 @@ export class RhhRomEngine {
         this.nextFreeOffset = allocHeaderOff + 64;
       }
     } else {
-      // Find safe start if custom ROM used space above 0x01A00000
       let safeStart = allocHeaderOff;
       if (this.rom[safeStart] !== 0xff && this.rom[safeStart] !== 0x00) {
         safeStart = this.findTrailingFreeSpace();
       }
+      this.allocHeaderOffset = safeStart;
+      this.rom.fill(0x00, safeStart, safeStart + 64);
       this.dv.setUint32(safeStart, STUDIO_ALLOC_MAGIC, true);
       this.dv.setUint32(safeStart + 4, safeStart + 64, true);
       this.nextFreeOffset = safeStart + 64;
+    }
+
+    // Resolve gWildMonHeaders table offset (check Studio-relocated slot first, then manifest)
+    const relocatedWildOff = this.dv.getUint32(this.allocHeaderOffset + 8, true);
+    const relocatedWildCap = this.dv.getUint32(this.allocHeaderOffset + 12, true);
+    if (relocatedWildOff >= this.allocHeaderOffset + 64 && relocatedWildOff < FULL_32MB && relocatedWildCap > 0) {
+      this.gWildMonHeadersOffset = relocatedWildOff;
+      this.wildHeadersCapacity = relocatedWildCap;
+    } else {
+      this.gWildMonHeadersOffset = manifest.tables.gWildMonHeadersOffset ?? -1;
+      this.wildHeadersCapacity = manifest.tables.wildMonHeaderCount ?? 0;
     }
 
     this.indexObjectPalettes();
@@ -227,8 +307,8 @@ export class RhhRomEngine {
     this.rom.fill(0x00, start, start + alignedLen);
     this.nextFreeOffset = start + alignedLen;
     // Persist allocator cursor in header
-    if (this.dv.getUint32(this.manifest.freeSpaceStart, true) === STUDIO_ALLOC_MAGIC) {
-      this.dv.setUint32(this.manifest.freeSpaceStart + 4, this.nextFreeOffset, true);
+    if (this.dv.getUint32(this.allocHeaderOffset, true) === STUDIO_ALLOC_MAGIC) {
+      this.dv.setUint32(this.allocHeaderOffset + 4, this.nextFreeOffset, true);
     }
     return start;
   }
@@ -610,6 +690,7 @@ export class RhhRomEngine {
             trainerRangeOrBerryId: this.dv.getUint16(o + 14, true),
             scriptPtr: this.dv.getUint32(o + 16, true),
             flagId: this.dv.getUint16(o + 20, true),
+            origIndex: i,
           });
         }
       }
@@ -638,6 +719,7 @@ export class RhhRomEngine {
             triggerVar: this.dv.getUint16(o + 6, true),
             triggerValue: this.dv.getUint16(o + 8, true),
             scriptPtr: this.dv.getUint32(o + 12, true),
+            origIndex: i,
           });
         }
       }
@@ -651,6 +733,7 @@ export class RhhRomEngine {
             elevation: this.dv.getUint8(o + 4),
             kind: this.dv.getUint8(o + 5),
             payloadU32: this.dv.getUint32(o + 8, true),
+            origIndex: i,
           });
         }
       }
@@ -707,12 +790,171 @@ export class RhhRomEngine {
       coordEvents,
       bgEvents,
       connections,
+      scriptsInc: null,
+      scriptsDirty: false,
+      wildEncounters: this.readMapWildEncounters(group, num),
+      wildEncountersDirty: false,
     };
   }
 
   /**
+   * Reads wild Pokémon encounters for a map directly from `gWildMonHeaders` in the 32MB ROM.
+   * ARM GCC ABI verified: sizeof(WildPokemonHeader) = 84, encounterTypes[4] at +4, each 20 bytes.
+   */
+  public readMapWildEncounters(group: number, num: number): MapWildEncounters | null {
+    const base = this.gWildMonHeadersOffset;
+    if (base < 0 || base + 84 > this.rom.length) return null;
+
+    const readArea = (infoPtr: number, slotCount: number): WildEncounterAreaData | null => {
+      const infoOff = ptrToOffset(infoPtr, this.rom.length);
+      if (infoOff < 0 || infoOff + 8 > this.rom.length) return null;
+      const encounterRate = this.dv.getUint8(infoOff);
+      const arrOff = ptrToOffset(this.dv.getUint32(infoOff + 4, true), this.rom.length);
+      if (arrOff < 0 || arrOff + slotCount * 4 > this.rom.length) return null;
+      const mons: WildMonSlot[] = [];
+      for (let s = 0; s < slotCount; s++) {
+        const o = arrOff + s * 4;
+        mons.push({
+          minLevel: this.dv.getUint8(o),
+          maxLevel: this.dv.getUint8(o + 1),
+          speciesId: this.dv.getUint16(o + 2, true),
+        });
+      }
+      return { encounterRate, mons };
+    };
+
+    for (let i = 0; i < 512; i++) {
+      const off = base + i * 84;
+      if (off + 84 > this.rom.length) break;
+      const g = this.dv.getUint8(off);
+      const n = this.dv.getUint8(off + 1);
+      if (g === 0xff && n === 0xff) break;
+      if (g === group && n === num) {
+        // Prefer TIME_MORNING (index 0, RHH default fallback), fall back to Day (1) if null
+        const pickPtr = (fieldOff: number) => {
+          for (let tod = 0; tod < 4; tod++) {
+            const p = this.dv.getUint32(off + 4 + tod * 20 + fieldOff, true);
+            if (p >= ROM_BASE) return p;
+          }
+          return 0;
+        };
+        return {
+          land: readArea(pickPtr(0), 12),
+          water: readArea(pickPtr(4), 5),
+          rockSmash: readArea(pickPtr(8), 5),
+          fishing: readArea(pickPtr(12), 10),
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Writes updated wild encounters directly into `gWildMonHeaders` in the 32MB ROM.
+   * If the map had no original wild encounter entry (e.g., LittlerootTown), safely relocates
+   * & expands `gWildMonHeaders` into Studio free space and updates all code literal pool pointers!
+   */
+  public writeMapWildEncounters(group: number, num: number, enc: MapWildEncounters | null): void {
+    if (this.gWildMonHeadersOffset < 0) return;
+
+    // 1. Scan current table for existing entry or end sentinel
+    let entryOff = -1;
+    let count = 0;
+    for (let i = 0; i < 512; i++) {
+      const off = this.gWildMonHeadersOffset + i * 84;
+      if (off + 84 > this.rom.length) break;
+      const g = this.dv.getUint8(off);
+      const n = this.dv.getUint8(off + 1);
+      if (g === 0xff && n === 0xff) break;
+      if (g === group && n === num) {
+        entryOff = off;
+      }
+      count++;
+    }
+
+    // 2. If adding wild encounters to a map not yet in gWildMonHeaders, expand table if needed
+    if (entryOff < 0) {
+      if (!enc || (!enc.land && !enc.water && !enc.rockSmash && !enc.fishing)) return;
+      const needRelocate =
+        this.gWildMonHeadersOffset < this.allocHeaderOffset ||
+        count + 2 > this.wildHeadersCapacity;
+
+      if (needRelocate) {
+        const newCap = Math.max(count + 48, 180);
+        const newTableOff = this.allocBytes(newCap * 84);
+        // Copy all existing entries + sentinel
+        this.rom.set(
+          this.rom.subarray(this.gWildMonHeadersOffset, this.gWildMonHeadersOffset + (count + 1) * 84),
+          newTableOff
+        );
+        // Repoint all code literal-pool references from old gWildMonHeaders ptr to new ptr
+        const oldPtr = offsetToPtr(this.gWildMonHeadersOffset);
+        const newPtr = offsetToPtr(newTableOff);
+        const manifestRefs = this.manifest.tables.wildMonHeaderRefs;
+        if (manifestRefs && manifestRefs.length > 0) {
+          for (const refOff of manifestRefs) {
+            if (this.dv.getUint32(refOff, true) === oldPtr) {
+              this.dv.setUint32(refOff, newPtr, true);
+            }
+          }
+        } else {
+          for (let i = 0; i < 0x00480000; i += 4) {
+            if (this.dv.getUint32(i, true) === oldPtr) {
+              this.dv.setUint32(i, newPtr, true);
+            }
+          }
+        }
+        this.gWildMonHeadersOffset = newTableOff;
+        this.wildHeadersCapacity = newCap;
+        this.dv.setUint32(this.allocHeaderOffset + 8, newTableOff, true);
+        this.dv.setUint32(this.allocHeaderOffset + 12, newCap, true);
+      }
+
+      // Append new entry at `count` and push sentinel to `count + 1`
+      entryOff = this.gWildMonHeadersOffset + count * 84;
+      this.rom.fill(0x00, entryOff, entryOff + 84);
+      this.dv.setUint8(entryOff, group & 0xff);
+      this.dv.setUint8(entryOff + 1, num & 0xff);
+      const nextSentinel = entryOff + 84;
+      this.rom.fill(0x00, nextSentinel, nextSentinel + 84);
+      this.dv.setUint8(nextSentinel, 0xff);
+      this.dv.setUint8(nextSentinel + 1, 0xff);
+    }
+
+    const writeArea = (area: WildEncounterAreaData | null, expectedSlots: number): number => {
+      if (!area || area.mons.length === 0) return 0;
+      const arrOff = this.allocBytes(expectedSlots * 4);
+      for (let s = 0; s < expectedSlots; s++) {
+        const slot = area.mons[s] || area.mons[area.mons.length - 1];
+        const o = arrOff + s * 4;
+        this.dv.setUint8(o, Math.max(1, Math.min(100, slot.minLevel)));
+        this.dv.setUint8(o + 1, Math.max(1, Math.min(100, slot.maxLevel)));
+        this.dv.setUint16(o + 2, slot.speciesId & 0xffff, true);
+      }
+      const infoOff = this.allocBytes(8);
+      this.dv.setUint8(infoOff, Math.max(0, Math.min(255, area.encounterRate)));
+      this.dv.setUint32(infoOff + 4, offsetToPtr(arrOff), true);
+      return offsetToPtr(infoOff);
+    };
+
+    const landPtr = enc ? writeArea(enc.land, 12) : 0;
+    const waterPtr = enc ? writeArea(enc.water, 5) : 0;
+    const rockPtr = enc ? writeArea(enc.rockSmash, 5) : 0;
+    const fishPtr = enc ? writeArea(enc.fishing, 10) : 0;
+
+    // Populate all 4 TIMES_OF_DAY slots so edits take effect whether OW_TIME_OF_DAY_ENCOUNTERS is on or off!
+    for (let tod = 0; tod < 4; tod++) {
+      const base = entryOff + 4 + tod * 20;
+      this.dv.setUint32(base, landPtr, true);
+      this.dv.setUint32(base + 4, waterPtr, true);
+      this.dv.setUint32(base + 8, rockPtr, true);
+      this.dv.setUint32(base + 12, fishPtr, true);
+    }
+  }
+
+  /**
    * Commits an EditableMapState directly into the 32MB GBA ROM binary (`this.rom`),
-   * repointing blockdata, border, custom secondary tilesets, and events into Studio Free Space
+   * repointing blockdata, border, custom secondary tilesets, events, and wild encounters into Studio Free Space
    * (and reusing Studio-allocated blocks in-place on subsequent saves of the same map!).
    */
   public writeMapToRom(map: EditableMapState): void {
@@ -745,11 +987,9 @@ export class RhhRomEngine {
     const neededMapBytes = map.blockdata.length * 2;
 
     let targetMapOff: number;
-    if (oldMapOff >= this.manifest.freeSpaceStart && oldWidth * oldHeight * 2 >= neededMapBytes) {
+    if (oldMapOff >= this.allocHeaderOffset && oldWidth * oldHeight * 2 >= neededMapBytes) {
       targetMapOff = oldMapOff;
     } else if (oldWidth * oldHeight === map.blockdata.length && oldMapOff >= 0) {
-      // Same exact dimensions: still safer to allocate in Studio free space once in case 2 maps share layout?
-      // Wait: if they share `MapLayout`, they are literally the same layout! Writing in-place when size matches saves free space!
       targetMapOff = oldMapOff;
     } else {
       targetMapOff = this.allocBytes(neededMapBytes);
@@ -869,6 +1109,11 @@ export class RhhRomEngine {
       this.dv.setInt32(connsStructOff, map.connections.length, true);
       this.dv.setUint32(connsStructOff + 4, offsetToPtr(connsArrOff), true);
       this.dv.setUint32(headerOff + 12, offsetToPtr(connsStructOff), true);
+    }
+
+    // 7. Write Wild Encounters if modified (keep wildEncountersDirty=true for Decomp Sync export!)
+    if (map.wildEncountersDirty) {
+      this.writeMapWildEncounters(map.group, map.num, map.wildEncounters);
     }
 
     this.fixGbaHeaderChecksum();

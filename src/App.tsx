@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   Brush,
   ChevronDown,
   ChevronUp,
+  Code2,
   Download,
   FolderOpen,
   Gamepad2,
+  GitBranch,
   Grid,
   Hand,
   Layers,
@@ -21,6 +24,7 @@ import {
   Search,
   ShieldCheck,
   Sliders,
+  Sprout,
   Square,
   Trash2,
   Undo2,
@@ -28,8 +32,11 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { DecompSyncModal } from './components/DecompSyncModal';
 import { EmulatorModal } from './components/EmulatorModal';
+import { ScriptEditorModal } from './components/ScriptEditorModal';
 import { TileImportModal } from './components/TileImportModal';
+import { WildEncounterPanel } from './components/WildEncounterPanel';
 import {
   exportDecompMapZip,
   npcBitmapToCanvas,
@@ -39,26 +46,38 @@ import {
 } from './rom/canvasRenderer';
 import {
   applySnapshotToMap,
+  attachDecompMetadataToMap,
   cloneDecodedTileset,
+  cloneWildEncounters,
   createMapSnapshot,
   RhhRomEngine,
 } from './rom/rhhRomEngine';
 import {
   clearAllRomCaches,
   clearWorkingRomOnly,
+  fetchDecompScriptsBundle,
   fetchManifest,
+  fetchSpeciesList,
   getOrFetchCleanBaseRom,
   loadWorkingRomFromCache,
   saveWorkingRomToCache,
 } from './rom/romStorage';
+import {
+  buildUnifiedStudioPatch,
+  findLocalIdReferencesInScript,
+} from './rom/studioPatchBuilder';
 import type { MultiTileStamp } from './rom/tileImporter';
 import type {
+  CustomSourceFile,
+  DecompScriptsBundle,
   EditableMapState,
   MapHistorySnapshot,
   RhhManifest,
+  SpeciesEntry,
+  StudioConfigFlags,
 } from './rom/types';
 
-type EditLayer = 'metatile' | 'collision' | 'events' | 'header';
+type EditLayer = 'metatile' | 'collision' | 'events' | 'wild' | 'header';
 type MapTool = 'brush' | 'bucket' | 'rect' | 'picker' | 'pan';
 
 interface MapHistoryQueues {
@@ -68,8 +87,23 @@ interface MapHistoryQueues {
 
 const MAX_UNDO_STEPS = 60;
 
+const DEFAULT_CONFIG_FLAGS: StudioConfigFlags = {
+  OW_FOLLOWERS_ENABLED: false,
+  OW_FOLLOWERS_BOBBING: true,
+  OW_FOLLOWERS_POKEBALLS: true,
+  OW_FOLLOWERS_WEATHER_FORMS: false,
+  OW_FOLLOWERS_COPY_WILD_PKMN: false,
+  OW_RUNNING_INDOORS: true,
+  OW_TIME_OF_DAY_ENCOUNTERS: false,
+  FNPC_ENABLE_NPC_FOLLOWERS: false,
+};
+
 export function App() {
   const [manifest, setManifest] = useState<RhhManifest | null>(null);
+  const [speciesList, setSpeciesList] = useState<SpeciesEntry[]>([]);
+  const builtInManifestRef = useRef<RhhManifest | null>(null);
+  const builtInScriptsRef = useRef<DecompScriptsBundle | null>(null);
+  const decompScriptsRef = useRef<DecompScriptsBundle | null>(null);
   const [engine, setEngine] = useState<RhhRomEngine | null>(null);
   const [romSourceLabel, setRomSourceLabel] = useState<string>('');
 
@@ -78,17 +112,23 @@ export function App() {
   const [isDownloadingRom, setIsDownloadingRom] = useState<boolean>(false);
   const [bootError, setBootError] = useState<string>('');
 
+  // Unified Decomp Project State (Config Toggles + Custom C/Pory Files + Touched Maps)
+  const [configFlags, setConfigFlags] = useState<StudioConfigFlags>(DEFAULT_CONFIG_FLAGS);
+  const [customFiles, setCustomFiles] = useState<CustomSourceFile[]>([]);
+
   // Map Working States & Per-Map Undo/Redo History
   const [activeMap, setActiveMap] = useState<EditableMapState | null>(null);
   const modifiedMapsRef = useRef<Map<string, EditableMapState>>(new Map());
   const dirtyMapKeysRef = useRef<Set<string>>(new Set());
+  const sessionTouchedMapKeysRef = useRef<Set<string>>(new Set());
   const historyMapRef = useRef<Map<string, MapHistoryQueues>>(new Map());
   const [historyUi, setHistoryUi] = useState<{
     undoCount: number;
     redoCount: number;
     lastUndoDesc: string;
     dirtyKeys: string[];
-  }>({ undoCount: 0, redoCount: 0, lastUndoDesc: '', dirtyKeys: [] });
+    touchedCount: number;
+  }>({ undoCount: 0, redoCount: 0, lastUndoDesc: '', dirtyKeys: [], touchedCount: 0 });
 
   // UI & Tool State
   const [layer, setLayer] = useState<EditLayer>('metatile');
@@ -124,6 +164,21 @@ export function App() {
   // Modals & Toast
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
   const [showRomManagerModal, setShowRomManagerModal] = useState<boolean>(false);
+  const [showDecompSyncModal, setShowDecompSyncModal] = useState<boolean>(false);
+  const [decompSummary, setDecompSummary] = useState<{
+    modifiedMaps: string[];
+    modifiedTilesets: string[];
+    modifiedScripts: string[];
+    modifiedWilds: string[];
+    changedConfigCount: number;
+  }>({
+    modifiedMaps: [],
+    modifiedTilesets: [],
+    modifiedScripts: [],
+    modifiedWilds: [],
+    changedConfigCount: 0,
+  });
+  const [scriptEditorNpcIdx, setScriptEditorNpcIdx] = useState<number | null | undefined>(undefined);
   const [emulatorRomBytes, setEmulatorRomBytes] = useState<Uint8Array | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -176,25 +231,40 @@ export function App() {
       undoCount: q.undo.length,
       redoCount: q.redo.length,
       lastUndoDesc: q.undo.length > 0 ? q.undo[q.undo.length - 1].description : '',
-      dirtyKeys: Array.from(dirtyMapKeysRef.current),
+      dirtyKeys: Array.from(sessionTouchedMapKeysRef.current),
+      touchedCount: sessionTouchedMapKeysRef.current.size,
     });
   }, []);
 
-  // 1. Initial Manifest + Cached ROM Check (auto-recovers if cached ROM is corrupted/incompatible)
+  // 1. Initial Manifest + Species Dictionary + Decomp Scripts + Cached ROM Check
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
-        const mf = await fetchManifest();
+        const [mf, spList, scrBundle] = await Promise.all([
+          fetchManifest(),
+          fetchSpeciesList().catch(() => [] as SpeciesEntry[]),
+          fetchDecompScriptsBundle().catch(() => ({}) as DecompScriptsBundle),
+        ]);
         if (!mounted) return;
-        setManifest(mf);
+        builtInManifestRef.current = mf;
+        builtInScriptsRef.current = scrBundle;
+        setSpeciesList(spList);
 
         const cached = await loadWorkingRomFromCache();
         if (!mounted) return;
         if (cached) {
           try {
-            const eng = new RhhRomEngine(cached.bytes, mf);
-            const initialMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
+            const activeMf = cached.customManifest || mf;
+            const activeScr = cached.customScripts || scrBundle;
+            decompScriptsRef.current = activeScr;
+            setManifest(activeMf);
+            if (activeMf.activeConfigFlags) {
+              setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...activeMf.activeConfigFlags });
+            }
+            const eng = new RhhRomEngine(cached.bytes, activeMf);
+            const rawMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
+            const initialMap = attachDecompMetadataToMap(rawMap, activeScr[rawMap.name]);
             setEngine(eng);
             setRomSourceLabel(cached.sourceLabel);
             modifiedMapsRef.current.set(initialMap.key, initialMap);
@@ -203,9 +273,10 @@ export function App() {
             setResizeH(initialMap.height);
             syncHistoryUi(initialMap.key);
           } catch (cacheErr: any) {
-            // Cached working ROM was incompatible/corrupted — auto-clean so user is never stuck!
             await clearWorkingRomOnly();
             if (mounted) {
+              decompScriptsRef.current = scrBundle;
+              setManifest(mf);
               setBootPhase('准备就绪');
               setBootError(
                 `上次缓存的外部 ROM 不兼容 (${cacheErr?.message || String(cacheErr)})，已自动清除损坏缓存。请直接点下方绿色按钮恢复内置 RHH 原版底座！`
@@ -213,6 +284,11 @@ export function App() {
             }
           }
         } else {
+          decompScriptsRef.current = scrBundle;
+          setManifest(mf);
+          if (mf.activeConfigFlags) {
+            setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...mf.activeConfigFlags });
+          }
           setBootPhase('准备就绪');
         }
       } catch (err: any) {
@@ -225,14 +301,36 @@ export function App() {
   }, [syncHistoryUi]);
 
   const mountRomBuffer = useCallback(
-    async (bytes: Uint8Array, label: string, persistCache = true) => {
-      if (!manifest) return;
+    async (
+      bytes: Uint8Array,
+      label: string,
+      persistCache = true,
+      overrideManifest?: RhhManifest | null,
+      overrideScripts?: DecompScriptsBundle | null
+    ) => {
+      const targetMf = overrideManifest || manifest || builtInManifestRef.current;
+      if (!targetMf) return;
+      const targetScr =
+        overrideScripts !== undefined
+          ? overrideScripts || builtInScriptsRef.current || {}
+          : decompScriptsRef.current || builtInScriptsRef.current || {};
+
       // Validate engine & map parsing BEFORE mutating any state or overwriting IndexedDB cache!
-      const eng = new RhhRomEngine(bytes, manifest);
-      const startMap = eng.readMap(0, 9); // LittlerootTown
+      const eng = new RhhRomEngine(bytes, targetMf);
+      const rawStart = eng.readMap(0, 9); // LittlerootTown
+      const startMap = attachDecompMetadataToMap(rawStart, targetScr[rawStart.name]);
+
+      if (overrideManifest) {
+        setManifest(overrideManifest);
+        if (overrideManifest.activeConfigFlags) {
+          setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...overrideManifest.activeConfigFlags });
+        }
+      }
+      decompScriptsRef.current = targetScr;
 
       modifiedMapsRef.current.clear();
       dirtyMapKeysRef.current.clear();
+      sessionTouchedMapKeysRef.current.clear();
       historyMapRef.current.clear();
       setEngine(eng);
       setRomSourceLabel(label);
@@ -247,7 +345,13 @@ export function App() {
       syncHistoryUi(startMap.key);
 
       if (persistCache) {
-        await saveWorkingRomToCache(eng.rom, label);
+        const isBuiltInBase = overrideManifest === builtInManifestRef.current;
+        await saveWorkingRomToCache(
+          eng.rom,
+          label,
+          isBuiltInBase ? null : overrideManifest !== undefined ? overrideManifest : undefined,
+          isBuiltInBase ? null : overrideScripts !== undefined ? overrideScripts : undefined
+        );
       }
       notify(`成功读取 ROM：${label} (${eng.getRomHeaderInfo().code})，共 518 张地图已就绪！`);
     },
@@ -255,7 +359,8 @@ export function App() {
   );
 
   const handleRestoreBuiltInBaseRom = async (forceRefetch = false) => {
-    if (!manifest || isDownloadingRom) return;
+    const baseMf = builtInManifestRef.current || manifest;
+    if (!baseMf || isDownloadingRom) return;
     try {
       setBootError('');
       setIsDownloadingRom(true);
@@ -270,7 +375,17 @@ export function App() {
         setBootPhase(phase);
         setBootPct(pct);
       }, forceRefetch);
-      await mountRomBuffer(romBytes, 'pokeemerald-expansion (RHH 内置原版)', true);
+      setConfigFlags({
+        ...DEFAULT_CONFIG_FLAGS,
+        ...(baseMf.activeConfigFlags || {}),
+      });
+      await mountRomBuffer(
+        romBytes,
+        'pokeemerald-expansion (RHH 内置原版)',
+        true,
+        baseMf,
+        builtInScriptsRef.current
+      );
     } catch (err: any) {
       const msg = err?.message || String(err);
       setBootError(msg);
@@ -324,7 +439,7 @@ export function App() {
     }
   };
 
-  // Switch Map preserving edits & Undo history per map
+  // Switch Map preserving edits, scripts, wild encounters & Undo history per map
   const selectMap = useCallback(
     (group: number, num: number) => {
       if (!engine) return;
@@ -332,7 +447,8 @@ export function App() {
       let next = modifiedMapsRef.current.get(key);
       if (!next) {
         try {
-          next = engine.readMap(group, num);
+          const raw = engine.readMap(group, num);
+          next = attachDecompMetadataToMap(raw, decompScriptsRef.current?.[raw.name]);
           modifiedMapsRef.current.set(key, next);
         } catch (err: any) {
           notify(
@@ -359,6 +475,7 @@ export function App() {
       if (q.undo.length > MAX_UNDO_STEPS) q.undo.shift();
       q.redo = [];
       dirtyMapKeysRef.current.add(mapKey);
+      sessionTouchedMapKeysRef.current.add(mapKey);
       syncHistoryUi(mapKey);
     },
     [syncHistoryUi]
@@ -383,6 +500,7 @@ export function App() {
         coordEvents: activeMap.coordEvents.map((x) => ({ ...x })),
         bgEvents: activeMap.bgEvents.map((x) => ({ ...x })),
         connections: activeMap.connections.map((x) => ({ ...x })),
+        wildEncounters: cloneWildEncounters(activeMap.wildEncounters),
       };
       mutator(draft);
       pushSnapshotToUndo(activeMap.key, before);
@@ -420,6 +538,7 @@ export function App() {
     q.redo.push(createMapSnapshot(activeMap, snap.description));
     const restored = applySnapshotToMap(activeMap, snap);
     dirtyMapKeysRef.current.add(restored.key);
+    sessionTouchedMapKeysRef.current.add(restored.key);
     modifiedMapsRef.current.set(restored.key, restored);
     setActiveMap(restored);
     setResizeW(restored.width);
@@ -436,6 +555,7 @@ export function App() {
     q.undo.push(createMapSnapshot(activeMap, snap.description));
     const restored = applySnapshotToMap(activeMap, snap);
     dirtyMapKeysRef.current.add(restored.key);
+    sessionTouchedMapKeysRef.current.add(restored.key);
     modifiedMapsRef.current.set(restored.key, restored);
     setActiveMap(restored);
     setResizeW(restored.width);
@@ -447,7 +567,15 @@ export function App() {
   // Keyboard shortcuts: Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (showImportModal || showRomManagerModal || emulatorRomBytes) return;
+      if (
+        showImportModal ||
+        showRomManagerModal ||
+        showDecompSyncModal ||
+        scriptEditorNpcIdx !== undefined ||
+        emulatorRomBytes
+      ) {
+        return;
+      }
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -462,7 +590,15 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo, showImportModal, showRomManagerModal, emulatorRomBytes]);
+  }, [
+    handleUndo,
+    handleRedo,
+    showImportModal,
+    showRomManagerModal,
+    showDecompSyncModal,
+    scriptEditorNpcIdx,
+    emulatorRomBytes,
+  ]);
 
   // ==================== REBUILD ATLAS & RENDER PALETTE / BORDER / MAP ====================
   const primaryTileset = activeMap?.primaryTileset ?? null;
@@ -1398,6 +1534,45 @@ export function App() {
             <RotateCcw size={14} /> 恢复原版
           </button>
 
+          {/* Unified Decomp Sync & Cloud Build (Maps + Tilesets + Scripts + Wilds + Followers/C Systems) */}
+          <button
+            className="btn btn-sm btn-primary"
+            id="btn-decomp-sync"
+            onClick={() => {
+              const modMaps: string[] = [];
+              const modTiles = new Set<string>();
+              const modScripts: string[] = [];
+              const modWilds: string[] = [];
+              for (const k of sessionTouchedMapKeysRef.current) {
+                const m = modifiedMapsRef.current.get(k);
+                if (!m) continue;
+                modMaps.push(m.name);
+                if (m.secondaryTilesetDirty || m.secondaryTileset.isCustomAllocated) {
+                  modTiles.add(m.secondaryTileset.name);
+                }
+                if (m.scriptsDirty) modScripts.push(m.name);
+                if (m.wildEncountersDirty) modWilds.push(m.name);
+              }
+              const baseFlags = manifest.activeConfigFlags || DEFAULT_CONFIG_FLAGS;
+              let changedCfg = 0;
+              for (const key of Object.keys(DEFAULT_CONFIG_FLAGS) as (keyof StudioConfigFlags)[]) {
+                if (configFlags[key] !== baseFlags[key]) changedCfg++;
+              }
+              setDecompSummary({
+                modifiedMaps: modMaps,
+                modifiedTilesets: Array.from(modTiles),
+                modifiedScripts: modScripts,
+                modifiedWilds: modWilds,
+                changedConfigCount: changedCfg,
+              });
+              setShowDecompSyncModal(true);
+            }}
+            title="将地图、图块、NPC脚本、野生精灵与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
+          >
+            <GitBranch size={14} /> 源码合体
+            {historyUi.touchedCount > 0 ? ` (${historyUi.touchedCount})` : ''}
+          </button>
+
           {/* Test in Built-in mGBA */}
           <button
             className="btn btn-sm btn-primary"
@@ -1420,7 +1595,7 @@ export function App() {
           <button
             className="btn btn-sm desktop-only"
             onClick={() => void handleExportDecompZip()}
-            title="导出 pokeemerald-expansion 反编译源码文件包 (.zip)"
+            title="导出当前地图标准反编译源码包 (.zip)"
           >
             <Archive size={14} /> 源码包
           </button>
@@ -1454,7 +1629,13 @@ export function App() {
             className={`btn btn-sm ${layer === 'events' ? 'active' : ''}`}
             onClick={() => setLayer('events')}
           >
-            <MapPin size={13} /> 事件({activeMap.objectEvents.length + activeMap.warps.length})
+            <MapPin size={13} /> NPC与脚本({activeMap.objectEvents.length})
+          </button>
+          <button
+            className={`btn btn-sm ${layer === 'wild' ? 'active' : ''}`}
+            onClick={() => setLayer('wild')}
+          >
+            <Sprout size={13} /> 野生精灵
           </button>
           <button
             className={`btn btn-sm ${layer === 'header' ? 'active' : ''}`}
@@ -1463,7 +1644,7 @@ export function App() {
             <Sliders size={13} /> 尺寸与属性
           </button>
 
-          {layer !== 'header' && (
+          {layer !== 'header' && layer !== 'wild' && (
             <>
               <div className="sep-v" />
               {layer !== 'events' && (
@@ -1639,9 +1820,16 @@ export function App() {
           </div>
         </aside>
 
-        {/* CENTER STAGE: MAP CANVAS OR MAP HEADER SETTINGS */}
+        {/* CENTER STAGE: WILD POKEMON, MAP HEADER SETTINGS, OR MAP CANVAS */}
         <main className="canvas-stage">
-          {layer === 'header' ? (
+          {layer === 'wild' ? (
+            <WildEncounterPanel
+              map={activeMap}
+              speciesList={speciesList}
+              onApplyMapMutation={(desc, fn) => applyAtomicMutation(desc, fn)}
+              onNotify={notify}
+            />
+          ) : layer === 'header' ? (
             <div className="panel-body" style={{ padding: 18, maxWidth: 780, margin: '0 auto', width: '100%' }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div className="card-box">
@@ -1879,8 +2067,10 @@ export function App() {
               {layer === 'collision'
                 ? '通行碰撞与海拔画笔'
                 : layer === 'events'
-                  ? '实体事件检查器 (真实行走图)'
-                  : `图块印章盘 (${stamp.width}×${stamp.height} · 0x${selectedMetatileId.toString(16).toUpperCase().padStart(3, '0')})`}
+                  ? 'NPC 删除与源码脚本检查器'
+                  : layer === 'wild'
+                    ? '野生精灵遇敌说明'
+                    : `图块印章盘 (${stamp.width}×${stamp.height} · 0x${selectedMetatileId.toString(16).toUpperCase().padStart(3, '0')})`}
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
               <button
@@ -1901,6 +2091,17 @@ export function App() {
 
           {!mobileSheetCollapsed && (
             <div className="panel-body">
+              {layer === 'wild' && (
+                <div className="card-box" style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.65 }}>
+                  <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                    🌿 双轨实时生效提示
+                  </div>
+                  <div>• <b>秒级预览</b>：在左侧改完任意槽位后，直接点顶部绿色 <b>「实机运行」</b>，进该地图草丛/水面立刻就能碰到新配的宝可梦！</div>
+                  <div>• <b>永久合体进源码</b>：改完地图和野怪后点顶部 <b>「源码合体」</b>，自动写入 <code>src/data/wild_encounters.json</code> 与 C 源码一起编译，永不丢失！</div>
+                  <div>• <b>支持撤销</b>：每改一个槽位或等级，都可随时点顶部 <b>「撤销 / 重做」</b> 回退。</div>
+                </div>
+              )}
+
               {(layer === 'metatile' || layer === 'header') && (
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10 }}>
                   <div
@@ -2023,6 +2224,18 @@ export function App() {
                     <button
                       className="btn btn-sm"
                       onClick={() => {
+                        const nextIdx = activeMap.objectEvents.length;
+                        let suffix = nextIdx + 1;
+                        while (
+                          activeMap.objectEvents.some(
+                            (e) =>
+                              e.localIdSymbol ===
+                              `LOCALID_${activeMap.name.toUpperCase()}_CUSTOM_${suffix}`
+                          )
+                        ) {
+                          suffix++;
+                        }
+                        const newLocalSym = `LOCALID_${activeMap.name.toUpperCase()}_CUSTOM_${suffix}`;
                         applyAtomicMutation('新增地图 NPC', (d) => {
                           d.objectEvents.push({
                             localId: d.objectEvents.length + 1,
@@ -2038,9 +2251,13 @@ export function App() {
                             trainerRangeOrBerryId: 0,
                             scriptPtr: 0,
                             flagId: 0,
+                            localIdSymbol: newLocalSym,
+                            scriptSymbol: '0x0',
+                            flagSymbol: '0',
                           });
                         });
-                        setSelectedEvent({ kind: 'npc', index: activeMap.objectEvents.length });
+                        setSelectedEvent({ kind: 'npc', index: nextIdx });
+                        notify(`已新增 NPC #${nextIdx + 1}，点「编辑该 NPC 源码脚本」即可一键生成对话/送精灵剧情！`);
                       }}
                     >
                       <Plus size={12} /> 新增 NPC
@@ -2065,11 +2282,24 @@ export function App() {
                     </button>
                   </div>
 
+                  <button
+                    className="btn btn-sm"
+                    style={{ width: '100%' }}
+                    onClick={() => setScriptEditorNpcIdx(null)}
+                  >
+                    <Code2 size={13} /> 编辑整张地图源码 scripts.inc
+                    {activeMap.scriptsDirty ? ' (已改)' : ''}
+                  </button>
+
                   {selectedEvent?.kind === 'npc' && activeMap.objectEvents[selectedEvent.index] && (
                     <div className="card-box">
                       {(() => {
                         const idx = selectedEvent.index;
                         const ev = activeMap.objectEvents[idx];
+                        const localIdRefs = findLocalIdReferencesInScript(
+                          activeMap.scriptsInc || '',
+                          ev.localIdSymbol
+                        );
                         return (
                           <>
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -2078,16 +2308,65 @@ export function App() {
                               </span>
                               <button
                                 className="btn btn-sm btn-danger"
+                                id="btn-delete-selected-npc"
                                 onClick={() => {
                                   applyAtomicMutation(`删除 NPC #${idx + 1}`, (d) => {
                                     d.objectEvents.splice(idx, 1);
                                   });
                                   setSelectedEvent(null);
+                                  notify(`已删除 NPC #${idx + 1}（同步生效于 ROM 与反编译 map.json，支持撤销！）`);
                                 }}
                               >
-                                <Trash2 size={12} /> 删除
+                                <Trash2 size={12} /> 删除 NPC
                               </button>
                             </div>
+
+                            {/* Primary Action: Edit this NPC's decomp script directly! */}
+                            <button
+                              className="btn btn-primary"
+                              id="btn-edit-npc-script"
+                              style={{ height: 36, width: '100%' }}
+                              onClick={() => setScriptEditorNpcIdx(idx)}
+                            >
+                              <Code2 size={14} /> 编辑该 NPC 源码脚本
+                            </button>
+
+                            <div
+                              style={{
+                                padding: 7,
+                                borderRadius: 6,
+                                background: 'var(--bg-input)',
+                                fontSize: 11.5,
+                                fontFamily: 'var(--font-mono)',
+                                color: 'var(--text-secondary)',
+                                wordBreak: 'break-all',
+                              }}
+                            >
+                              <div>脚本符号: <b style={{ color: 'var(--accent-jade-bright)' }}>{ev.scriptSymbol || '0x0 (无脚本)'}</b></div>
+                              {ev.localIdSymbol && <div>Local ID: {ev.localIdSymbol}</div>}
+                              {ev.flagSymbol && ev.flagSymbol !== '0' && <div>隐藏宏: {ev.flagSymbol}</div>}
+                            </div>
+
+                            {localIdRefs.length > 0 && (
+                              <div
+                                style={{
+                                  padding: 7,
+                                  borderRadius: 6,
+                                  background: 'var(--accent-amber-soft)',
+                                  border: '1px solid hsla(38, 92%, 56%, 0.45)',
+                                  color: 'var(--accent-amber)',
+                                  fontSize: 11.5,
+                                }}
+                              >
+                                <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
+                                  <AlertTriangle size={12} /> 剧情关联提醒：
+                                </div>
+                                <div>
+                                  该 NPC 的 <code>{ev.localIdSymbol}</code> 在本图脚本第{' '}
+                                  {localIdRefs.slice(0, 3).map((r) => r.lineNum).join(', ')} 行被引用。如需彻底删除剧情 NPC，建议同时进脚本源码清理对应引用！
+                                </div>
+                              </div>
+                            )}
 
                             <div>
                               <label className="field-lbl">NPC 外观行走图 (直接渲染自 ROM)</label>
@@ -2129,34 +2408,18 @@ export function App() {
                               </select>
                             </div>
 
-                            <div className="field-grid-2">
-                              <div>
-                                <label className="field-lbl">隐藏控制 Flag ID</label>
-                                <input
-                                  type="number"
-                                  className="input mono"
-                                  value={ev.flagId}
-                                  onChange={(e) => {
-                                    const flg = parseInt(e.target.value, 10) || 0;
-                                    applyAtomicMutation('修改 NPC Flag', (d) => {
-                                      d.objectEvents[idx].flagId = flg;
-                                    });
-                                  }}
-                                />
-                              </div>
-                              <div>
-                                <label className="field-lbl">脚本 ROM 地址 (Hex)</label>
-                                <input
-                                  className="input mono"
-                                  value={`0x${ev.scriptPtr.toString(16).toUpperCase()}`}
-                                  onChange={(e) => {
-                                    const ptr = parseInt(e.target.value, 16) || 0;
-                                    applyAtomicMutation('修改 NPC 脚本指针', (d) => {
-                                      d.objectEvents[idx].scriptPtr = ptr;
-                                    });
-                                  }}
-                                />
-                              </div>
+                            <div>
+                              <label className="field-lbl">绑定反编译脚本函数名 (map.json script)</label>
+                              <input
+                                className="input mono"
+                                value={ev.scriptSymbol || '0x0'}
+                                onChange={(e) => {
+                                  const sym = e.target.value;
+                                  applyAtomicMutation('修改 NPC 脚本符号名', (d) => {
+                                    d.objectEvents[idx].scriptSymbol = sym;
+                                  });
+                                }}
+                              />
                             </div>
                           </>
                         );
@@ -2265,8 +2528,24 @@ export function App() {
                   )}
 
                   {!selectedEvent && (
-                    <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: 6 }}>
-                      在地图上直接<b>点击或按住拖动</b>真实的 NPC 角色或橙色 <b>W</b> 传送门即可移动位置；点击传送门还可直接进门编辑室内地图！
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '2px 4px' }}>
+                        在地图上直接点击/拖动 NPC，或直接点下方列表快速选中并删除/改脚本：
+                      </div>
+                      {activeMap.objectEvents.map((ev, idx) => (
+                        <button
+                          key={idx}
+                          className="map-tree-btn"
+                          onClick={() => setSelectedEvent({ kind: 'npc', index: idx })}
+                        >
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            NPC #{idx + 1} · {(ev.scriptSymbol || '0x0').replace(`${activeMap.name}_EventScript_`, '')}
+                          </span>
+                          <span className="badge">
+                            ({ev.x},{ev.y})
+                          </span>
+                        </button>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -2426,6 +2705,59 @@ export function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {scriptEditorNpcIdx !== undefined && (
+        <ScriptEditorModal
+          map={activeMap}
+          npcIndex={scriptEditorNpcIdx}
+          speciesList={speciesList}
+          itemsList={manifest.constants.items || []}
+          onSaveScript={({ newScriptsInc, npcIndex, newScriptSymbol }) => {
+            applyAtomicMutation(
+              npcIndex !== null ? `修改 NPC #${npcIndex + 1} 脚本源码` : `修改 ${activeMap.name} 整图脚本`,
+              (draft) => {
+                draft.scriptsInc = newScriptsInc;
+                draft.scriptsDirty = true;
+                if (npcIndex !== null && newScriptSymbol && draft.objectEvents[npcIndex]) {
+                  draft.objectEvents[npcIndex].scriptSymbol = newScriptSymbol;
+                }
+              }
+            );
+            notify('已保存反编译脚本修改（支持撤销，点「源码合体」即可合体编译进 ROM！）');
+          }}
+          onNotify={notify}
+          onClose={() => setScriptEditorNpcIdx(undefined)}
+        />
+      )}
+
+      {showDecompSyncModal && (
+        <DecompSyncModal
+          configFlags={configFlags}
+          onChangeConfigFlags={setConfigFlags}
+          customFiles={customFiles}
+          onChangeCustomFiles={setCustomFiles}
+          summary={decompSummary}
+          buildPatch={() => {
+            const touched: EditableMapState[] = [];
+            for (const key of sessionTouchedMapKeysRef.current) {
+              const m = modifiedMapsRef.current.get(key);
+              if (m) touched.push(m);
+            }
+            return buildUnifiedStudioPatch({
+              mapsToExport: touched,
+              manifest,
+              speciesList,
+              configFlags,
+              customFiles,
+            });
+          }}
+          onHotLoadCompiledBuild={async ({ romBytes, manifest: newMf, decompScripts, label }) => {
+            await mountRomBuffer(romBytes, label, true, newMf, decompScripts);
+          }}
+          onNotify={notify}
+          onClose={() => setShowDecompSyncModal(false)}
+        />
       )}
 
       {emulatorRomBytes && (

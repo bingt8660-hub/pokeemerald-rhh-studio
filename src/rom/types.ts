@@ -32,12 +32,38 @@ export interface RhhEnumItem {
   name: string;
 }
 
+export interface RhhItemOption {
+  id: number;
+  name: string;
+  cn: string;
+}
+
+export interface SpeciesEntry {
+  id: number;
+  macro: string;
+  cn: string;
+  en: string;
+}
+
+export interface StudioConfigFlags {
+  OW_FOLLOWERS_ENABLED: boolean;
+  OW_FOLLOWERS_BOBBING: boolean;
+  OW_FOLLOWERS_POKEBALLS: boolean;
+  OW_FOLLOWERS_WEATHER_FORMS: boolean;
+  OW_FOLLOWERS_COPY_WILD_PKMN: boolean;
+  OW_RUNNING_INDOORS: boolean;
+  OW_TIME_OF_DAY_ENCOUNTERS: boolean;
+  FNPC_ENABLE_NPC_FOLLOWERS: boolean;
+}
+
 export interface RhhManifest {
   engine: string;
+  builtAt?: string;
   romTitle: string;
   romCode: string;
   romSize: number;
   freeSpaceStart: number;
+  activeConfigFlags?: StudioConfigFlags;
   tables: {
     gMapGroupsOffset: number;
     gMapLayoutsOffset: number;
@@ -45,6 +71,9 @@ export interface RhhManifest {
     objGfxCount: number;
     objPalettesOffset: number;
     objPalettesCount: number;
+    gWildMonHeadersOffset?: number;
+    wildMonHeaderCount?: number;
+    wildMonHeaderRefs?: number[];
   };
   tilesets: RhhTilesetManifestItem[];
   groups: RhhMapGroupManifest[];
@@ -54,7 +83,43 @@ export interface RhhManifest {
     movements: RhhEnumItem[];
     weather: RhhEnumItem[];
     mapTypes: RhhEnumItem[];
+    items?: RhhItemOption[];
   };
+}
+
+export interface DecompObjectMeta {
+  localIdSymbol: string;
+  scriptSymbol: string;
+  flagSymbol: string;
+  trainerTypeSymbol: string;
+}
+
+export interface DecompMapScriptsEntry {
+  layoutId: string;
+  objectEventsMeta: DecompObjectMeta[];
+  coordEventsMeta: { varSymbol: string; scriptSymbol: string }[];
+  bgEventsMeta: { scriptSymbol: string; type: string }[];
+  scriptsInc: string;
+}
+
+export type DecompScriptsBundle = Record<string, DecompMapScriptsEntry>;
+
+export interface WildMonSlot {
+  minLevel: number;
+  maxLevel: number;
+  speciesId: number;
+}
+
+export interface WildEncounterAreaData {
+  encounterRate: number;
+  mons: WildMonSlot[];
+}
+
+export interface MapWildEncounters {
+  land: WildEncounterAreaData | null;
+  water: WildEncounterAreaData | null;
+  rockSmash: WildEncounterAreaData | null;
+  fishing: WildEncounterAreaData | null;
 }
 
 export type RgbColor = [number, number, number]; // 0..255 each
@@ -65,13 +130,13 @@ export interface DecodedTileset {
   isSecondary: boolean;
   isFrlg: boolean;
   isCustomAllocated: boolean;
-  tiles4bpp: Uint8Array; // Full capacity: primary=512*32 (or 640*32), secondary=512*32
+  tiles4bpp: Uint8Array;
   usedTilesCount: number;
   maxTiles: number;
-  palettes: RgbColor[][]; // 16 palettes x 16 [r,g,b]
-  rawBgr555Palettes: Uint16Array; // 16 * 16 = 256 u16 entries
-  metatiles: Uint16Array; // maxMetatiles * 8 u16 words
-  metatileAttributes: Uint32Array; // maxMetatiles entries (u16 for Emerald, u32 for FRLG)
+  palettes: RgbColor[][];
+  rawBgr555Palettes: Uint16Array;
+  metatiles: Uint16Array;
+  metatileAttributes: Uint32Array;
   usedMetatilesCount: number;
   maxMetatiles: number;
   callbackPtr: number;
@@ -94,6 +159,12 @@ export interface ObjectEventData {
   trainerRangeOrBerryId: number;
   scriptPtr: number;
   flagId: number;
+  // Decomp lossless symbol tracking
+  origIndex?: number;
+  localIdSymbol?: string;
+  scriptSymbol?: string;
+  flagSymbol?: string;
+  trainerTypeSymbol?: string;
 }
 
 export interface WarpEventData {
@@ -112,6 +183,8 @@ export interface CoordEventData {
   triggerVar: number;
   triggerValue: number;
   scriptPtr: number;
+  origIndex?: number;
+  scriptSymbol?: string;
 }
 
 export interface BgEventData {
@@ -119,18 +192,20 @@ export interface BgEventData {
   y: number;
   elevation: number;
   kind: number;
-  payloadU32: number; // scriptPtr or packed hiddenItem bits
+  payloadU32: number;
+  origIndex?: number;
+  scriptSymbol?: string;
 }
 
 export interface MapConnectionData {
-  direction: number; // 1=South, 2=North, 3=West, 4=East, 5=Dive, 6=Emerge
+  direction: number;
   offset: number;
   mapGroup: number;
   mapNum: number;
 }
 
 export interface EditableMapState {
-  key: string; // `${group}:${num}`
+  key: string;
   group: number;
   num: number;
   id: string;
@@ -152,8 +227,8 @@ export interface EditableMapState {
   flagsByte: number;
   battleType: number;
   mapScriptsPtr: number;
-  blockdata: Uint16Array; // length = width * height
-  border: Uint16Array; // length = borderWidth * borderHeight
+  blockdata: Uint16Array;
+  border: Uint16Array;
   primaryTileset: DecodedTileset;
   secondaryTileset: DecodedTileset;
   secondaryTilesetDirty: boolean;
@@ -162,6 +237,11 @@ export interface EditableMapState {
   coordEvents: CoordEventData[];
   bgEvents: BgEventData[];
   connections: MapConnectionData[];
+  // Unified Decomp Script + Wild Encounters state
+  scriptsInc: string | null;
+  scriptsDirty: boolean;
+  wildEncounters: MapWildEncounters | null;
+  wildEncountersDirty: boolean;
 }
 
 export interface NpcSpriteBitmap {
@@ -189,4 +269,92 @@ export interface MapHistorySnapshot {
   weather: number;
   mapType: number;
   flagsByte: number;
+  scriptsInc: string | null;
+  scriptsDirty: boolean;
+  wildEncounters: MapWildEncounters | null;
+  wildEncountersDirty: boolean;
+}
+
+export interface CustomSourceFile {
+  path: string;
+  content: string;
+}
+
+export interface StudioDecompPatch {
+  version: number;
+  generatedAt: string;
+  configFlags?: Partial<StudioConfigFlags>;
+  tilesets?: {
+    name: string;
+    usedTilesCount: number;
+    usedMetatilesCount: number;
+    tiles4bppBase64: string;
+    palettes: RgbColor[][];
+    metatilesBase64: string;
+    metatileAttributesBase64: string;
+  }[];
+  maps?: {
+    name: string;
+    id: string;
+    width: number;
+    height: number;
+    secondaryTilesetName: string;
+    blockdataBase64: string;
+    borderBase64: string;
+    weatherName?: string;
+    mapTypeName?: string;
+    allowCycling: boolean;
+    allowEscaping: boolean;
+    allowRunning: boolean;
+    showMapName: boolean;
+    connections: { direction: number; offset: number; destMapId: string }[];
+    objectEvents: {
+      origIndex?: number;
+      localIdSymbol?: string;
+      graphicsName?: string;
+      x: number;
+      y: number;
+      elevation: number;
+      movementName?: string;
+      movementRangeX: number;
+      movementRangeY: number;
+      trainerRangeOrBerryId: number;
+      scriptSymbol?: string;
+      flagSymbol?: string;
+      flagId: number;
+    }[];
+    warps: {
+      x: number;
+      y: number;
+      elevation: number;
+      destMapId: string;
+      destWarpId: number;
+    }[];
+    coordEvents: {
+      origIndex?: number;
+      x: number;
+      y: number;
+      elevation: number;
+      triggerVar: number;
+      triggerValue: number;
+      scriptSymbol?: string;
+    }[];
+    bgEvents: {
+      origIndex?: number;
+      x: number;
+      y: number;
+      elevation: number;
+      scriptSymbol?: string;
+    }[];
+    scriptsInc?: string;
+  }[];
+  wildEncounters?: {
+    mapId: string;
+    mapName: string;
+    land: { encounterRate: number; mons: { minLevel: number; maxLevel: number; speciesName: string }[] } | null;
+    water: { encounterRate: number; mons: { minLevel: number; maxLevel: number; speciesName: string }[] } | null;
+    rockSmash: { encounterRate: number; mons: { minLevel: number; maxLevel: number; speciesName: string }[] } | null;
+    fishing: { encounterRate: number; mons: { minLevel: number; maxLevel: number; speciesName: string }[] } | null;
+  }[];
+  customFiles?: CustomSourceFile[];
 }

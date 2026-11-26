@@ -1,9 +1,11 @@
-import type { RhhManifest } from './types';
+import type { DecompScriptsBundle, RhhManifest, SpeciesEntry } from './types';
 
 const DB_NAME = 'rhh_emerald_studio_db_v1';
 const STORE_NAME = 'rom_blobs';
 const KEY_WORKING_ROM = 'working_rom_bytes';
 const KEY_WORKING_META = 'working_rom_meta';
+const KEY_WORKING_MANIFEST = 'working_custom_manifest';
+const KEY_WORKING_SCRIPTS = 'working_custom_scripts';
 const KEY_CLEAN_BASE_ROM = 'clean_rhh_base_rom_bytes';
 const EXPECTED_FULL_ROM_BYTES = 32 * 1024 * 1024;
 
@@ -28,7 +30,9 @@ function openIdb(): Promise<IDBDatabase> {
 
 export async function saveWorkingRomToCache(
   romBytes: Uint8Array,
-  sourceLabel: string
+  sourceLabel: string,
+  customManifest?: RhhManifest | null,
+  customScripts?: DecompScriptsBundle | null
 ): Promise<void> {
   try {
     const db = await openIdb();
@@ -40,6 +44,14 @@ export async function saveWorkingRomToCache(
         { sourceLabel, savedAt: Date.now(), size: romBytes.length },
         KEY_WORKING_META
       );
+      if (customManifest !== undefined) {
+        if (customManifest === null) store.delete(KEY_WORKING_MANIFEST);
+        else store.put(customManifest, KEY_WORKING_MANIFEST);
+      }
+      if (customScripts !== undefined) {
+        if (customScripts === null) store.delete(KEY_WORKING_SCRIPTS);
+        else store.put(customScripts, KEY_WORKING_SCRIPTS);
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -53,15 +65,30 @@ export async function loadWorkingRomFromCache(): Promise<{
   bytes: Uint8Array;
   sourceLabel: string;
   savedAt: number;
+  customManifest?: RhhManifest;
+  customScripts?: DecompScriptsBundle;
 } | null> {
   try {
     const db = await openIdb();
-    const res = await new Promise<{ bytes?: Uint8Array; meta?: any }>((resolve, reject) => {
+    const res = await new Promise<{
+      bytes?: Uint8Array;
+      meta?: any;
+      customManifest?: RhhManifest;
+      customScripts?: DecompScriptsBundle;
+    }>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const store = tx.objectStore(STORE_NAME);
       const rBytes = store.get(KEY_WORKING_ROM);
       const rMeta = store.get(KEY_WORKING_META);
-      tx.oncomplete = () => resolve({ bytes: rBytes.result, meta: rMeta.result });
+      const rMan = store.get(KEY_WORKING_MANIFEST);
+      const rScr = store.get(KEY_WORKING_SCRIPTS);
+      tx.oncomplete = () =>
+        resolve({
+          bytes: rBytes.result,
+          meta: rMeta.result,
+          customManifest: rMan.result,
+          customScripts: rScr.result,
+        });
       tx.onerror = () => reject(tx.error);
     });
     db.close();
@@ -70,6 +97,8 @@ export async function loadWorkingRomFromCache(): Promise<{
         bytes: new Uint8Array(res.bytes),
         sourceLabel: res.meta?.sourceLabel || '上次缓存的 RHH ROM',
         savedAt: res.meta?.savedAt || Date.now(),
+        customManifest: res.customManifest,
+        customScripts: res.customScripts,
       };
     }
     return null;
@@ -120,6 +149,8 @@ export async function clearWorkingRomOnly(): Promise<void> {
       const store = tx.objectStore(STORE_NAME);
       store.delete(KEY_WORKING_ROM);
       store.delete(KEY_WORKING_META);
+      store.delete(KEY_WORKING_MANIFEST);
+      store.delete(KEY_WORKING_SCRIPTS);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -150,6 +181,35 @@ export async function fetchManifest(): Promise<RhhManifest> {
     throw new Error(`加载 RHH 符号清单失败 (HTTP ${resp.status})`);
   }
   return resp.json();
+}
+
+export async function fetchSpeciesList(): Promise<SpeciesEntry[]> {
+  const resp = await fetch(resolvePublicUrl('rom/rhh-species.json'));
+  if (!resp.ok) {
+    throw new Error(`加载宝可梦全世代图鉴词库失败 (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function gunzipUint8ToJson<T>(gzBytes: Uint8Array): Promise<T> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('当前浏览器不支持原生 Gzip 解压');
+  }
+  const ds = new DecompressionStream('gzip');
+  const copy = new Uint8Array(gzBytes.byteLength);
+  copy.set(gzBytes);
+  const decompressed = new Blob([copy]).stream().pipeThrough(ds);
+  const text = await new Response(decompressed).text();
+  return JSON.parse(text) as T;
+}
+
+export async function fetchDecompScriptsBundle(): Promise<DecompScriptsBundle> {
+  const resp = await fetch(resolvePublicUrl('rom/rhh-decomp-scripts.json.gz'));
+  if (!resp.ok) {
+    throw new Error(`加载反编译脚本包失败 (HTTP ${resp.status})`);
+  }
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  return gunzipUint8ToJson<DecompScriptsBundle>(buf);
 }
 
 export async function fetchBuiltInRhhRom(
@@ -216,10 +276,6 @@ export async function fetchBuiltInRhhRom(
   return romBytes;
 }
 
-/**
- * Returns an untouched copy of the built-in 32MB RHH pokeemerald-expansion base ROM.
- * Uses the dedicated clean IndexedDB cache for instant offline restore unless `forceRefetch` is true.
- */
 export async function getOrFetchCleanBaseRom(
   onProgress: (phase: string, percent: number) => void,
   forceRefetch = false

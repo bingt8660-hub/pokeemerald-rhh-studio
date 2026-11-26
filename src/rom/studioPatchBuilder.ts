@@ -1,0 +1,230 @@
+import JSZip from 'jszip';
+import type {
+  CustomSourceFile,
+  EditableMapState,
+  RhhManifest,
+  SpeciesEntry,
+  StudioConfigFlags,
+  StudioDecompPatch,
+  WildEncounterAreaData,
+} from './types';
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + chunk)));
+  }
+  return btoa(bin);
+}
+
+function uint16ToLittleEndianBytes(arr: Uint16Array, count?: number): Uint8Array {
+  const n = count ?? arr.length;
+  const out = new Uint8Array(n * 2);
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < n; i++) {
+    dv.setUint16(i * 2, arr[i] || 0, true);
+  }
+  return out;
+}
+
+function uint32AttrsToLittleEndianBytes(
+  arr: Uint32Array,
+  count: number,
+  isFrlg: boolean
+): Uint8Array {
+  const out = new Uint8Array(count * (isFrlg ? 4 : 2));
+  const dv = new DataView(out.buffer);
+  for (let i = 0; i < count; i++) {
+    if (isFrlg) dv.setUint32(i * 4, arr[i] || 0, true);
+    else dv.setUint16(i * 2, (arr[i] || 0) & 0xffff, true);
+  }
+  return out;
+}
+
+/**
+ * Serializes ALL edited maps, imported/custom secondary tilesets, edited NPCs/events/scripts.inc,
+ * edited wild Pokémon encounters, config header toggles, and custom C files into ONE unified
+ * `studio-patch.json` consumed by `tools/studio_sync/apply_studio_patch.mjs` in the private decomp repo!
+ */
+export function buildUnifiedStudioPatch(params: {
+  mapsToExport: EditableMapState[];
+  manifest: RhhManifest;
+  speciesList: SpeciesEntry[];
+  configFlags?: Partial<StudioConfigFlags>;
+  customFiles?: CustomSourceFile[];
+}): StudioDecompPatch {
+  const { mapsToExport, manifest, speciesList, configFlags, customFiles } = params;
+
+  const speciesMacroById = new Map<number, string>();
+  for (const sp of speciesList) {
+    speciesMacroById.set(sp.id, sp.macro);
+  }
+
+  const lookupConstOptional = (list: { id: number; name: string }[], id: number): string | undefined =>
+    list.find((x) => x.id === id)?.name;
+
+  const lookupMapId = (g: number, n: number) => {
+    const grp = manifest.groups.find((x) => x.index === g);
+    return grp?.maps.find((m) => m.num === n)?.id || `MAP_${g}_${n}`;
+  };
+
+  const tilesetsByName = new Map<
+    string,
+    NonNullable<StudioDecompPatch['tilesets']>[number]
+  >();
+  const mapEntries: NonNullable<StudioDecompPatch['maps']> = [];
+  const wildEntries: NonNullable<StudioDecompPatch['wildEncounters']> = [];
+
+  for (const map of mapsToExport) {
+    // 1. Collect modified/custom secondary tilesets
+    if (map.secondaryTilesetDirty || map.secondaryTileset.isCustomAllocated) {
+      const ts = map.secondaryTileset;
+      const tilesSlice = ts.tiles4bpp.subarray(0, ts.usedTilesCount * 32);
+      const metasBytes = uint16ToLittleEndianBytes(ts.metatiles, ts.usedMetatilesCount * 8);
+      const attrsBytes = uint32AttrsToLittleEndianBytes(
+        ts.metatileAttributes,
+        ts.usedMetatilesCount,
+        ts.isFrlg
+      );
+      tilesetsByName.set(ts.name, {
+        name: ts.name,
+        usedTilesCount: ts.usedTilesCount,
+        usedMetatilesCount: ts.usedMetatilesCount,
+        tiles4bppBase64: uint8ToBase64(tilesSlice),
+        palettes: ts.palettes.map((pal) => pal.map((c) => [c[0], c[1], c[2]])),
+        metatilesBase64: uint8ToBase64(metasBytes),
+        metatileAttributesBase64: uint8ToBase64(attrsBytes),
+      });
+    }
+
+    // 2. Collect field-level lossless map + events + scripts
+    mapEntries.push({
+      name: map.name,
+      id: map.id,
+      width: map.width,
+      height: map.height,
+      secondaryTilesetName: map.secondaryTileset.name,
+      blockdataBase64: uint8ToBase64(uint16ToLittleEndianBytes(map.blockdata)),
+      borderBase64: uint8ToBase64(uint16ToLittleEndianBytes(map.border)),
+      weatherName: lookupConstOptional(manifest.constants.weather, map.weather),
+      mapTypeName: lookupConstOptional(manifest.constants.mapTypes, map.mapType),
+      allowCycling: Boolean(map.flagsByte & 1),
+      allowEscaping: Boolean(map.flagsByte & 2),
+      allowRunning: Boolean(map.flagsByte & 4),
+      showMapName: Boolean(map.flagsByte & 8),
+      connections: map.connections.map((c) => ({
+        direction: c.direction,
+        offset: c.offset,
+        destMapId: lookupMapId(c.mapGroup, c.mapNum),
+      })),
+      objectEvents: map.objectEvents.map((e) => ({
+        origIndex: e.origIndex,
+        localIdSymbol: e.localIdSymbol || undefined,
+        graphicsName: lookupConstOptional(manifest.constants.objectGfx, e.graphicsId),
+        x: e.x,
+        y: e.y,
+        elevation: e.elevation,
+        movementName: lookupConstOptional(manifest.constants.movements, e.movementType),
+        movementRangeX: e.movementRangeX,
+        movementRangeY: e.movementRangeY,
+        trainerRangeOrBerryId: e.trainerRangeOrBerryId,
+        scriptSymbol: e.scriptSymbol || undefined,
+        flagSymbol: e.flagSymbol || undefined,
+        flagId: e.flagId,
+      })),
+      warps: map.warps.map((w) => ({
+        x: w.x,
+        y: w.y,
+        elevation: w.elevation,
+        destMapId: lookupMapId(w.destMapGroup, w.destMapNum),
+        destWarpId: w.destWarpId,
+      })),
+      coordEvents: map.coordEvents.map((c) => ({
+        origIndex: c.origIndex,
+        x: c.x,
+        y: c.y,
+        elevation: c.elevation,
+        triggerVar: c.triggerVar,
+        triggerValue: c.triggerValue,
+        scriptSymbol: c.scriptSymbol || undefined,
+      })),
+      bgEvents: map.bgEvents.map((b) => ({
+        origIndex: b.origIndex,
+        x: b.x,
+        y: b.y,
+        elevation: b.elevation,
+        scriptSymbol: b.scriptSymbol || undefined,
+      })),
+      scriptsInc: map.scriptsDirty && typeof map.scriptsInc === 'string' ? map.scriptsInc : undefined,
+    });
+
+    // 3. Collect modified wild Pokémon encounters
+    if (map.wildEncountersDirty) {
+      const mapArea = (area: WildEncounterAreaData | null) => {
+        if (!area || area.mons.length === 0) return null;
+        return {
+          encounterRate: area.encounterRate,
+          mons: area.mons.map((m) => ({
+            minLevel: m.minLevel,
+            maxLevel: m.maxLevel,
+            speciesName: speciesMacroById.get(m.speciesId) || 'SPECIES_PIKACHU',
+          })),
+        };
+      };
+      wildEntries.push({
+        mapId: map.id,
+        mapName: map.name,
+        land: map.wildEncounters ? mapArea(map.wildEncounters.land) : null,
+        water: map.wildEncounters ? mapArea(map.wildEncounters.water) : null,
+        rockSmash: map.wildEncounters ? mapArea(map.wildEncounters.rockSmash) : null,
+        fishing: map.wildEncounters ? mapArea(map.wildEncounters.fishing) : null,
+      });
+    }
+  }
+
+  return {
+    version: 2,
+    generatedAt: new Date().toISOString(),
+    configFlags,
+    tilesets: tilesetsByName.size > 0 ? Array.from(tilesetsByName.values()) : undefined,
+    maps: mapEntries.length > 0 ? mapEntries : undefined,
+    wildEncounters: wildEntries.length > 0 ? wildEntries : undefined,
+    customFiles: customFiles && customFiles.length > 0 ? customFiles : undefined,
+  };
+}
+
+/**
+ * Exports a complete offline `.zip` archive containing `studio-patches/studio-patch.json`
+ * PLUS human-readable copies of edited scripts.inc and map.bin files.
+ */
+export async function exportStudioPatchZip(patch: StudioDecompPatch): Promise<Blob> {
+  const zip = new JSZip();
+  zip.file('studio-patches/studio-patch.json', JSON.stringify(patch, null, 2) + '\n');
+  for (const m of patch.maps || []) {
+    if (m.scriptsInc) {
+      zip.file(`preview/data/maps/${m.name}/scripts.inc`, m.scriptsInc);
+    }
+  }
+  for (const cf of patch.customFiles || []) {
+    zip.file(cf.path, cf.content);
+  }
+  return zip.generateAsync({ type: 'blob' });
+}
+
+export function findLocalIdReferencesInScript(
+  scriptsInc: string,
+  localIdSymbol?: string
+): { lineNum: number; text: string }[] {
+  if (!localIdSymbol || !scriptsInc) return [];
+  const escaped = localIdSymbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`\\b${escaped}\\b`);
+  const hits: { lineNum: number; text: string }[] = [];
+  const lines = scriptsInc.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (re.test(lines[i])) {
+      hits.push({ lineNum: i + 1, text: lines[i].trim() });
+    }
+  }
+  return hits;
+}
