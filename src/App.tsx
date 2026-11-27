@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   Archive,
   Brush,
   ChevronDown,
@@ -17,6 +16,7 @@ import {
   MapPin,
   PackagePlus,
   PaintBucket,
+  Palette,
   Pipette,
   Plus,
   Redo2,
@@ -32,9 +32,12 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { AddNpcWizardModal } from './components/AddNpcWizardModal';
+import { ArtStudioModal } from './components/ArtStudioModal';
 import { DecompSyncModal } from './components/DecompSyncModal';
 import { EmulatorModal } from './components/EmulatorModal';
 import { ScriptEditorModal } from './components/ScriptEditorModal';
+import { SelectedNpcInspector } from './components/SelectedNpcInspector';
 import { TileImportModal } from './components/TileImportModal';
 import { WildEncounterPanel } from './components/WildEncounterPanel';
 import {
@@ -65,14 +68,10 @@ import {
 import { hydrateGitHubConfig, loadSavedGitHubConfig } from './rom/githubSync';
 import {
   getMapTypeCnLabel,
-  getMovementCnLabel,
   getObjGfxCnLabel,
   getWeatherCnLabel,
 } from './rom/i18nCn';
-import {
-  buildUnifiedStudioPatch,
-  findLocalIdReferencesInScript,
-} from './rom/studioPatchBuilder';
+import { buildUnifiedStudioPatch } from './rom/studioPatchBuilder';
 import type { MultiTileStamp } from './rom/tileImporter';
 import type {
   CustomSourceFile,
@@ -172,18 +171,29 @@ export function App() {
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
   const [showRomManagerModal, setShowRomManagerModal] = useState<boolean>(false);
   const [showDecompSyncModal, setShowDecompSyncModal] = useState<boolean>(false);
+  const [showAddNpcWizard, setShowAddNpcWizard] = useState<boolean>(false);
+  const [artStudioLaunch, setArtStudioLaunch] = useState<{
+    tab: 'npc' | 'pokemon';
+    npcGfxId?: number;
+    speciesId?: number;
+  } | null>(null);
+  const [spriteRevision, setSpriteRevision] = useState<number>(0);
   const [hasGhToken, setHasGhToken] = useState<boolean>(() => Boolean(loadSavedGitHubConfig().token.trim()));
   const [decompSummary, setDecompSummary] = useState<{
     modifiedMaps: string[];
     modifiedTilesets: string[];
     modifiedScripts: string[];
     modifiedWilds: string[];
+    modifiedNpcSprites: number;
+    modifiedPokemonSprites: number;
     changedConfigCount: number;
   }>({
     modifiedMaps: [],
     modifiedTilesets: [],
     modifiedScripts: [],
     modifiedWilds: [],
+    modifiedNpcSprites: 0,
+    modifiedPokemonSprites: 0,
     changedConfigCount: 0,
   });
   const [scriptEditorNpcIdx, setScriptEditorNpcIdx] = useState<number | null | undefined>(undefined);
@@ -586,6 +596,8 @@ export function App() {
         showImportModal ||
         showRomManagerModal ||
         showDecompSyncModal ||
+        showAddNpcWizard ||
+        artStudioLaunch !== null ||
         scriptEditorNpcIdx !== undefined ||
         emulatorRomBytes
       ) {
@@ -611,6 +623,8 @@ export function App() {
     showImportModal,
     showRomManagerModal,
     showDecompSyncModal,
+    showAddNpcWizard,
+    artStudioLaunch,
     scriptEditorNpcIdx,
     emulatorRomBytes,
   ]);
@@ -858,7 +872,8 @@ export function App() {
       ctx.lineWidth = 2;
       ctx.strokeRect(hoverCell.x * tilePx + 1, hoverCell.y * tilePx + 1, tilePx - 2, tilePx - 2);
     }
-  }, [activeMap, atlasInfo, engine, zoom, showGrid, layer, tool, stamp, selectedEvent, hoverCell]);
+    void spriteRevision;
+  }, [activeMap, atlasInfo, engine, zoom, showGrid, layer, tool, stamp, selectedEvent, hoverCell, spriteRevision]);
 
   // ==================== MAP CANVAS POINTER / TOUCH INTERACTION ====================
   const getMapCellFromClient = (clientX: number, clientY: number) => {
@@ -1519,6 +1534,19 @@ export function App() {
             重做{historyUi.redoCount > 0 ? ` (${historyUi.redoCount})` : ''}
           </button>
 
+          {/* Art Studio: 4-Direction NPC & Gen 1-9 Pokémon Sprite Workshop */}
+          <button
+            className="btn btn-sm btn-amber"
+            id="btn-open-art-studio"
+            onClick={() => setArtStudioLaunch({ tab: 'npc' })}
+            title="人物四向行走图工坊 & 1~9世代宝可梦正反图/队伍小图标/闪光色板编辑器"
+          >
+            <Palette size={14} /> 美术工坊
+            {engine.editedNpcSprites.size + engine.editedPokemonSprites.size > 0
+              ? ` (${engine.editedNpcSprites.size + engine.editedPokemonSprites.size})`
+              : ''}
+          </button>
+
           {/* Import Other Map Tiles */}
           <button
             className="btn btn-sm btn-amber"
@@ -1549,7 +1577,7 @@ export function App() {
             <RotateCcw size={14} /> 恢复原版
           </button>
 
-          {/* Unified Decomp Sync & Cloud Build (Maps + Tilesets + Scripts + Wilds + Followers/C Systems) */}
+          {/* Unified Decomp Sync & Cloud Build (Maps + Tilesets + Scripts + Wilds + Sprites + Followers/C Systems) */}
           <button
             className="btn btn-sm btn-primary"
             id="btn-decomp-sync"
@@ -1578,11 +1606,13 @@ export function App() {
                 modifiedTilesets: Array.from(modTiles),
                 modifiedScripts: modScripts,
                 modifiedWilds: modWilds,
+                modifiedNpcSprites: engine.editedNpcSprites.size,
+                modifiedPokemonSprites: engine.editedPokemonSprites.size,
                 changedConfigCount: changedCfg,
               });
               setShowDecompSyncModal(true);
             }}
-            title="将地图、图块、NPC脚本、野生精灵与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
+            title="将地图、图块、NPC脚本、人物四向图、宝可梦贴图、野生精灵与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
           >
             <GitBranch size={14} /> 源码合体
             {hasGhToken && (
@@ -1597,7 +1627,9 @@ export function App() {
                 }}
               />
             )}
-            {historyUi.touchedCount > 0 ? ` (${historyUi.touchedCount})` : ''}
+            {historyUi.touchedCount + engine.editedNpcSprites.size + engine.editedPokemonSprites.size > 0
+              ? ` (${historyUi.touchedCount + engine.editedNpcSprites.size + engine.editedPokemonSprites.size})`
+              : ''}
           </button>
 
           {/* Test in Built-in mGBA */}
@@ -1854,6 +1886,7 @@ export function App() {
               map={activeMap}
               speciesList={speciesList}
               onApplyMapMutation={(desc, fn) => applyAtomicMutation(desc, fn)}
+              onOpenPokemonArt={(spId) => setArtStudioLaunch({ tab: 'pokemon', speciesId: spId })}
               onNotify={notify}
             />
           ) : layer === 'header' ? (
@@ -2249,45 +2282,11 @@ export function App() {
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div className="field-grid-2">
                     <button
-                      className="btn btn-sm"
-                      onClick={() => {
-                        const nextIdx = activeMap.objectEvents.length;
-                        let suffix = nextIdx + 1;
-                        while (
-                          activeMap.objectEvents.some(
-                            (e) =>
-                              e.localIdSymbol ===
-                              `LOCALID_${activeMap.name.toUpperCase()}_CUSTOM_${suffix}`
-                          )
-                        ) {
-                          suffix++;
-                        }
-                        const newLocalSym = `LOCALID_${activeMap.name.toUpperCase()}_CUSTOM_${suffix}`;
-                        applyAtomicMutation('新增地图 NPC', (d) => {
-                          d.objectEvents.push({
-                            localId: d.objectEvents.length + 1,
-                            graphicsId: 7, // BOY_1
-                            kind: 0,
-                            x: Math.min(d.width - 1, 8),
-                            y: Math.min(d.height - 1, 8),
-                            elevation: 3,
-                            movementType: 8, // FACE_DOWN
-                            movementRangeX: 1,
-                            movementRangeY: 1,
-                            trainerType: 0,
-                            trainerRangeOrBerryId: 0,
-                            scriptPtr: 0,
-                            flagId: 0,
-                            localIdSymbol: newLocalSym,
-                            scriptSymbol: '0x0',
-                            flagSymbol: '0',
-                          });
-                        });
-                        setSelectedEvent({ kind: 'npc', index: nextIdx });
-                        notify(`已新增 NPC #${nextIdx + 1}，点「编辑该 NPC 源码脚本」即可一键生成对话/送精灵剧情！`);
-                      }}
+                      className="btn btn-sm btn-primary"
+                      id="btn-open-add-npc-wizard"
+                      onClick={() => setShowAddNpcWizard(true)}
                     >
-                      <Plus size={12} /> 新增 NPC
+                      <Plus size={12} /> 添加/上传 NPC
                     </button>
                     <button
                       className="btn btn-sm"
@@ -2319,139 +2318,26 @@ export function App() {
                   </button>
 
                   {selectedEvent?.kind === 'npc' && activeMap.objectEvents[selectedEvent.index] && (
-                    <div className="card-box">
-                      {(() => {
-                        const idx = selectedEvent.index;
-                        const ev = activeMap.objectEvents[idx];
-                        const localIdRefs = findLocalIdReferencesInScript(
-                          activeMap.scriptsInc || '',
-                          ev.localIdSymbol
-                        );
-                        return (
-                          <>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                              <span style={{ fontWeight: 600 }}>
-                                NPC #{idx + 1} (坐标 {ev.x}, {ev.y})
-                              </span>
-                              <button
-                                className="btn btn-sm btn-danger"
-                                id="btn-delete-selected-npc"
-                                onClick={() => {
-                                  applyAtomicMutation(`删除 NPC #${idx + 1}`, (d) => {
-                                    d.objectEvents.splice(idx, 1);
-                                  });
-                                  setSelectedEvent(null);
-                                  notify(`已删除 NPC #${idx + 1}（同步生效于 ROM 与反编译 map.json，支持撤销！）`);
-                                }}
-                              >
-                                <Trash2 size={12} /> 删除 NPC
-                              </button>
-                            </div>
-
-                            {/* Primary Action: Edit this NPC's decomp script directly! */}
-                            <button
-                              className="btn btn-primary"
-                              id="btn-edit-npc-script"
-                              style={{ height: 36, width: '100%' }}
-                              onClick={() => setScriptEditorNpcIdx(idx)}
-                            >
-                              <Code2 size={14} /> 编辑该 NPC 源码脚本
-                            </button>
-
-                            <div
-                              style={{
-                                padding: 7,
-                                borderRadius: 6,
-                                background: 'var(--bg-input)',
-                                fontSize: 11.5,
-                                fontFamily: 'var(--font-mono)',
-                                color: 'var(--text-secondary)',
-                                wordBreak: 'break-all',
-                              }}
-                            >
-                              <div>脚本符号: <b style={{ color: 'var(--accent-jade-bright)' }}>{ev.scriptSymbol || '0x0 (无脚本)'}</b></div>
-                              {ev.localIdSymbol && <div>Local ID: {ev.localIdSymbol}</div>}
-                              {ev.flagSymbol && ev.flagSymbol !== '0' && <div>隐藏宏: {ev.flagSymbol}</div>}
-                            </div>
-
-                            {localIdRefs.length > 0 && (
-                              <div
-                                style={{
-                                  padding: 7,
-                                  borderRadius: 6,
-                                  background: 'var(--accent-amber-soft)',
-                                  border: '1px solid hsla(38, 92%, 56%, 0.45)',
-                                  color: 'var(--accent-amber)',
-                                  fontSize: 11.5,
-                                }}
-                              >
-                                <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 4 }}>
-                                  <AlertTriangle size={12} /> 剧情关联提醒：
-                                </div>
-                                <div>
-                                  该 NPC 的 <code>{ev.localIdSymbol}</code> 在本图脚本第{' '}
-                                  {localIdRefs.slice(0, 3).map((r) => r.lineNum).join(', ')} 行被引用。如需彻底删除剧情 NPC，建议同时进脚本源码清理对应引用！
-                                </div>
-                              </div>
-                            )}
-
-                            <div>
-                              <label className="field-lbl">NPC 外观行走图 (直接渲染自 ROM)</label>
-                              <select
-                                className="select"
-                                value={ev.graphicsId}
-                                onChange={(e) => {
-                                  const gid = parseInt(e.target.value, 10);
-                                  applyAtomicMutation('更换 NPC 外观贴图', (d) => {
-                                    d.objectEvents[idx].graphicsId = gid;
-                                  });
-                                }}
-                              >
-                                {manifest.constants.objectGfx.map((g) => (
-                                  <option key={g.id} value={g.id}>
-                                    {getObjGfxCnLabel(g.id, g.name)}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-
-                            <div>
-                              <label className="field-lbl">朝向与移动方式</label>
-                              <select
-                                className="select"
-                                value={ev.movementType}
-                                onChange={(e) => {
-                                  const mt = parseInt(e.target.value, 10);
-                                  applyAtomicMutation('修改 NPC 移动方式', (d) => {
-                                    d.objectEvents[idx].movementType = mt;
-                                  });
-                                }}
-                              >
-                                {manifest.constants.movements.map((m) => (
-                                  <option key={m.id} value={m.id}>
-                                    {getMovementCnLabel(m.name)}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-
-                            <div>
-                              <label className="field-lbl">绑定反编译脚本函数名 (map.json script)</label>
-                              <input
-                                className="input mono"
-                                value={ev.scriptSymbol || '0x0'}
-                                onChange={(e) => {
-                                  const sym = e.target.value;
-                                  applyAtomicMutation('修改 NPC 脚本符号名', (d) => {
-                                    d.objectEvents[idx].scriptSymbol = sym;
-                                  });
-                                }}
-                              />
-                            </div>
-                          </>
-                        );
-                      })()}
-                    </div>
+                    <SelectedNpcInspector
+                      engine={engine}
+                      manifest={manifest}
+                      map={activeMap}
+                      npcIndex={selectedEvent.index}
+                      speciesList={speciesList}
+                      spriteRevision={spriteRevision}
+                      onApplyMapMutation={(desc, fn) => applyAtomicMutation(desc, fn)}
+                      onSelectNpcIndex={(idx) =>
+                        setSelectedEvent(idx === null ? null : { kind: 'npc', index: idx })
+                      }
+                      onOpenScriptEditor={(npcIdx) => setScriptEditorNpcIdx(npcIdx)}
+                      onOpenNpcArtStudio={(gid) =>
+                        setArtStudioLaunch({ tab: 'npc', npcGfxId: gid })
+                      }
+                      onOpenPokemonArtStudio={(spId) =>
+                        setArtStudioLaunch({ tab: 'pokemon', speciesId: spId })
+                      }
+                      onNotify={notify}
+                    />
                   )}
 
                   {selectedEvent?.kind === 'warp' && activeMap.warps[selectedEvent.index] && (
@@ -2560,10 +2446,19 @@ export function App() {
                         在地图上直接点击/拖动 NPC，或直接点下方列表快速选中并删除/改脚本：
                       </div>
                       {activeMap.objectEvents.map((ev, idx) => {
-                        const gfxConst = manifest.constants.objectGfx.find((g) => g.id === ev.graphicsId);
-                        const roleCn = gfxConst
-                          ? getObjGfxCnLabel(gfxConst.id, gfxConst.name).replace(/^#\d+\s+/, '')
-                          : `外观#${ev.graphicsId}`;
+                        let roleCn: string;
+                        if (ev.graphicsId & 0x4000) {
+                          const spId = ev.graphicsId & 0x0fff;
+                          const sp = speciesList.find((s) => s.id === spId);
+                          roleCn = `🐾 ${sp ? sp.cn : `宝可梦#${spId}`}${ev.graphicsId & 0x2000 ? '✨' : ''}`;
+                        } else if (ev.graphicsId >= 500 && ev.graphicsId < 516) {
+                          roleCn = `★ 原创角色 #${ev.graphicsId - 500 + 1}`;
+                        } else {
+                          const gfxConst = manifest.constants.objectGfx.find((g) => g.id === ev.graphicsId);
+                          roleCn = gfxConst
+                            ? getObjGfxCnLabel(gfxConst.id, gfxConst.name).replace(/^#\d+\s+/, '')
+                            : `外观#${ev.graphicsId}`;
+                        }
                         return (
                           <button
                             key={idx}
@@ -2764,6 +2659,54 @@ export function App() {
         />
       )}
 
+      {showAddNpcWizard && (
+        <AddNpcWizardModal
+          engine={engine}
+          manifest={manifest}
+          map={activeMap}
+          speciesList={speciesList}
+          itemsList={manifest.constants.items || []}
+          onCreateNpc={({ newEvent, appendedScriptSnippet, description, uploadedCustomSheet }) => {
+            if (uploadedCustomSheet) {
+              engine.applyNpcSpriteSheet(uploadedCustomSheet);
+              setSpriteRevision((r) => r + 1);
+              void saveWorkingRomToCache(engine.rom, romSourceLabel || 'pokeemerald-rhh.gba');
+            }
+            const nextIdx = activeMap.objectEvents.length;
+            applyAtomicMutation(description, (draft) => {
+              draft.objectEvents.push(newEvent);
+              const existing = (draft.scriptsInc || '').trimEnd();
+              draft.scriptsInc = existing
+                ? `${existing}\n\n${appendedScriptSnippet}\n`
+                : `${appendedScriptSnippet}\n`;
+              draft.scriptsDirty = true;
+            });
+            setSelectedEvent({ kind: 'npc', index: nextIdx });
+            notify(
+              `✅ 已创建并放置 NPC #${nextIdx + 1}（联动脚本已自动写入，现在可在右侧直接修改对话或点「实机运行」/「源码合体」！）`
+            );
+          }}
+          onClose={() => setShowAddNpcWizard(false)}
+        />
+      )}
+
+      {artStudioLaunch && (
+        <ArtStudioModal
+          engine={engine}
+          manifest={manifest}
+          speciesList={speciesList}
+          initialTab={artStudioLaunch.tab}
+          initialNpcGfxId={artStudioLaunch.npcGfxId}
+          initialSpeciesId={artStudioLaunch.speciesId}
+          onSpritesUpdated={() => {
+            setSpriteRevision((r) => r + 1);
+            void saveWorkingRomToCache(engine.rom, romSourceLabel || 'pokeemerald-rhh.gba');
+          }}
+          onNotify={notify}
+          onClose={() => setArtStudioLaunch(null)}
+        />
+      )}
+
       {showDecompSyncModal && (
         <DecompSyncModal
           configFlags={configFlags}
@@ -2783,6 +2726,9 @@ export function App() {
               speciesList,
               configFlags,
               customFiles,
+              editedNpcSprites: Array.from(engine.editedNpcSprites.values()),
+              editedPokemonSprites: Array.from(engine.editedPokemonSprites.values()),
+              monIconPalettes: engine.readMonIconPalettes(),
             });
           }}
           onHotLoadCompiledBuild={async ({ romBytes, manifest: newMf, decompScripts, label }) => {

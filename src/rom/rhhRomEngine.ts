@@ -1,4 +1,12 @@
-import { decompressRhhData, getDecompressedSize } from './smolAndLz77';
+import { compressGbaLz77, decompressRhhData, getDecompressedSize } from './smolAndLz77';
+import {
+  decodeFrames4bppToStrip,
+  decodeLinear4bppToIndexed,
+  encodeIndexedToLinear4bpp,
+  encodeStripToFrames4bpp,
+  extractStripFrame,
+  renderIndexedToRgba,
+} from './spriteCodec';
 import type {
   BgEventData,
   CoordEventData,
@@ -9,7 +17,9 @@ import type {
   MapHistorySnapshot,
   MapWildEncounters,
   NpcSpriteBitmap,
+  NpcSpriteSheetData,
   ObjectEventData,
+  PokemonSpriteSetData,
   RgbColor,
   RhhManifest,
   WarpEventData,
@@ -176,6 +186,10 @@ export class RhhRomEngine {
   private primaryTilesetCache = new Map<number, DecodedTileset>();
   private npcSpriteCache = new Map<string, NpcSpriteBitmap | null>();
   private objPaletteMap = new Map<number, RgbColor[]>();
+  private objPaletteOffsetMap = new Map<number, number>();
+  public editedNpcSprites = new Map<number, NpcSpriteSheetData>();
+  public editedPokemonSprites = new Map<number, PokemonSpriteSetData>();
+  private monIconPalettesCache: RgbColor[][] | null = null;
 
   constructor(rawRom: Uint8Array, manifest: RhhManifest) {
     if (rawRom.length < 8 * 1024 * 1024 || rawRom.length > FULL_32MB) {
@@ -327,7 +341,24 @@ export class RhhRomEngine {
         colors.push(bgr555ToRgb(this.dv.getUint16(dataOff + c * 2, true)));
       }
       this.objPaletteMap.set(tag, colors);
+      this.objPaletteOffsetMap.set(tag, dataOff);
     }
+  }
+
+  public invalidateNpcSpriteCache(graphicsId?: number): void {
+    if (graphicsId === undefined) {
+      this.npcSpriteCache.clear();
+      return;
+    }
+    for (const k of Array.from(this.npcSpriteCache.keys())) {
+      if (k.startsWith(`${graphicsId}:`)) this.npcSpriteCache.delete(k);
+    }
+  }
+
+  public getCustomNpcSlotId(slotNumber1To16: number): number {
+    const idx = Math.max(1, Math.min(16, slotNumber1To16)) - 1;
+    const nativeStart = this.manifest.tables.studioCustomGfxStartId ?? -1;
+    return nativeStart >= 0 ? nativeStart + idx : 500 + idx;
   }
 
   public decodeNpcSprite(graphicsId: number, movementType = 0): NpcSpriteBitmap | null {
@@ -335,6 +366,62 @@ export class RhhRomEngine {
     const cacheKey = `${graphicsId}:${dirMode}`;
     if (this.npcSpriteCache.has(cacheKey)) {
       return this.npcSpriteCache.get(cacheKey)!;
+    }
+
+    // 1. Check live edited / custom uploaded NPC sprite sheets first!
+    const edited = this.editedNpcSprites.get(graphicsId);
+    if (edited) {
+      const frameIdx =
+        edited.frameCount <= 1
+          ? 0
+          : dirMode === 'up'
+            ? Math.min(1, edited.frameCount - 1)
+            : dirMode === 'left' || dirMode === 'right'
+              ? Math.min(2, edited.frameCount - 1)
+              : 0;
+      const flipH = dirMode === 'right' && edited.frameCount >= 3;
+      const framePix = extractStripFrame(
+        edited.pixels,
+        edited.width,
+        edited.frameWidth,
+        edited.frameHeight,
+        frameIdx,
+        flipH
+      );
+      const rgba = renderIndexedToRgba(framePix, edited.frameWidth, edited.frameHeight, edited.palette);
+      const bmp: NpcSpriteBitmap = { width: edited.frameWidth, height: edited.frameHeight, rgba };
+      this.npcSpriteCache.set(cacheKey, bmp);
+      return bmp;
+    }
+
+    // 2. Support static overworld Pokémon (OBJ_EVENT_MON = 0x4000)
+    if (graphicsId & 0x4000) {
+      const spId = graphicsId & 0x0fff;
+      const isShiny = Boolean(graphicsId & 0x2000);
+      const set = this.readPokemonSpriteSet(spId, `SPECIES_${spId}`);
+      if (set?.overworld) {
+        const ow = set.overworld;
+        const frameIdx =
+          dirMode === 'up' ? Math.min(2, ow.frameCount - 1) : dirMode === 'left' || dirMode === 'right' ? Math.min(4, ow.frameCount - 1) : 0;
+        const flipH = dirMode === 'right';
+        const framePix = extractStripFrame(ow.pixels, ow.width, ow.frameWidth, ow.frameHeight, frameIdx, flipH);
+        const rgba = renderIndexedToRgba(
+          framePix,
+          ow.frameWidth,
+          ow.frameHeight,
+          isShiny ? ow.shinyPal : ow.normalPal
+        );
+        const bmp: NpcSpriteBitmap = { width: ow.frameWidth, height: ow.frameHeight, rgba };
+        this.npcSpriteCache.set(cacheKey, bmp);
+        return bmp;
+      }
+      this.npcSpriteCache.set(cacheKey, null);
+      return null;
+    }
+
+    // 3. Fallback for unedited virtual custom slot 500..515 -> preview BOY_1 (7)
+    if (graphicsId >= 500 && graphicsId < 516) {
+      return this.decodeNpcSprite(7, movementType);
     }
 
     try {
@@ -365,30 +452,54 @@ export class RhhRomEngine {
       }
 
       // Frame 0=South, Frame 1=North, Frame 2=West (East = West H-flipped)
-      const frameIdx = dirMode === 'up' ? 1 : dirMode === 'left' || dirMode === 'right' ? 2 : 0;
-      const flipH = dirMode === 'right';
-
-      // Try requested frame, fallback to frame 0 if inanimate single-frame sprite (like Poké Ball or Truck)
-      let frameEntryOff = imagesOff + frameIdx * 8;
-      let frameDataOff = ptrToOffset(this.dv.getUint32(frameEntryOff, true), this.rom.length);
-      let frameByteSize = this.dv.getUint16(frameEntryOff + 4, true);
+      const inanimate = ((flags12 >>> 6) & 1) !== 0;
+      const frameIdx = inanimate
+        ? 0
+        : dirMode === 'up'
+          ? 1
+          : dirMode === 'left' || dirMode === 'right'
+            ? 2
+            : 0;
+      const flipH = !inanimate && dirMode === 'right';
       const expectedFrameBytes = (w * h) >>> 1;
 
-      if (frameDataOff < 0 || frameByteSize !== expectedFrameBytes) {
-        frameEntryOff = imagesOff;
-        frameDataOff = ptrToOffset(this.dv.getUint32(frameEntryOff, true), this.rom.length);
-        frameByteSize = this.dv.getUint16(frameEntryOff + 4, true);
-      }
-      if (frameDataOff < 0) {
-        this.npcSpriteCache.set(cacheKey, null);
-        return null;
-      }
+      const baseDataOff = ptrToOffset(this.dv.getUint32(imagesOff, true), this.rom.length);
+      const baseSize = this.dv.getUint16(imagesOff + 4, true);
+      const isRelative = (this.dv.getUint16(imagesOff + 6, true) & 1) !== 0;
 
       let raw4bpp: Uint8Array;
-      if (compressed) {
-        raw4bpp = decompressRhhData(this.rom, frameDataOff, expectedFrameBytes);
-      } else {
+      if (isRelative && compressed && baseDataOff >= 0 && baseSize === expectedFrameBytes) {
+        const expectedTotal =
+          getDecompressedSize(this.rom, baseDataOff) || (frameIdx + 1) * expectedFrameBytes;
+        const fullDecomp = decompressRhhData(this.rom, baseDataOff, expectedTotal);
+        const sliceStart =
+          (frameIdx + 1) * expectedFrameBytes <= fullDecomp.length
+            ? frameIdx * expectedFrameBytes
+            : 0;
+        raw4bpp = fullDecomp.subarray(sliceStart, sliceStart + expectedFrameBytes);
+      } else if (isRelative && !compressed && baseDataOff >= 0 && baseSize === expectedFrameBytes) {
+        const candidate = baseDataOff + frameIdx * expectedFrameBytes;
+        const frameDataOff =
+          candidate + expectedFrameBytes <= this.rom.length ? candidate : baseDataOff;
         raw4bpp = this.rom.subarray(frameDataOff, frameDataOff + expectedFrameBytes);
+      } else {
+        let frameEntryOff = imagesOff + frameIdx * 8;
+        let frameDataOff = ptrToOffset(this.dv.getUint32(frameEntryOff, true), this.rom.length);
+        const frameByteSize = this.dv.getUint16(frameEntryOff + 4, true);
+        const entryRel = frameIdx > 0 ? (this.dv.getUint16(frameEntryOff + 6, true) & 1) !== 0 : false;
+        if (frameDataOff < 0 || frameByteSize !== expectedFrameBytes || entryRel) {
+          frameEntryOff = imagesOff;
+          frameDataOff = ptrToOffset(this.dv.getUint32(frameEntryOff, true), this.rom.length);
+        }
+        if (frameDataOff < 0) {
+          this.npcSpriteCache.set(cacheKey, null);
+          return null;
+        }
+        if (compressed) {
+          raw4bpp = decompressRhhData(this.rom, frameDataOff, expectedFrameBytes);
+        } else {
+          raw4bpp = this.rom.subarray(frameDataOff, frameDataOff + expectedFrameBytes);
+        }
       }
 
       const pal =
@@ -1034,8 +1145,13 @@ export class RhhRomEngine {
     for (let i = 0; i < map.objectEvents.length; i++) {
       const ev = map.objectEvents[i];
       const o = objArrOff + i * 24;
+      const isStaticMon = (ev.graphicsId & 0x4000) !== 0;
+      const safeRomGfxId =
+        !isStaticMon && ev.graphicsId >= this.manifest.tables.objGfxCount
+          ? 7 // BOY_1 safe preview fallback until cloud compile adds STUDIO_CUSTOM_1..16
+          : ev.graphicsId;
       this.dv.setUint8(o, ev.localId || i + 1);
-      this.dv.setUint16(o + 1, ev.graphicsId & 0xffff, true);
+      this.dv.setUint16(o + 1, safeRomGfxId & 0xffff, true);
       this.dv.setUint8(o + 3, ev.kind & 0xff);
       this.dv.setInt16(o + 4, ev.x, true);
       this.dv.setInt16(o + 6, ev.y, true);
@@ -1190,6 +1306,502 @@ export class RhhRomEngine {
     this.dv.setUint32(structOff + 20, ts.callbackPtr >>> 0, true);
 
     return structOff;
+  }
+
+  private readPalette16At(off: number): RgbColor[] {
+    const pal: RgbColor[] = [];
+    for (let c = 0; c < 16; c++) {
+      if (off >= 0 && off + c * 2 + 2 <= this.rom.length) {
+        pal.push(bgr555ToRgb(this.dv.getUint16(off + c * 2, true)));
+      } else {
+        pal.push([c * 17, c * 17, c * 17]);
+      }
+    }
+    return pal;
+  }
+
+  private writePalette16At(off: number, pal: RgbColor[]): void {
+    if (off < 0 || off + 32 > this.rom.length) return;
+    for (let c = 0; c < 16; c++) {
+      const rgb = pal[c] || [0, 0, 0];
+      this.dv.setUint16(off + c * 2, rgbToBgr555(rgb[0], rgb[1], rgb[2]), true);
+    }
+  }
+
+  private readPicTableFrames(
+    imagesOff: number,
+    frameW: number,
+    frameH: number,
+    compressed: boolean,
+    defaultRelativeCount: number,
+    maxNonRelativeCount: number
+  ): Uint8Array[] {
+    const expectedBytes = (frameW * frameH) >>> 1;
+    if (imagesOff < 0 || imagesOff + 8 > this.rom.length) return [];
+    const baseDataOff = ptrToOffset(this.dv.getUint32(imagesOff, true), this.rom.length);
+    const sz0 = this.dv.getUint16(imagesOff + 4, true);
+    const rel0 = (this.dv.getUint16(imagesOff + 6, true) & 1) !== 0;
+    if (baseDataOff < 0 || sz0 !== expectedBytes) return [];
+
+    const frames: Uint8Array[] = [];
+    if (rel0 && compressed) {
+      try {
+        const expectedTotal =
+          getDecompressedSize(this.rom, baseDataOff) || defaultRelativeCount * expectedBytes;
+        const fullDecomp = decompressRhhData(this.rom, baseDataOff, expectedTotal);
+        const count = Math.max(
+          1,
+          Math.min(defaultRelativeCount, Math.floor(fullDecomp.length / expectedBytes))
+        );
+        for (let f = 0; f < count; f++) {
+          frames.push(fullDecomp.subarray(f * expectedBytes, (f + 1) * expectedBytes));
+        }
+      } catch {
+        // leave empty
+      }
+      return frames;
+    }
+    if (rel0 && !compressed) {
+      for (let f = 0; f < defaultRelativeCount; f++) {
+        const fOff = baseDataOff + f * expectedBytes;
+        if (fOff + expectedBytes > this.rom.length) break;
+        frames.push(this.rom.subarray(fOff, fOff + expectedBytes));
+      }
+      return frames;
+    }
+
+    for (let f = 0; f < maxNonRelativeCount; f++) {
+      const entryOff = imagesOff + f * 8;
+      if (entryOff + 8 > this.rom.length) break;
+      const dataOff = ptrToOffset(this.dv.getUint32(entryOff, true), this.rom.length);
+      const sz = this.dv.getUint16(entryOff + 4, true);
+      const rel = (this.dv.getUint16(entryOff + 6, true) & 1) !== 0;
+      if (f > 0 && rel) break;
+      if (dataOff < 0 || sz !== expectedBytes) break;
+      if (compressed) {
+        try {
+          frames.push(decompressRhhData(this.rom, dataOff, expectedBytes));
+        } catch {
+          break;
+        }
+      } else {
+        if (dataOff + expectedBytes > this.rom.length) break;
+        frames.push(this.rom.subarray(dataOff, dataOff + expectedBytes));
+      }
+    }
+    return frames;
+  }
+
+  /**
+   * Reads a complete multi-frame NPC overworld sprite sheet (e.g. 9 frames of 16x32 = 144x32)
+   * and its 16-color palette directly from ROM (or from in-memory edited overrides).
+   */
+  public readNpcSpriteSheet(graphicsId: number, fallbackName?: string): NpcSpriteSheetData {
+    const existing = this.editedNpcSprites.get(graphicsId);
+    if (existing) {
+      return {
+        ...existing,
+        pixels: new Uint8Array(existing.pixels),
+        palette: existing.palette.map((c) => [c[0], c[1], c[2]] as RgbColor),
+      };
+    }
+
+    const nativeCustomStart = this.manifest.tables.studioCustomGfxStartId ?? -1;
+    let customSlotNumber: number | undefined;
+    if (graphicsId >= 500 && graphicsId < 516) {
+      customSlotNumber = graphicsId - 500 + 1;
+    } else if (nativeCustomStart >= 0 && graphicsId >= nativeCustomStart && graphicsId < nativeCustomStart + 16) {
+      customSlotNumber = graphicsId - nativeCustomStart + 1;
+    }
+
+    const constEntry = this.manifest.constants.objectGfx.find((x) => x.id === graphicsId);
+    const graphicsName =
+      customSlotNumber !== undefined
+        ? `OBJ_EVENT_GFX_STUDIO_CUSTOM_${customSlotNumber}`
+        : constEntry?.name || fallbackName || `OBJ_EVENT_GFX_${graphicsId}`;
+
+    // Virtual custom slot on pre-v3 base ROM -> seed cleanly from BOY_1 (7)
+    const sourceGfxId =
+      graphicsId >= 500 && graphicsId < 516 ? 7 : graphicsId;
+
+    const tableOff = this.manifest.tables.objGfxPointersOffset;
+    const infoOff =
+      sourceGfxId >= 0 && sourceGfxId < this.manifest.tables.objGfxCount
+        ? ptrToOffset(this.dv.getUint32(tableOff + sourceGfxId * 4, true), this.rom.length)
+        : -1;
+
+    if (infoOff < 0 || infoOff + 36 > this.rom.length) {
+      const defPal = this.objPaletteMap.get(0x1105) || Array.from({ length: 16 }, (_, i) => [i * 17, i * 17, i * 17] as RgbColor);
+      return {
+        graphicsId,
+        graphicsName,
+        frameWidth: 16,
+        frameHeight: 32,
+        frameCount: 9,
+        width: 144,
+        height: 32,
+        pixels: new Uint8Array(144 * 32),
+        palette: defPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+        paletteTag: 0x1170,
+        isSharedPalette: false,
+        writePalette: true,
+        customSlotNumber,
+      };
+    }
+
+    const palTag = this.dv.getUint16(infoOff + 2, true);
+    const frameW = Math.max(8, Math.min(64, this.dv.getInt16(infoOff + 8, true) || 16));
+    const frameH = Math.max(8, Math.min(64, this.dv.getInt16(infoOff + 10, true) || 32));
+    const flags12 = this.dv.getUint8(infoOff + 12);
+    const inanimate = ((flags12 >>> 6) & 1) !== 0;
+    const compressed = ((flags12 >>> 7) & 1) !== 0;
+    const imagesOff = ptrToOffset(this.dv.getUint32(infoOff + 28, true), this.rom.length);
+    const expectedBytes = (frameW * frameH) >>> 1;
+
+    const frameBytesList = this.readPicTableFrames(
+      imagesOff,
+      frameW,
+      frameH,
+      compressed,
+      inanimate ? 1 : 9,
+      9
+    );
+
+    if (frameBytesList.length === 0) {
+      frameBytesList.push(new Uint8Array(expectedBytes));
+    }
+
+    // Count how many NPCs share this paletteTag
+    let sharedUsers = 0;
+    if (customSlotNumber === undefined) {
+      for (let id = 0; id < this.manifest.tables.objGfxCount; id++) {
+        const iOff = ptrToOffset(this.dv.getUint32(tableOff + id * 4, true), this.rom.length);
+        if (iOff >= 0 && iOff + 4 <= this.rom.length && this.dv.getUint16(iOff + 2, true) === palTag) {
+          sharedUsers++;
+          if (sharedUsers > 1) break;
+        }
+      }
+    }
+
+    const pal = (
+      this.objPaletteMap.get(palTag) ||
+      Array.from({ length: 16 }, (_, i) => [i * 17, i * 17, i * 17] as RgbColor)
+    ).map((c) => [c[0], c[1], c[2]] as RgbColor);
+
+    const frameCount = frameBytesList.length;
+    const stripPixels = decodeFrames4bppToStrip(frameBytesList, frameW, frameH);
+
+    return {
+      graphicsId,
+      graphicsName,
+      frameWidth: frameW,
+      frameHeight: frameH,
+      frameCount,
+      width: frameW * frameCount,
+      height: frameH,
+      pixels: stripPixels,
+      palette: pal,
+      paletteTag: palTag,
+      isSharedPalette: customSlotNumber === undefined && sharedUsers > 1,
+      writePalette: customSlotNumber !== undefined || sharedUsers <= 1,
+      customSlotNumber,
+    };
+  }
+
+  /**
+   * Saves an edited/uploaded NPC 4-direction sprite sheet into memory AND hot-patches the 32MB ROM
+   * so both the Studio Map Canvas and built-in mGBA live preview reflect it immediately!
+   */
+  public applyNpcSpriteSheet(sheet: NpcSpriteSheetData): void {
+    const copy: NpcSpriteSheetData = {
+      ...sheet,
+      pixels: new Uint8Array(sheet.pixels),
+      palette: sheet.palette.map((c) => [c[0], c[1], c[2]] as RgbColor),
+    };
+    this.editedNpcSprites.set(copy.graphicsId, copy);
+    this.invalidateNpcSpriteCache(copy.graphicsId);
+
+    // Hot-patch native ROM slot if graphicsId exists in gObjectEventGraphicsInfoPointers
+    const tableOff = this.manifest.tables.objGfxPointersOffset;
+    if (copy.graphicsId >= 0 && copy.graphicsId < this.manifest.tables.objGfxCount) {
+      const infoOff = ptrToOffset(
+        this.dv.getUint32(tableOff + copy.graphicsId * 4, true),
+        this.rom.length
+      );
+      if (infoOff >= 0 && infoOff + 36 <= this.rom.length) {
+        const frames4bpp = encodeStripToFrames4bpp(
+          copy.pixels,
+          copy.frameWidth,
+          copy.frameHeight,
+          copy.frameCount
+        );
+        const frameBytes = (copy.frameWidth * copy.frameHeight) >>> 1;
+        const totalPixOff = this.allocBytes(frames4bpp.length * frameBytes);
+        const picTableOff = this.allocBytes((frames4bpp.length + 1) * 8);
+        this.rom.fill(0x00, picTableOff, picTableOff + (frames4bpp.length + 1) * 8);
+        for (let f = 0; f < frames4bpp.length; f++) {
+          const fOff = totalPixOff + f * frameBytes;
+          this.rom.set(frames4bpp[f], fOff);
+          this.dv.setUint32(picTableOff + f * 8, offsetToPtr(fOff), true);
+          this.dv.setUint16(picTableOff + f * 8 + 4, frameBytes & 0xffff, true);
+          this.dv.setUint16(picTableOff + f * 8 + 6, 0, true);
+        }
+        // Clear compressed bit (bit 7) and inanimate bit (bit 6 if multi-frame)
+        let f12 = this.dv.getUint8(infoOff + 12) & ~0x80;
+        if (frames4bpp.length > 1) f12 &= ~0x40;
+        this.dv.setUint8(infoOff + 12, f12);
+        this.dv.setUint32(infoOff + 28, offsetToPtr(picTableOff), true);
+
+        if (copy.writePalette) {
+          const palTag = this.dv.getUint16(infoOff + 2, true);
+          const palOff = this.objPaletteOffsetMap.get(palTag);
+          if (palOff !== undefined && palOff >= 0) {
+            this.writePalette16At(palOff, copy.palette);
+            this.objPaletteMap.set(
+              palTag,
+              copy.palette.map((c) => [c[0], c[1], c[2]] as RgbColor)
+            );
+            // If shared palette changed, clear cache for all NPCs sharing it
+            this.npcSpriteCache.clear();
+          }
+        }
+        this.fixGbaHeaderChecksum();
+      }
+    }
+  }
+
+  /**
+   * Reads the 6 standard GBA Pokémon party icon palettes (`gMonIconPalettes`, 6 x 16 colors).
+   */
+  public readMonIconPalettes(): RgbColor[][] {
+    if (this.monIconPalettesCache) {
+      return this.monIconPalettesCache.map((p) => p.map((c) => [c[0], c[1], c[2]] as RgbColor));
+    }
+    const base = this.manifest.tables.gMonIconPalettesOffset ?? -1;
+    const pals: RgbColor[][] = [];
+    for (let i = 0; i < 6; i++) {
+      pals.push(this.readPalette16At(base >= 0 ? base + i * 32 : -1));
+    }
+    this.monIconPalettesCache = pals;
+    return pals.map((p) => p.map((c) => [c[0], c[1], c[2]] as RgbColor));
+  }
+
+  /**
+   * Reads a Pokémon's complete sprite set from `gSpeciesInfo[speciesId]` in the 32MB ROM:
+   * front (64x64 or 64x128), back (64x64), party icon (32x64 + palIndex), normal/shiny palettes,
+   * and overworld follower 6-frame sheet (192x32 + normal/shiny palettes).
+   */
+  public readPokemonSpriteSet(speciesId: number, speciesMacro: string): PokemonSpriteSetData | null {
+    const existing = this.editedPokemonSprites.get(speciesId);
+    if (existing) {
+      return {
+        ...existing,
+        front: { ...existing.front, pixels: new Uint8Array(existing.front.pixels) },
+        back: { ...existing.back, pixels: new Uint8Array(existing.back.pixels) },
+        icon: { ...existing.icon, pixels: new Uint8Array(existing.icon.pixels) },
+        normalPal: existing.normalPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+        shinyPal: existing.shinyPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+        overworld: existing.overworld
+          ? {
+              ...existing.overworld,
+              pixels: new Uint8Array(existing.overworld.pixels),
+              normalPal: existing.overworld.normalPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+              shinyPal: existing.overworld.shinyPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+            }
+          : null,
+      };
+    }
+
+    const baseOff = this.manifest.tables.gSpeciesInfoOffset ?? -1;
+    const stride = this.manifest.tables.speciesInfoSize ?? 264;
+    const count = this.manifest.tables.speciesInfoCount ?? 0;
+    if (baseOff < 0 || speciesId <= 0 || speciesId >= count) return null;
+
+    const off = baseOff + speciesId * stride;
+    if (off + stride > this.rom.length) return null;
+
+    const frontOff = ptrToOffset(this.dv.getUint32(off + 88, true), this.rom.length);
+    const backOff = ptrToOffset(this.dv.getUint32(off + 92, true), this.rom.length);
+    const palOff = ptrToOffset(this.dv.getUint32(off + 96, true), this.rom.length);
+    const shinyOff = ptrToOffset(this.dv.getUint32(off + 100, true), this.rom.length);
+    const iconOff = ptrToOffset(this.dv.getUint32(off + 104, true), this.rom.length);
+    const iconPalIndex = this.dv.getUint8(off + 138) & 0x07;
+
+    // Decode front pic (Smol/LZ77, 2048 bytes = 64x64 or 4096 bytes = 64x128)
+    let frontH = 64;
+    let frontPixels: Uint8Array = new Uint8Array(64 * 64);
+    if (frontOff >= 0) {
+      try {
+        const expected = getDecompressedSize(this.rom, frontOff);
+        const decomp = decompressRhhData(this.rom, frontOff, expected >= 4096 ? 4096 : 2048);
+        frontH = decomp.length >= 4096 ? 128 : 64;
+        frontPixels = decodeLinear4bppToIndexed(decomp, 64, frontH);
+      } catch {
+        // leave blank
+      }
+    }
+
+    // Decode back pic (Smol/LZ77, 64x64 = 2048 bytes)
+    let backPixels: Uint8Array = new Uint8Array(64 * 64);
+    if (backOff >= 0) {
+      try {
+        const decomp = decompressRhhData(this.rom, backOff, 2048);
+        backPixels = decodeLinear4bppToIndexed(decomp, 64, 64);
+      } catch {
+        // leave blank
+      }
+    }
+
+    // Decode party icon (uncompressed 32x64 = 1024 bytes)
+    let iconPixels: Uint8Array = new Uint8Array(32 * 64);
+    if (iconOff >= 0 && iconOff + 1024 <= this.rom.length) {
+      iconPixels = decodeLinear4bppToIndexed(this.rom.subarray(iconOff, iconOff + 1024), 32, 64);
+    }
+
+    const normalPal = this.readPalette16At(palOff);
+    const shinyPal = this.readPalette16At(shinyOff);
+
+    // Decode overworld follower sprite (+172 ObjectEventGraphicsInfo, +244 normalPal, +248 shinyPal)
+    let overworld: PokemonSpriteSetData['overworld'] = null;
+    const owInfoOff = off + 172;
+    const owImagesOff = ptrToOffset(this.dv.getUint32(owInfoOff + 28, true), this.rom.length);
+    if (owImagesOff >= 0) {
+      const fw = Math.max(16, Math.min(64, this.dv.getInt16(owInfoOff + 8, true) || 32));
+      const fh = Math.max(16, Math.min(64, this.dv.getInt16(owInfoOff + 10, true) || 32));
+      const owComp = ((this.dv.getUint8(owInfoOff + 12) >>> 7) & 1) !== 0;
+      const owFrames = this.readPicTableFrames(owImagesOff, fw, fh, owComp, 6, 8);
+      if (owFrames.length > 0) {
+        const owPalOff = ptrToOffset(this.dv.getUint32(off + 244, true), this.rom.length);
+        const owShinyOff = ptrToOffset(this.dv.getUint32(off + 248, true), this.rom.length);
+        overworld = {
+          width: fw * owFrames.length,
+          height: fh,
+          frameWidth: fw,
+          frameHeight: fh,
+          frameCount: owFrames.length,
+          pixels: decodeFrames4bppToStrip(owFrames, fw, fh),
+          normalPal: owPalOff >= 0 ? this.readPalette16At(owPalOff) : normalPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+          shinyPal: owShinyOff >= 0 ? this.readPalette16At(owShinyOff) : shinyPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+          dirty: false,
+          palDirty: false,
+        };
+      }
+    }
+
+    return {
+      speciesId,
+      speciesMacro,
+      front: { width: 64, height: frontH, pixels: frontPixels, dirty: false },
+      back: { width: 64, height: 64, pixels: backPixels, dirty: false },
+      icon: { width: 32, height: 64, pixels: iconPixels, palIndex: iconPalIndex, dirty: false },
+      normalPal,
+      normalPalDirty: false,
+      shinyPal,
+      shinyPalDirty: false,
+      overworld,
+    };
+  }
+
+  /**
+   * Saves an edited Pokémon sprite set AND hot-patches `gSpeciesInfo[speciesId]` directly in the 32MB ROM
+   * using VRAM-safe GBA LZ77 (0x10) for instant mGBA live testing!
+   */
+  public applyPokemonSpriteSet(set: PokemonSpriteSetData): void {
+    const copy: PokemonSpriteSetData = {
+      ...set,
+      front: { ...set.front, pixels: new Uint8Array(set.front.pixels) },
+      back: { ...set.back, pixels: new Uint8Array(set.back.pixels) },
+      icon: { ...set.icon, pixels: new Uint8Array(set.icon.pixels) },
+      normalPal: set.normalPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+      shinyPal: set.shinyPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+      overworld: set.overworld
+        ? {
+            ...set.overworld,
+            pixels: new Uint8Array(set.overworld.pixels),
+            normalPal: set.overworld.normalPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+            shinyPal: set.overworld.shinyPal.map((c) => [c[0], c[1], c[2]] as RgbColor),
+          }
+        : null,
+    };
+    this.editedPokemonSprites.set(copy.speciesId, copy);
+    // Invalidate static overworld Pokémon cache if present
+    this.invalidateNpcSpriteCache(0x4000 | copy.speciesId);
+
+    const baseOff = this.manifest.tables.gSpeciesInfoOffset ?? -1;
+    const stride = this.manifest.tables.speciesInfoSize ?? 264;
+    const count = this.manifest.tables.speciesInfoCount ?? 0;
+    if (baseOff < 0 || copy.speciesId <= 0 || copy.speciesId >= count) return;
+
+    const off = baseOff + copy.speciesId * stride;
+    if (off + stride > this.rom.length) return;
+
+    if (copy.front.dirty) {
+      const raw4bpp = encodeIndexedToLinear4bpp(copy.front.pixels, copy.front.width, copy.front.height);
+      const lz = compressGbaLz77(raw4bpp);
+      const dst = this.allocBytes(lz.length);
+      this.rom.set(lz, dst);
+      this.dv.setUint32(off + 88, offsetToPtr(dst), true);
+    }
+
+    if (copy.back.dirty) {
+      const raw4bpp = encodeIndexedToLinear4bpp(copy.back.pixels, copy.back.width, copy.back.height);
+      const lz = compressGbaLz77(raw4bpp);
+      const dst = this.allocBytes(lz.length);
+      this.rom.set(lz, dst);
+      this.dv.setUint32(off + 92, offsetToPtr(dst), true);
+    }
+
+    if (copy.normalPalDirty || copy.front.dirty || copy.back.dirty) {
+      const dst = this.allocBytes(32);
+      this.writePalette16At(dst, copy.normalPal);
+      this.dv.setUint32(off + 96, offsetToPtr(dst), true);
+    }
+
+    if (copy.shinyPalDirty) {
+      const dst = this.allocBytes(32);
+      this.writePalette16At(dst, copy.shinyPal);
+      this.dv.setUint32(off + 100, offsetToPtr(dst), true);
+    }
+
+    if (copy.icon.dirty) {
+      const raw4bpp = encodeIndexedToLinear4bpp(copy.icon.pixels, 32, 64);
+      const dst = this.allocBytes(raw4bpp.length);
+      this.rom.set(raw4bpp, dst);
+      this.dv.setUint32(off + 104, offsetToPtr(dst), true);
+      const oldByte = this.dv.getUint8(off + 138);
+      this.dv.setUint8(off + 138, (oldByte & ~0x07) | (copy.icon.palIndex & 0x07));
+    }
+
+    if (copy.overworld && (copy.overworld.dirty || copy.overworld.palDirty)) {
+      const ow = copy.overworld;
+      const owInfoOff = off + 172;
+      if (ow.dirty) {
+        const frames4bpp = encodeStripToFrames4bpp(ow.pixels, ow.frameWidth, ow.frameHeight, ow.frameCount);
+        const fBytes = (ow.frameWidth * ow.frameHeight) >>> 1;
+        const pixOff = this.allocBytes(frames4bpp.length * fBytes);
+        const tblOff = this.allocBytes((frames4bpp.length + 1) * 8);
+        this.rom.fill(0x00, tblOff, tblOff + (frames4bpp.length + 1) * 8);
+        for (let f = 0; f < frames4bpp.length; f++) {
+          const fo = pixOff + f * fBytes;
+          this.rom.set(frames4bpp[f], fo);
+          this.dv.setUint32(tblOff + f * 8, offsetToPtr(fo), true);
+          this.dv.setUint16(tblOff + f * 8 + 4, fBytes & 0xffff, true);
+          this.dv.setUint16(tblOff + f * 8 + 6, 0, true);
+        }
+        this.dv.setUint8(owInfoOff + 12, this.dv.getUint8(owInfoOff + 12) & ~0x80);
+        this.dv.setUint32(owInfoOff + 28, offsetToPtr(tblOff), true);
+      }
+      if (ow.palDirty || ow.dirty) {
+        const pDst = this.allocBytes(32);
+        this.writePalette16At(pDst, ow.normalPal);
+        this.dv.setUint32(off + 244, offsetToPtr(pDst), true);
+        const spDst = this.allocBytes(32);
+        this.writePalette16At(spDst, ow.shinyPal);
+        this.dv.setUint32(off + 248, offsetToPtr(spDst), true);
+      }
+    }
+
+    this.fixGbaHeaderChecksum();
   }
 
   public fixGbaHeaderChecksum(): void {

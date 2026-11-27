@@ -395,3 +395,57 @@ function decodeInstructionsToBytes(
   }
   return out;
 }
+
+/**
+ * VRAM-safe GBA BIOS LZ77 (mode 0x10) compressor (`minDistance = 2` for 16-bit VRAM safety).
+ * Accepted natively by both `DecompressDataWithHeaderVram` and `DecompressDataWithHeaderWram` in RHH!
+ */
+export function compressGbaLz77(src: Uint8Array): Uint8Array {
+  const len = src.length;
+  const out: number[] = [
+    0x10,
+    len & 0xff,
+    (len >>> 8) & 0xff,
+    (len >>> 16) & 0xff,
+  ];
+  let pos = 0;
+  while (pos < len) {
+    const flagIdx = out.length;
+    out.push(0);
+    let flags = 0;
+    for (let bit = 0; bit < 8 && pos < len; bit++) {
+      let bestLen = 0;
+      let bestDist = 0;
+      const maxDist = Math.min(pos, 4096);
+      const maxMatch = Math.min(18, len - pos);
+      if (maxMatch >= 3) {
+        // Minimum distance = 2 for GBA 16-bit VRAM decompression safety
+        for (let dist = 2; dist <= maxDist; dist++) {
+          let mLen = 0;
+          while (mLen < maxMatch && src[pos - dist + mLen] === src[pos + mLen]) {
+            mLen++;
+          }
+          if (mLen > bestLen) {
+            bestLen = mLen;
+            bestDist = dist;
+            if (bestLen === 18) break;
+          }
+        }
+      }
+      if (bestLen >= 3) {
+        flags |= 0x80 >>> bit;
+        const disp = bestDist - 1;
+        out.push((((bestLen - 3) & 0x0f) << 4) | ((disp >>> 8) & 0x0f));
+        out.push(disp & 0xff);
+        pos += bestLen;
+      } else {
+        out.push(src[pos++]);
+      }
+    }
+    out[flagIdx] = flags;
+  }
+  // Pad to 4-byte alignment
+  while (out.length % 4 !== 0) out.push(0);
+  return new Uint8Array(out);
+}
+

@@ -526,3 +526,36 @@ body,
     padding: 10px;
   }
 }
+
+.art-studio-layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 260px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.art-studio-picker {
+  max-height: 72vh;
+  overflow: hidden;
+}
+
+.art-studio-picker-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 54vh;
+  padding-right: 2px;
+}
+
+@media (max-width: 780px) {
+  .art-studio-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .art-studio-picker {
+    max-height: 220px;
+  }
+  .art-studio-picker-list {
+    max-height: 135px;
+  }
+}

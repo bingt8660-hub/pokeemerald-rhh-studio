@@ -489,6 +489,11 @@ const fullObjectGfx = [
   })),
 ];
 
+const gSpeciesInfoSym = symByName.get('gSpeciesInfo');
+const gMonIconPalettesSym = symByName.get('gMonIconPalettes');
+const studioCustom1Entry = fullObjectGfx.find((x) => x.name === 'OBJ_EVENT_GFX_STUDIO_CUSTOM_1');
+const studioCustomCount = fullObjectGfx.filter((x) => /^OBJ_EVENT_GFX_STUDIO_CUSTOM_\d+$/.test(x.name)).length;
+
 const manifest = {
   engine: 'pokeemerald-expansion',
   builtAt: new Date().toISOString(),
@@ -507,6 +512,12 @@ const manifest = {
     gWildMonHeadersOffset: gWildMonHeadersOff,
     wildMonHeaderCount,
     wildMonHeaderRefs,
+    gSpeciesInfoOffset: gSpeciesInfoSym ? ptrToOff(gSpeciesInfoSym.addr) : -1,
+    speciesInfoSize: 264,
+    speciesInfoCount: gSpeciesInfoSym ? Math.floor(gSpeciesInfoSym.size / 264) : 0,
+    gMonIconPalettesOffset: gMonIconPalettesSym ? ptrToOff(gMonIconPalettesSym.addr) : -1,
+    studioCustomGfxStartId: studioCustom1Entry ? studioCustom1Entry.id : -1,
+    studioCustomGfxCount: studioCustomCount,
   },
   tilesets,
   groups,

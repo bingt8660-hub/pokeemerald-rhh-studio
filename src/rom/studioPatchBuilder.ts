@@ -2,6 +2,9 @@ import JSZip from 'jszip';
 import type {
   CustomSourceFile,
   EditableMapState,
+  NpcSpriteSheetData,
+  PokemonSpriteSetData,
+  RgbColor,
   RhhManifest,
   SpeciesEntry,
   StudioConfigFlags,
@@ -44,8 +47,8 @@ function uint32AttrsToLittleEndianBytes(
 
 /**
  * Serializes ALL edited maps, imported/custom secondary tilesets, edited NPCs/events/scripts.inc,
- * edited wild Pokémon encounters, config header toggles, and custom C files into ONE unified
- * `studio-patch.json` consumed by `tools/studio_sync/apply_studio_patch.mjs` in the private decomp repo!
+ * edited wild Pokémon encounters, edited NPC 4-direction sprite sheets, edited Pokémon sprites/palettes,
+ * config header toggles, and custom C files into ONE unified `studio-patch.json`!
  */
 export function buildUnifiedStudioPatch(params: {
   mapsToExport: EditableMapState[];
@@ -53,8 +56,20 @@ export function buildUnifiedStudioPatch(params: {
   speciesList: SpeciesEntry[];
   configFlags?: Partial<StudioConfigFlags>;
   customFiles?: CustomSourceFile[];
+  editedNpcSprites?: NpcSpriteSheetData[];
+  editedPokemonSprites?: PokemonSpriteSetData[];
+  monIconPalettes?: RgbColor[][];
 }): StudioDecompPatch {
-  const { mapsToExport, manifest, speciesList, configFlags, customFiles } = params;
+  const {
+    mapsToExport,
+    manifest,
+    speciesList,
+    configFlags,
+    customFiles,
+    editedNpcSprites,
+    editedPokemonSprites,
+    monIconPalettes,
+  } = params;
 
   const speciesMacroById = new Map<number, string>();
   for (const sp of speciesList) {
@@ -63,6 +78,27 @@ export function buildUnifiedStudioPatch(params: {
 
   const lookupConstOptional = (list: { id: number; name: string }[], id: number): string | undefined =>
     list.find((x) => x.id === id)?.name;
+
+  const resolveNpcGfxName = (id: number): string | undefined => {
+    const direct = lookupConstOptional(manifest.constants.objectGfx, id);
+    if (direct) return direct;
+    // Handle virtual custom slots 500..515 when editing on pre-v3 base ROM
+    if (id >= 500 && id < 516) {
+      return `OBJ_EVENT_GFX_STUDIO_CUSTOM_${id - 500 + 1}`;
+    }
+    // Handle static overworld Pokémon (OBJ_EVENT_MON = 1 << 14 = 0x4000, SHINY = 1 << 13 = 0x2000)
+    if (id & 0x4000) {
+      const spId = id & 0x0fff;
+      const macro = speciesMacroById.get(spId);
+      if (macro && macro.startsWith('SPECIES_')) {
+        const suffix = macro.slice('SPECIES_'.length);
+        return id & 0x2000
+          ? `OBJ_EVENT_GFX_SPECIES_SHINY(${suffix})`
+          : `OBJ_EVENT_GFX_SPECIES(${suffix})`;
+      }
+    }
+    return undefined;
+  };
 
   const lookupMapId = (g: number, n: number) => {
     const grp = manifest.groups.find((x) => x.index === g);
@@ -121,7 +157,7 @@ export function buildUnifiedStudioPatch(params: {
       objectEvents: map.objectEvents.map((e) => ({
         origIndex: e.origIndex,
         localIdSymbol: e.localIdSymbol || undefined,
-        graphicsName: lookupConstOptional(manifest.constants.objectGfx, e.graphicsId),
+        graphicsName: resolveNpcGfxName(e.graphicsId),
         x: e.x,
         y: e.y,
         elevation: e.elevation,
@@ -183,14 +219,80 @@ export function buildUnifiedStudioPatch(params: {
     }
   }
 
+  // 4. Serialize edited/uploaded NPC 4-direction sprite sheets
+  const npcSpriteEntries: NonNullable<StudioDecompPatch['npcSprites']> = (editedNpcSprites || []).map(
+    (ns) => ({
+      graphicsName: ns.graphicsName,
+      width: ns.width,
+      height: ns.height,
+      pixelsBase64: uint8ToBase64(ns.pixels),
+      palette: ns.palette.map((c) => [c[0], c[1], c[2]] as RgbColor),
+      writePalette: ns.writePalette || Boolean(ns.customSlotNumber),
+    })
+  );
+
+  // 5. Serialize edited Pokémon front/back/icon/palette/overworld sprites
+  const pkmnSpriteEntries: NonNullable<StudioDecompPatch['pokemonSprites']> = [];
+  for (const ps of editedPokemonSprites || []) {
+    const hasAny =
+      ps.front.dirty ||
+      ps.back.dirty ||
+      ps.icon.dirty ||
+      ps.normalPalDirty ||
+      ps.shinyPalDirty ||
+      Boolean(ps.overworld?.dirty) ||
+      Boolean(ps.overworld?.palDirty);
+    if (!hasAny) continue;
+    pkmnSpriteEntries.push({
+      speciesMacro: ps.speciesMacro,
+      front: ps.front.dirty
+        ? { width: ps.front.width, height: ps.front.height, pixelsBase64: uint8ToBase64(ps.front.pixels) }
+        : undefined,
+      back: ps.back.dirty
+        ? { width: ps.back.width, height: ps.back.height, pixelsBase64: uint8ToBase64(ps.back.pixels) }
+        : undefined,
+      icon: ps.icon.dirty
+        ? {
+            width: ps.icon.width,
+            height: ps.icon.height,
+            pixelsBase64: uint8ToBase64(ps.icon.pixels),
+            palIndex: ps.icon.palIndex,
+            previewPalette: monIconPalettes?.[ps.icon.palIndex]?.map((c) => [c[0], c[1], c[2]] as RgbColor),
+          }
+        : undefined,
+      normalPal:
+        ps.normalPalDirty || ps.front.dirty || ps.back.dirty
+          ? ps.normalPal.map((c) => [c[0], c[1], c[2]] as RgbColor)
+          : undefined,
+      shinyPal: ps.shinyPalDirty ? ps.shinyPal.map((c) => [c[0], c[1], c[2]] as RgbColor) : undefined,
+      overworld: ps.overworld?.dirty
+        ? {
+            width: ps.overworld.width,
+            height: ps.overworld.height,
+            pixelsBase64: uint8ToBase64(ps.overworld.pixels),
+          }
+        : undefined,
+      overworldNormalPal:
+        ps.overworld && (ps.overworld.palDirty || ps.overworld.dirty)
+          ? ps.overworld.normalPal.map((c) => [c[0], c[1], c[2]] as RgbColor)
+          : undefined,
+      overworldShinyPal:
+        ps.overworld?.palDirty
+          ? ps.overworld.shinyPal.map((c) => [c[0], c[1], c[2]] as RgbColor)
+          : undefined,
+    });
+  }
+
   return {
-    version: 2,
+    version: 3,
     generatedAt: new Date().toISOString(),
     configFlags,
     tilesets: tilesetsByName.size > 0 ? Array.from(tilesetsByName.values()) : undefined,
     maps: mapEntries.length > 0 ? mapEntries : undefined,
     wildEncounters: wildEntries.length > 0 ? wildEntries : undefined,
     customFiles: customFiles && customFiles.length > 0 ? customFiles : undefined,
+    npcSprites: npcSpriteEntries.length > 0 ? npcSpriteEntries : undefined,
+    pokemonSprites: pkmnSpriteEntries.length > 0 ? pkmnSpriteEntries : undefined,
   };
 }
 

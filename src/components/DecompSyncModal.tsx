@@ -50,6 +50,8 @@ interface DecompSyncModalProps {
     modifiedTilesets: string[];
     modifiedScripts: string[];
     modifiedWilds: string[];
+    modifiedNpcSprites?: number;
+    modifiedPokemonSprites?: number;
     changedConfigCount: number;
   };
   buildPatch: () => StudioDecompPatch;
@@ -128,7 +130,7 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
 }) => {
   const [tab, setTab] = useState<'cloud' | 'config' | 'custom'>('cloud');
   const [ghCfg, setGhCfg] = useState<GitHubSyncConfig>(() => loadSavedGitHubConfig());
-  const [commitMsg, setCommitMsg] = useState<string>('更新地图、图块、NPC脚本与野生精灵配置');
+  const [commitMsg, setCommitMsg] = useState<string>('更新地图、图块、NPC脚本、人物四向图与宝可梦贴图');
   const [busyMsg, setBusyMsg] = useState<string>('');
   const [errMsg, setErrMsg] = useState<string>('');
   const [runs, setRuns] = useState<WorkflowRunStatus[]>([]);
@@ -375,6 +377,12 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
               <span className="badge">导入/自定义图块集: {summary.modifiedTilesets.length} 套</span>
               <span className="badge">NPC 脚本源码: {summary.modifiedScripts.length} 处</span>
               <span className="badge">道路野生精灵表: {summary.modifiedWilds.length} 张</span>
+              <span className="badge" style={(summary.modifiedNpcSprites || 0) > 0 ? { color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' } : undefined}>
+                人物四向图: {summary.modifiedNpcSprites || 0} 套
+              </span>
+              <span className="badge" style={(summary.modifiedPokemonSprites || 0) > 0 ? { color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' } : undefined}>
+                宝可梦贴图: {summary.modifiedPokemonSprites || 0} 只
+              </span>
               <span className="badge">
                 精灵跟随: {configFlags.OW_FOLLOWERS_ENABLED ? '已开启 🐾' : '关闭'}
               </span>

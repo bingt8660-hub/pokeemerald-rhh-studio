@@ -598,6 +598,8 @@ const CUSHION_CN: Record<string, string> = {
 
 export function getObjGfxCnLabel(id: number, macroName: string): string {
   const key = macroName.replace(/^OBJ_EVENT_GFX_/, '');
+  const customM = /^STUDIO_CUSTOM_(\d+)$/.exec(key);
+  if (customM) return `#${id} ★ 原创自定义角色 #${customM[1]} (独立16色板)`;
   if (OBJ_GFX_EXACT_CN[key]) return `#${id} ${OBJ_GFX_EXACT_CN[key]}`;
   if (/^VAR_([0-9A-F])$/.test(key)) {
     return `#${id} 动态剧情外观变量 ${key} (如随主角性别变化的劲敌)`;

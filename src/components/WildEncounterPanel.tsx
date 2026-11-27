@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Copy, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
+import { Copy, Palette, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { cloneWildEncounters } from '../rom/rhhRomEngine';
 import type {
   EditableMapState,
@@ -12,6 +12,7 @@ interface WildEncounterPanelProps {
   map: EditableMapState;
   speciesList: SpeciesEntry[];
   onApplyMapMutation: (description: string, mutator: (draft: EditableMapState) => void) => void;
+  onOpenPokemonArt?: (speciesId: number) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -85,6 +86,7 @@ export const WildEncounterPanel: React.FC<WildEncounterPanelProps> = ({
   map,
   speciesList,
   onApplyMapMutation,
+  onOpenPokemonArt,
   onNotify,
 }) => {
   const [areaKey, setAreaKey] = useState<AreaKey>('land');
@@ -304,19 +306,31 @@ export const WildEncounterPanel: React.FC<WildEncounterPanelProps> = ({
                       </span>
                     </div>
 
-                    <button
-                      className="btn btn-sm"
-                      style={{ justifyContent: 'space-between', width: '100%', height: 32 }}
-                      onClick={() => {
-                        setPickingSlot(idx);
-                        setSpeciesQuery('');
-                      }}
-                    >
-                      <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {sp ? `${sp.cn} · ${sp.en}` : `SPECIES #${slot.speciesId}`}
-                      </span>
-                      <span style={{ fontSize: 11, color: 'var(--accent-amber)' }}>更换 ▾</span>
-                    </button>
+                    <div style={{ display: 'flex', gap: 5 }}>
+                      <button
+                        className="btn btn-sm"
+                        style={{ justifyContent: 'space-between', flex: 1, height: 32, minWidth: 0 }}
+                        onClick={() => {
+                          setPickingSlot(idx);
+                          setSpeciesQuery('');
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {sp ? `${sp.cn} · ${sp.en}` : `SPECIES #${slot.speciesId}`}
+                        </span>
+                        <span style={{ fontSize: 11, color: 'var(--accent-amber)', flexShrink: 0 }}>更换 ▾</span>
+                      </button>
+                      {onOpenPokemonArt && (
+                        <button
+                          className="btn btn-sm btn-icon"
+                          style={{ height: 32, width: 32, flexShrink: 0 }}
+                          title={`进入美术工坊编辑「${sp ? sp.cn : `#${slot.speciesId}`}」正反图/小图标`}
+                          onClick={() => onOpenPokemonArt(slot.speciesId)}
+                        >
+                          <Palette size={14} color="var(--accent-amber)" />
+                        </button>
+                      )}
+                    </div>
 
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
                       <span style={{ color: 'var(--text-secondary)' }}>等级:</span>

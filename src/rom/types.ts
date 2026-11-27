@@ -74,6 +74,12 @@ export interface RhhManifest {
     gWildMonHeadersOffset?: number;
     wildMonHeaderCount?: number;
     wildMonHeaderRefs?: number[];
+    gSpeciesInfoOffset?: number;
+    speciesInfoSize?: number;
+    speciesInfoCount?: number;
+    gMonIconPalettesOffset?: number;
+    studioCustomGfxStartId?: number;
+    studioCustomGfxCount?: number;
   };
   tilesets: RhhTilesetManifestItem[];
   groups: RhhMapGroupManifest[];
@@ -357,4 +363,64 @@ export interface StudioDecompPatch {
     fishing: { encounterRate: number; mons: { minLevel: number; maxLevel: number; speciesName: string }[] } | null;
   }[];
   customFiles?: CustomSourceFile[];
+  npcSprites?: {
+    graphicsName: string;
+    width: number;
+    height: number;
+    pixelsBase64: string;
+    palette: RgbColor[];
+    writePalette: boolean;
+  }[];
+  pokemonSprites?: {
+    speciesMacro: string;
+    front?: { width: number; height: number; pixelsBase64: string };
+    back?: { width: number; height: number; pixelsBase64: string };
+    icon?: { width: number; height: number; pixelsBase64: string; palIndex: number; previewPalette?: RgbColor[] };
+    normalPal?: RgbColor[];
+    shinyPal?: RgbColor[];
+    overworld?: { width: number; height: number; pixelsBase64: string };
+    overworldNormalPal?: RgbColor[];
+    overworldShinyPal?: RgbColor[];
+  }[];
 }
+
+export interface NpcSpriteSheetData {
+  graphicsId: number;
+  graphicsName: string;
+  frameWidth: number;
+  frameHeight: number;
+  frameCount: number;
+  width: number; // frameWidth * frameCount
+  height: number; // frameHeight
+  pixels: Uint8Array; // width * height indexed 0..15
+  palette: RgbColor[]; // 16 RGB colors
+  paletteTag: number;
+  isSharedPalette: boolean;
+  writePalette: boolean;
+  customSlotNumber?: number; // 1..16 if OBJ_EVENT_GFX_STUDIO_CUSTOM_N
+}
+
+export interface PokemonSpriteSetData {
+  speciesId: number;
+  speciesMacro: string;
+  front: { width: number; height: number; pixels: Uint8Array; dirty: boolean };
+  back: { width: number; height: number; pixels: Uint8Array; dirty: boolean };
+  icon: { width: number; height: number; pixels: Uint8Array; palIndex: number; dirty: boolean };
+  normalPal: RgbColor[];
+  normalPalDirty: boolean;
+  shinyPal: RgbColor[];
+  shinyPalDirty: boolean;
+  overworld: {
+    width: number;
+    height: number;
+    frameWidth: number;
+    frameHeight: number;
+    frameCount: number;
+    pixels: Uint8Array;
+    normalPal: RgbColor[];
+    shinyPal: RgbColor[];
+    dirty: boolean;
+    palDirty: boolean;
+  } | null;
+}
+
