@@ -172,12 +172,38 @@ export async function verifyGitHubRepoAccess(cfg: GitHubSyncConfig): Promise<{
   if (!cfg.token.trim()) throw new Error('请先填写 GitHub Personal Access Token (PAT)');
   const resp = await fetch(`https://api.github.com/repos/${cfg.owner}/${cfg.repo}`, {
     headers: ghHeaders(cfg.token),
+    cache: 'no-store',
   });
   if (!resp.ok) {
     throw new Error(`无法连接仓库 ${cfg.owner}/${cfg.repo} (HTTP ${resp.status})，请检查 Token 权限 (Contents + Actions)`);
   }
   const data = await resp.json();
   return { fullName: data.full_name, isPrivate: Boolean(data.private) };
+}
+
+async function fetchExistingPatchSha(cfg: GitHubSyncConfig, apiUrl: string): Promise<string | undefined> {
+  const bust = `_t=${Date.now()}`;
+  const dirResp = await fetch(
+    `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/studio-patches?ref=${encodeURIComponent(cfg.branch)}&${bust}`,
+    { headers: ghHeaders(cfg.token), cache: 'no-store' }
+  );
+  if (dirResp.ok) {
+    const entries = await dirResp.json();
+    if (Array.isArray(entries)) {
+      const found = entries.find((e: any) => e.name === 'studio-patch.json');
+      if (found?.sha) return found.sha;
+    }
+    return undefined;
+  }
+  const getResp = await fetch(`${apiUrl}?ref=${encodeURIComponent(cfg.branch)}&${bust}`, {
+    headers: ghHeaders(cfg.token),
+    cache: 'no-store',
+  });
+  if (getResp.ok) {
+    const existing = await getResp.json();
+    return existing.sha;
+  }
+  return undefined;
 }
 
 /**
@@ -191,54 +217,43 @@ export async function pushStudioPatchToGitHub(
 ): Promise<{ commitSha: string }> {
   const path = 'studio-patches/studio-patch.json';
   const apiUrl = `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/${path}`;
+  const encodedContent = utf8ToBase64(JSON.stringify(patch, null, 2) + '\n');
 
-  // Check existing file SHA via parent directory listing (works even when patch > 1 MB!)
-  let existingSha: string | undefined;
-  const dirResp = await fetch(
-    `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/studio-patches?ref=${encodeURIComponent(cfg.branch)}`,
-    { headers: ghHeaders(cfg.token) }
-  );
-  if (dirResp.ok) {
-    const entries = await dirResp.json();
-    if (Array.isArray(entries)) {
-      const found = entries.find((e: any) => e.name === 'studio-patch.json');
-      if (found?.sha) existingSha = found.sha;
-    }
-  } else {
-    const getResp = await fetch(`${apiUrl}?ref=${encodeURIComponent(cfg.branch)}`, {
-      headers: ghHeaders(cfg.token),
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const existingSha = await fetchExistingPatchSha(cfg, apiUrl);
+    const body: Record<string, unknown> = {
+      message: commitMessage,
+      content: encodedContent,
+      branch: cfg.branch,
+    };
+    if (existingSha) body.sha = existingSha;
+
+    const putResp = await fetch(apiUrl, {
+      method: 'PUT',
+      headers: { ...ghHeaders(cfg.token), 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      cache: 'no-store',
     });
-    if (getResp.ok) {
-      const existing = await getResp.json();
-      existingSha = existing.sha;
+    if (putResp.ok) {
+      const res = await putResp.json();
+      return { commitSha: res.commit?.sha || '' };
     }
-  }
-
-  const body: Record<string, unknown> = {
-    message: commitMessage,
-    content: utf8ToBase64(JSON.stringify(patch, null, 2) + '\n'),
-    branch: cfg.branch,
-  };
-  if (existingSha) body.sha = existingSha;
-
-  const putResp = await fetch(apiUrl, {
-    method: 'PUT',
-    headers: { ...ghHeaders(cfg.token), 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!putResp.ok) {
+    // Retry once on 409 Conflict (stale SHA from concurrent push or edge cache)
+    if (putResp.status === 409 && attempt === 0) {
+      await new Promise((r) => setTimeout(r, 600));
+      continue;
+    }
     const errText = await putResp.text();
     throw new Error(`推送源码补丁失败 (HTTP ${putResp.status}): ${errText.slice(0, 200)}`);
   }
-  const res = await putResp.json();
-  return { commitSha: res.commit?.sha || '' };
+  throw new Error('推送源码补丁冲突，请稍后重试');
 }
 
 export async function fetchLatestBuildRuns(cfg: GitHubSyncConfig): Promise<WorkflowRunStatus[]> {
   if (!cfg.token.trim()) return [];
   const resp = await fetch(
-    `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/actions/workflows/build-rhh-rom.yml/runs?per_page=5`,
-    { headers: ghHeaders(cfg.token) }
+    `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/actions/workflows/build-rhh-rom.yml/runs?per_page=6&_t=${Date.now()}`,
+    { headers: ghHeaders(cfg.token), cache: 'no-store' }
   );
   if (!resp.ok) {
     throw new Error(`获取云端编译进度失败 (HTTP ${resp.status})`);
