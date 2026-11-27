@@ -4,6 +4,7 @@ import {
   loadGitHubConfigFromIdb,
   saveGitHubConfigToIdb,
 } from './romStorage';
+import { mergeStudioPatches } from './studioPatchBuilder';
 import type { DecompScriptsBundle, RhhManifest, StudioDecompPatch } from './types';
 
 export interface GitHubSyncConfig {
@@ -165,6 +166,15 @@ function utf8ToBase64(text: string): string {
   return btoa(bin);
 }
 
+function base64ToUtf8(b64: string): string {
+  const bin = atob(b64.replace(/\s+/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
 export async function verifyGitHubRepoAccess(cfg: GitHubSyncConfig): Promise<{
   fullName: string;
   isPrivate: boolean;
@@ -181,8 +191,14 @@ export async function verifyGitHubRepoAccess(cfg: GitHubSyncConfig): Promise<{
   return { fullName: data.full_name, isPrivate: Boolean(data.private) };
 }
 
-async function fetchExistingPatchSha(cfg: GitHubSyncConfig, apiUrl: string): Promise<string | undefined> {
+async function fetchExistingStudioPatch(
+  cfg: GitHubSyncConfig,
+  apiUrl: string
+): Promise<{ sha?: string; patch: StudioDecompPatch | null }> {
   const bust = `_t=${Date.now()}`;
+  let sha: string | undefined;
+  let inlineContentB64: string | undefined;
+
   const dirResp = await fetch(
     `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/studio-patches?ref=${encodeURIComponent(cfg.branch)}&${bust}`,
     { headers: ghHeaders(cfg.token), cache: 'no-store' }
@@ -191,24 +207,63 @@ async function fetchExistingPatchSha(cfg: GitHubSyncConfig, apiUrl: string): Pro
     const entries = await dirResp.json();
     if (Array.isArray(entries)) {
       const found = entries.find((e: any) => e.name === 'studio-patch.json');
-      if (found?.sha) return found.sha;
+      if (found?.sha) sha = found.sha;
     }
-    return undefined;
-  }
-  const getResp = await fetch(`${apiUrl}?ref=${encodeURIComponent(cfg.branch)}&${bust}`, {
-    headers: ghHeaders(cfg.token),
-    cache: 'no-store',
-  });
-  if (getResp.ok) {
+    if (!sha) return { sha: undefined, patch: null };
+  } else {
+    const getResp = await fetch(`${apiUrl}?ref=${encodeURIComponent(cfg.branch)}&${bust}`, {
+      headers: ghHeaders(cfg.token),
+      cache: 'no-store',
+    });
+    if (!getResp.ok) {
+      if (getResp.status === 404) return { sha: undefined, patch: null };
+      throw new Error(`读取云端已有补丁失败 (HTTP ${getResp.status})，为防止覆盖历史改动已中止推送`);
+    }
     const existing = await getResp.json();
-    return existing.sha;
+    sha = existing.sha;
+    if (typeof existing.content === 'string' && existing.encoding === 'base64') {
+      inlineContentB64 = existing.content;
+    }
   }
-  return undefined;
+
+  if (!sha) return { sha: undefined, patch: null };
+
+  // Prefer Git Blob API so multi-MB sprite/tileset patches (>1MB Contents API limit) always load cleanly!
+  let rawB64 = inlineContentB64;
+  if (!rawB64) {
+    const blobResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/blobs/${encodeURIComponent(sha)}?${bust}`,
+      { headers: ghHeaders(cfg.token), cache: 'no-store' }
+    );
+    if (!blobResp.ok) {
+      throw new Error(
+        `拉取云端历史补丁内容失败 (HTTP ${blobResp.status})，为防止误覆盖你之前的地图与脚本已中止，请重试！`
+      );
+    }
+    const blobData = await blobResp.json();
+    if (typeof blobData.content === 'string' && blobData.encoding === 'base64') {
+      rawB64 = blobData.content;
+    }
+  }
+
+  if (!rawB64) {
+    return { sha, patch: null };
+  }
+
+  try {
+    const parsed = JSON.parse(base64ToUtf8(rawB64)) as StudioDecompPatch;
+    return { sha, patch: parsed };
+  } catch {
+    // If previous file was somehow corrupted JSON, still allow overwriting with clean new patch
+    return { sha, patch: null };
+  }
 }
 
 /**
- * Pushes `studio-patches/studio-patch.json` directly to the user's private decomp repository,
- * which automatically triggers `.github/workflows/build-rhh-rom.yml`!
+ * Cumulatively merges and pushes `studio-patches/studio-patch.json` directly to the user's
+ * private decomp repository, automatically preserving all earlier cloud maps, scripts.inc,
+ * tilesets, wild encounters, NPC/Pokémon sprites, and custom C files, then triggering
+ * `.github/workflows/build-rhh-rom.yml`!
  */
 export async function pushStudioPatchToGitHub(
   cfg: GitHubSyncConfig,
@@ -217,16 +272,18 @@ export async function pushStudioPatchToGitHub(
 ): Promise<{ commitSha: string }> {
   const path = 'studio-patches/studio-patch.json';
   const apiUrl = `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/${path}`;
-  const encodedContent = utf8ToBase64(JSON.stringify(patch, null, 2) + '\n');
 
   for (let attempt = 0; attempt < 2; attempt++) {
-    const existingSha = await fetchExistingPatchSha(cfg, apiUrl);
+    const existing = await fetchExistingStudioPatch(cfg, apiUrl);
+    const mergedPatch = mergeStudioPatches(existing.patch, patch);
+    const encodedContent = utf8ToBase64(JSON.stringify(mergedPatch, null, 2) + '\n');
+
     const body: Record<string, unknown> = {
       message: commitMessage,
       content: encodedContent,
       branch: cfg.branch,
     };
-    if (existingSha) body.sha = existingSha;
+    if (existing.sha) body.sha = existing.sha;
 
     const putResp = await fetch(apiUrl, {
       method: 'PUT',

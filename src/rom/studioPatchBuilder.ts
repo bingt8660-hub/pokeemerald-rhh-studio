@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import type {
   CustomSourceFile,
+  DecompScriptsBundle,
   EditableMapState,
   NpcSpriteSheetData,
   PokemonSpriteSetData,
@@ -54,6 +55,7 @@ export function buildUnifiedStudioPatch(params: {
   mapsToExport: EditableMapState[];
   manifest: RhhManifest;
   speciesList: SpeciesEntry[];
+  builtInScripts?: DecompScriptsBundle | null;
   configFlags?: Partial<StudioConfigFlags>;
   customFiles?: CustomSourceFile[];
   editedNpcSprites?: NpcSpriteSheetData[];
@@ -64,6 +66,7 @@ export function buildUnifiedStudioPatch(params: {
     mapsToExport,
     manifest,
     speciesList,
+    builtInScripts,
     configFlags,
     customFiles,
     editedNpcSprites,
@@ -192,7 +195,14 @@ export function buildUnifiedStudioPatch(params: {
         elevation: b.elevation,
         scriptSymbol: b.scriptSymbol || undefined,
       })),
-      scriptsInc: map.scriptsDirty && typeof map.scriptsInc === 'string' ? map.scriptsInc : undefined,
+      scriptsInc:
+        typeof map.scriptsInc === 'string' &&
+        map.scriptsInc.trim().length > 0 &&
+        (map.scriptsDirty ||
+          (typeof builtInScripts?.[map.name]?.scriptsInc === 'string' &&
+            map.scriptsInc !== builtInScripts[map.name].scriptsInc))
+          ? map.scriptsInc
+          : undefined,
     });
 
     // 3. Collect modified wild Pokémon encounters
@@ -330,3 +340,113 @@ export function findLocalIdReferencesInScript(
   }
   return hits;
 }
+
+/**
+ * Cumulatively merges a newly exported browser-session patch (`incoming`) on top of
+ * the existing `studio-patches/studio-patch.json` stored in the user's GitHub decomp repo (`prev`).
+ * Ensures earlier maps, scripts.inc, custom tilesets, wild encounters, NPC/Pokémon sprites,
+ * and custom C files are NEVER accidentally wiped out when editing a different map or asset!
+ */
+export function mergeStudioPatches(
+  prev: StudioDecompPatch | null | undefined,
+  incoming: StudioDecompPatch
+): StudioDecompPatch {
+  if (!prev || typeof prev !== 'object') return incoming;
+
+  const configFlags =
+    prev.configFlags || incoming.configFlags
+      ? { ...(prev.configFlags || {}), ...(incoming.configFlags || {}) }
+      : undefined;
+
+  // 1. Merge custom/modified secondary tilesets by name
+  const tilesetsMap = new Map<string, NonNullable<StudioDecompPatch['tilesets']>[number]>();
+  for (const ts of prev.tilesets || []) {
+    if (ts?.name) tilesetsMap.set(ts.name, ts);
+  }
+  for (const ts of incoming.tilesets || []) {
+    if (ts?.name) tilesetsMap.set(ts.name, ts);
+  }
+
+  // 2. Merge maps by name — crucially preserving prev.scriptsInc when incoming omits scriptsInc!
+  const mapsMap = new Map<string, NonNullable<StudioDecompPatch['maps']>[number]>();
+  for (const m of prev.maps || []) {
+    if (m?.name) mapsMap.set(m.name, m);
+  }
+  for (const m of incoming.maps || []) {
+    if (!m?.name) continue;
+    const oldM = mapsMap.get(m.name);
+    mapsMap.set(m.name, {
+      ...m,
+      scriptsInc: m.scriptsInc !== undefined ? m.scriptsInc : oldM?.scriptsInc,
+    });
+  }
+
+  // 3. Merge wild encounters by mapId/mapName
+  const wildMap = new Map<string, NonNullable<StudioDecompPatch['wildEncounters']>[number]>();
+  for (const w of prev.wildEncounters || []) {
+    const k = w?.mapId || w?.mapName;
+    if (k) wildMap.set(k, w);
+  }
+  for (const w of incoming.wildEncounters || []) {
+    const k = w?.mapId || w?.mapName;
+    if (k) wildMap.set(k, w);
+  }
+
+  // 4. Merge custom C/H source files by path
+  const filesMap = new Map<string, CustomSourceFile>();
+  for (const f of prev.customFiles || []) {
+    if (f?.path) filesMap.set(f.path, f);
+  }
+  for (const f of incoming.customFiles || []) {
+    if (f?.path) filesMap.set(f.path, f);
+  }
+
+  // 5. Merge edited/uploaded NPC 4-direction sprites by graphicsName
+  const npcMap = new Map<string, NonNullable<StudioDecompPatch['npcSprites']>[number]>();
+  for (const ns of prev.npcSprites || []) {
+    if (ns?.graphicsName) npcMap.set(ns.graphicsName, ns);
+  }
+  for (const ns of incoming.npcSprites || []) {
+    if (ns?.graphicsName) npcMap.set(ns.graphicsName, ns);
+  }
+
+  // 6. Field-level merge edited Pokémon sprites by speciesMacro (front/back/icon/palettes/overworld independently!)
+  const pkmnMap = new Map<string, NonNullable<StudioDecompPatch['pokemonSprites']>[number]>();
+  for (const ps of prev.pokemonSprites || []) {
+    if (ps?.speciesMacro) pkmnMap.set(ps.speciesMacro, ps);
+  }
+  for (const ps of incoming.pokemonSprites || []) {
+    if (!ps?.speciesMacro) continue;
+    const oldPs = pkmnMap.get(ps.speciesMacro);
+    pkmnMap.set(
+      ps.speciesMacro,
+      oldPs
+        ? {
+            ...oldPs,
+            ...ps,
+            front: ps.front ?? oldPs.front,
+            back: ps.back ?? oldPs.back,
+            icon: ps.icon ?? oldPs.icon,
+            normalPal: ps.normalPal ?? oldPs.normalPal,
+            shinyPal: ps.shinyPal ?? oldPs.shinyPal,
+            overworld: ps.overworld ?? oldPs.overworld,
+            overworldNormalPal: ps.overworldNormalPal ?? oldPs.overworldNormalPal,
+            overworldShinyPal: ps.overworldShinyPal ?? oldPs.overworldShinyPal,
+          }
+        : ps
+    );
+  }
+
+  return {
+    version: Math.max(prev.version || 1, incoming.version || 1, 3),
+    generatedAt: incoming.generatedAt || new Date().toISOString(),
+    configFlags,
+    tilesets: tilesetsMap.size > 0 ? Array.from(tilesetsMap.values()) : undefined,
+    maps: mapsMap.size > 0 ? Array.from(mapsMap.values()) : undefined,
+    wildEncounters: wildMap.size > 0 ? Array.from(wildMap.values()) : undefined,
+    customFiles: filesMap.size > 0 ? Array.from(filesMap.values()) : undefined,
+    npcSprites: npcMap.size > 0 ? Array.from(npcMap.values()) : undefined,
+    pokemonSprites: pkmnMap.size > 0 ? Array.from(pkmnMap.values()) : undefined,
+  };
+}
+

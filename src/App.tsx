@@ -2774,6 +2774,7 @@ export function App() {
               mapsToExport: touched,
               manifest,
               speciesList,
+              builtInScripts: builtInScriptsRef.current,
               configFlags,
               customFiles,
               editedNpcSprites: Array.from(engine.editedNpcSprites.values()),
