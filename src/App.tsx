@@ -62,6 +62,13 @@ import {
   loadWorkingRomFromCache,
   saveWorkingRomToCache,
 } from './rom/romStorage';
+import { hydrateGitHubConfig, loadSavedGitHubConfig } from './rom/githubSync';
+import {
+  getMapTypeCnLabel,
+  getMovementCnLabel,
+  getObjGfxCnLabel,
+  getWeatherCnLabel,
+} from './rom/i18nCn';
 import {
   buildUnifiedStudioPatch,
   findLocalIdReferencesInScript,
@@ -165,6 +172,7 @@ export function App() {
   const [showImportModal, setShowImportModal] = useState<boolean>(false);
   const [showRomManagerModal, setShowRomManagerModal] = useState<boolean>(false);
   const [showDecompSyncModal, setShowDecompSyncModal] = useState<boolean>(false);
+  const [hasGhToken, setHasGhToken] = useState<boolean>(() => Boolean(loadSavedGitHubConfig().token.trim()));
   const [decompSummary, setDecompSummary] = useState<{
     modifiedMaps: string[];
     modifiedTilesets: string[];
@@ -236,11 +244,18 @@ export function App() {
     });
   }, []);
 
-  // 1. Initial Manifest + Species Dictionary + Decomp Scripts + Cached ROM Check
+  // 1. Initial Manifest + Species Dictionary + Decomp Scripts + Cached ROM Check + GitHub PAT Hydration
   useEffect(() => {
     let mounted = true;
     (async () => {
       try {
+        const { config: hydratedGh, importedFromHash } = await hydrateGitHubConfig();
+        if (mounted) {
+          setHasGhToken(Boolean(hydratedGh.token.trim()));
+          if (importedFromHash) {
+            notify('✅ 已从专属书签自动导入并永久保存你的私有仓库访问令牌！');
+          }
+        }
         const [mf, spList, scrBundle] = await Promise.all([
           fetchManifest(),
           fetchSpeciesList().catch(() => [] as SpeciesEntry[]),
@@ -298,7 +313,7 @@ export function App() {
     return () => {
       mounted = false;
     };
-  }, [syncHistoryUi]);
+  }, [notify, syncHistoryUi]);
 
   const mountRomBuffer = useCallback(
     async (
@@ -1570,6 +1585,18 @@ export function App() {
             title="将地图、图块、NPC脚本、野生精灵与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
           >
             <GitBranch size={14} /> 源码合体
+            {hasGhToken && (
+              <span
+                title="已配置私有仓库访问令牌"
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  background: 'var(--accent-jade-bright)',
+                  display: 'inline-block',
+                }}
+              />
+            )}
             {historyUi.touchedCount > 0 ? ` (${historyUi.touchedCount})` : ''}
           </button>
 
@@ -1902,15 +1929,15 @@ export function App() {
                       >
                         {manifest.constants.weather.map((w) => (
                           <option key={w.id} value={w.id}>
-                            {w.name}
+                            {getWeatherCnLabel(w.name)}
                           </option>
                         ))}
                       </select>
                     </div>
                     <div>
-                      <label className="field-lbl">区域类型 (Map Type)</label>
+                      <label className="field-lbl">区域类型</label>
                       <select
-                        className="select mono"
+                        className="select"
                         value={activeMap.mapType}
                         onChange={(e) => {
                           const val = parseInt(e.target.value, 10);
@@ -1921,7 +1948,7 @@ export function App() {
                       >
                         {manifest.constants.mapTypes.map((mt) => (
                           <option key={mt.id} value={mt.id}>
-                            {mt.name}
+                            {getMapTypeCnLabel(mt.name)}
                           </option>
                         ))}
                       </select>
@@ -2371,7 +2398,7 @@ export function App() {
                             <div>
                               <label className="field-lbl">NPC 外观行走图 (直接渲染自 ROM)</label>
                               <select
-                                className="select mono"
+                                className="select"
                                 value={ev.graphicsId}
                                 onChange={(e) => {
                                   const gid = parseInt(e.target.value, 10);
@@ -2382,16 +2409,16 @@ export function App() {
                               >
                                 {manifest.constants.objectGfx.map((g) => (
                                   <option key={g.id} value={g.id}>
-                                    {g.id} · {g.name.replace('OBJ_EVENT_GFX_', '')}
+                                    {getObjGfxCnLabel(g.id, g.name)}
                                   </option>
                                 ))}
                               </select>
                             </div>
 
                             <div>
-                              <label className="field-lbl">朝向与移动方式 (Movement)</label>
+                              <label className="field-lbl">朝向与移动方式</label>
                               <select
-                                className="select mono"
+                                className="select"
                                 value={ev.movementType}
                                 onChange={(e) => {
                                   const mt = parseInt(e.target.value, 10);
@@ -2402,7 +2429,7 @@ export function App() {
                               >
                                 {manifest.constants.movements.map((m) => (
                                   <option key={m.id} value={m.id}>
-                                    {m.name.replace('MOVEMENT_TYPE_', '')}
+                                    {getMovementCnLabel(m.name)}
                                   </option>
                                 ))}
                               </select>
@@ -2532,20 +2559,26 @@ export function App() {
                       <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '2px 4px' }}>
                         在地图上直接点击/拖动 NPC，或直接点下方列表快速选中并删除/改脚本：
                       </div>
-                      {activeMap.objectEvents.map((ev, idx) => (
-                        <button
-                          key={idx}
-                          className="map-tree-btn"
-                          onClick={() => setSelectedEvent({ kind: 'npc', index: idx })}
-                        >
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            NPC #{idx + 1} · {(ev.scriptSymbol || '0x0').replace(`${activeMap.name}_EventScript_`, '')}
-                          </span>
-                          <span className="badge">
-                            ({ev.x},{ev.y})
-                          </span>
-                        </button>
-                      ))}
+                      {activeMap.objectEvents.map((ev, idx) => {
+                        const gfxConst = manifest.constants.objectGfx.find((g) => g.id === ev.graphicsId);
+                        const roleCn = gfxConst
+                          ? getObjGfxCnLabel(gfxConst.id, gfxConst.name).replace(/^#\d+\s+/, '')
+                          : `外观#${ev.graphicsId}`;
+                        return (
+                          <button
+                            key={idx}
+                            className="map-tree-btn"
+                            onClick={() => setSelectedEvent({ kind: 'npc', index: idx })}
+                          >
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              NPC #{idx + 1} · {roleCn}
+                            </span>
+                            <span className="badge">
+                              ({ev.x},{ev.y})
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -2755,6 +2788,7 @@ export function App() {
           onHotLoadCompiledBuild={async ({ romBytes, manifest: newMf, decompScripts, label }) => {
             await mountRomBuffer(romBytes, label, true, newMf, decompScripts);
           }}
+          onTokenConfiguredChange={setHasGhToken}
           onNotify={notify}
           onClose={() => setShowDecompSyncModal(false)}
         />

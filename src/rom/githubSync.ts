@@ -1,5 +1,9 @@
 import JSZip from 'jszip';
-import { gunzipUint8ToJson } from './romStorage';
+import {
+  gunzipUint8ToJson,
+  loadGitHubConfigFromIdb,
+  saveGitHubConfigToIdb,
+} from './romStorage';
 import type { DecompScriptsBundle, RhhManifest, StudioDecompPatch } from './types';
 
 export interface GitHubSyncConfig {
@@ -21,35 +25,126 @@ export interface WorkflowRunStatus {
 
 const STORAGE_KEY = 'rhh_studio_github_sync_v1';
 
+const DEFAULT_GH_CONFIG: GitHubSyncConfig = {
+  owner: 'bingt8660-hub',
+  repo: 'my-rhh-emerald-hack',
+  branch: 'main',
+  token: '',
+};
+
 export function loadSavedGitHubConfig(): GitHubSyncConfig {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       return {
-        owner: parsed.owner || 'bingt8660-hub',
-        repo: parsed.repo || 'my-rhh-emerald-hack',
-        branch: parsed.branch || 'main',
+        owner: parsed.owner || DEFAULT_GH_CONFIG.owner,
+        repo: parsed.repo || DEFAULT_GH_CONFIG.repo,
+        branch: parsed.branch || DEFAULT_GH_CONFIG.branch,
         token: parsed.token || '',
       };
     }
   } catch {
     // ignore
   }
-  return {
-    owner: 'bingt8660-hub',
-    repo: 'my-rhh-emerald-hack',
-    branch: 'main',
-    token: '',
-  };
+  return { ...DEFAULT_GH_CONFIG };
 }
 
 export function saveGitHubConfig(cfg: GitHubSyncConfig): void {
+  const clean: GitHubSyncConfig = {
+    owner: (cfg.owner || DEFAULT_GH_CONFIG.owner).trim(),
+    repo: (cfg.repo || DEFAULT_GH_CONFIG.repo).trim(),
+    branch: (cfg.branch || DEFAULT_GH_CONFIG.branch).trim(),
+    token: (cfg.token || '').trim(),
+  };
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(cfg));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
   } catch {
     // ignore
   }
+  void saveGitHubConfigToIdb({
+    owner: clean.owner,
+    repo: clean.repo,
+    branch: clean.branch,
+    token: clean.token,
+  });
+}
+
+/**
+ * Hydrates GitHub sync config on startup from:
+ * 1) Private `#gh_pat=...` URL hash bookmark (immediately scrubbed from address bar!)
+ * 2) `localStorage`
+ * 3) IndexedDB backup (survives cache/storage purges on mobile Chrome)
+ */
+export async function hydrateGitHubConfig(): Promise<{
+  config: GitHubSyncConfig;
+  importedFromHash: boolean;
+}> {
+  let cfg = loadSavedGitHubConfig();
+  let importedFromHash = false;
+
+  // 1. Check URL #hash for private auto-config bookmark (hash is never sent over network!)
+  try {
+    const rawHash = window.location.hash.replace(/^#/, '');
+    if (rawHash) {
+      const params = new URLSearchParams(rawHash);
+      const hashToken = (params.get('gh_pat') || params.get('token') || '').trim();
+      if (hashToken) {
+        cfg = {
+          owner: (params.get('owner') || cfg.owner || DEFAULT_GH_CONFIG.owner).trim(),
+          repo: (params.get('repo') || cfg.repo || DEFAULT_GH_CONFIG.repo).trim(),
+          branch: (params.get('branch') || cfg.branch || DEFAULT_GH_CONFIG.branch).trim(),
+          token: hashToken,
+        };
+        saveGitHubConfig(cfg);
+        importedFromHash = true;
+        // Immediately scrub sensitive hash from URL bar & browser history!
+        window.history.replaceState(
+          null,
+          '',
+          window.location.pathname + window.location.search
+        );
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. If localStorage has no token, recover from IndexedDB backup
+  if (!cfg.token) {
+    const idbCfg = await loadGitHubConfigFromIdb();
+    if (idbCfg?.token) {
+      cfg = {
+        owner: idbCfg.owner || cfg.owner,
+        repo: idbCfg.repo || cfg.repo,
+        branch: idbCfg.branch || cfg.branch,
+        token: idbCfg.token,
+      };
+      saveGitHubConfig(cfg);
+    }
+  } else {
+    // Ensure IndexedDB mirror is always up to date
+    void saveGitHubConfigToIdb({
+      owner: cfg.owner,
+      repo: cfg.repo,
+      branch: cfg.branch,
+      token: cfg.token,
+    });
+  }
+
+  return { config: cfg, importedFromHash };
+}
+
+/**
+ * Builds a private self-configuring bookmark URL using `#hash` (client-side only, never sent to servers).
+ */
+export function buildPrivateBookmarkUrl(cfg: GitHubSyncConfig): string {
+  const base = window.location.origin + window.location.pathname;
+  const params = new URLSearchParams();
+  params.set('gh_pat', cfg.token.trim());
+  if (cfg.owner.trim() !== DEFAULT_GH_CONFIG.owner) params.set('owner', cfg.owner.trim());
+  if (cfg.repo.trim() !== DEFAULT_GH_CONFIG.repo) params.set('repo', cfg.repo.trim());
+  return `${base}#${params.toString()}`;
 }
 
 function ghHeaders(token: string): Record<string, string> {

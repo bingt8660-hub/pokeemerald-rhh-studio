@@ -9,33 +9,8 @@ import {
   importRgbaImageAsMetatiles,
   type MultiTileStamp,
 } from '../rom/tileImporter';
+import { getTilesetCnLabel } from '../rom/i18nCn';
 import type { EditableMapState, RhhManifest } from '../rom/types';
-
-const TILESET_CN_HINTS: Record<string, string> = {
-  gTileset_Petalburg: '未白镇 / 古辰镇 / 橙华市',
-  gTileset_Rustboro: '卡那兹市 (现代高楼/石砖)',
-  gTileset_Dewford: '武斗镇 (海岛木屋)',
-  gTileset_Slateport: '凯那市 (海港/灯塔/集市)',
-  gTileset_Mauville: '紫堇市 (电玩城/自行车道)',
-  gTileset_Lavaridge: '釜炎镇 (温泉/火山灰)',
-  gTileset_Fallarbor: '秋叶镇 (陨石坑/荒原)',
-  gTileset_Fortree: '茵郁市 (森林树屋/吊桥)',
-  gTileset_Lilycove: '水静市 (百货大楼/美术馆)',
-  gTileset_Mossdeep: '绿岭市 (宇宙中心/海岛)',
-  gTileset_Sootopolis: '琉璃市 (纯白神殿/觉醒祠堂)',
-  gTileset_EverGrande: '彩幽市 (宝可梦联盟/瀑布)',
-  gTileset_Pacifidlog: '暮水镇 (水上浮木小镇)',
-  gTileset_Cave: '自然洞窟与山道岩石',
-  gTileset_PokemonCenter: '宝可梦中心室内',
-  gTileset_Shop: '友好商店室内',
-  gTileset_InsideBuilding: '通用民居室内家具',
-  gTileset_BrendansMaysHouse: '主角家卧室与客厅',
-  gTileset_Lab: '小田卷博士研究所',
-  gTileset_BattleFrontierOutsideWest: '对战开拓区室外(西)',
-  gTileset_BattleFrontierOutsideEast: '对战开拓区室外(东)',
-  gTileset_BattlePyramid: '对战金字塔',
-  gTileset_BattlePalace: '对战宫殿',
-};
 
 const COMMON_BEHAVIORS: { id: number; label: string }[] = [
   { id: 0x00, label: '0x00 · MB_NORMAL (普通地面/墙体)' },
@@ -477,8 +452,7 @@ export const TileImportModal: React.FC<TileImportModalProps> = ({
                   >
                     {secondaryTilesets.map((t) => (
                       <option key={t.name} value={t.name}>
-                        {t.name.replace('gTileset_', '')}
-                        {TILESET_CN_HINTS[t.name] ? ` — ${TILESET_CN_HINTS[t.name]}` : ''}
+                        {getTilesetCnLabel(t.name)}
                       </option>
                     ))}
                   </select>
@@ -725,7 +699,7 @@ export const TileImportModal: React.FC<TileImportModalProps> = ({
                 >
                   {secondaryTilesets.map((t) => (
                     <option key={t.name} value={t.name}>
-                      {t.name} {TILESET_CN_HINTS[t.name] ? `(${TILESET_CN_HINTS[t.name]})` : ''}
+                      {getTilesetCnLabel(t.name)}
                     </option>
                   ))}
                 </select>

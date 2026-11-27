@@ -3,10 +3,14 @@ import {
   CheckCircle2,
   CloudUpload,
   Code2,
+  Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderOpen,
   GitBranch,
+  KeyRound,
   Loader2,
   Package,
   RefreshCw,
@@ -15,8 +19,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  buildPrivateBookmarkUrl,
   downloadCompiledRunArtifact,
   fetchLatestBuildRuns,
+  hydrateGitHubConfig,
   loadSavedGitHubConfig,
   parseCompiledBuildZip,
   pushStudioPatchToGitHub,
@@ -53,6 +59,7 @@ interface DecompSyncModalProps {
     decompScripts: DecompScriptsBundle | null;
     label: string;
   }) => Promise<void>;
+  onTokenConfiguredChange?: (configured: boolean) => void;
   onNotify: (msg: string) => void;
   onClose: () => void;
 }
@@ -115,27 +122,65 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
   summary,
   buildPatch,
   onHotLoadCompiledBuild,
+  onTokenConfiguredChange,
   onNotify,
   onClose,
 }) => {
   const [tab, setTab] = useState<'cloud' | 'config' | 'custom'>('cloud');
   const [ghCfg, setGhCfg] = useState<GitHubSyncConfig>(() => loadSavedGitHubConfig());
-  const [commitMsg, setCommitMsg] = useState<string>(
-    'feat(studio): sync maps, tilesets, NPC scripts, wild encounters & config'
-  );
+  const [commitMsg, setCommitMsg] = useState<string>('更新地图、图块、NPC脚本与野生精灵配置');
   const [busyMsg, setBusyMsg] = useState<string>('');
   const [errMsg, setErrMsg] = useState<string>('');
   const [runs, setRuns] = useState<WorkflowRunStatus[]>([]);
-  const [showTokenGuide, setShowTokenGuide] = useState<boolean>(false);
+  const [showTokenGuide, setShowTokenGuide] = useState<boolean>(() => !loadSavedGitHubConfig().token.trim());
+  const [showTokenInput, setShowTokenInput] = useState<boolean>(false);
+  const [showTokenForm, setShowTokenForm] = useState<boolean>(() => !loadSavedGitHubConfig().token.trim());
+  const [connectedRepo, setConnectedRepo] = useState<{ fullName: string; isPrivate: boolean } | null>(null);
 
   // Custom C / Pory file editor state
   const [newFilePath, setNewFilePath] = useState<string>('src/custom_systems/chain_system_notes.h');
   const [activeCustomIdx, setActiveCustomIdx] = useState<number>(0);
 
+  const runVerifyAndLoadRuns = async (cfgToCheck: GitHubSyncConfig, silent = false) => {
+    if (!cfgToCheck.token.trim()) {
+      setConnectedRepo(null);
+      return;
+    }
+    try {
+      setErrMsg('');
+      if (!silent) setBusyMsg('正在验证私有反编译仓库连接...');
+      const info = await verifyGitHubRepoAccess(cfgToCheck);
+      setConnectedRepo(info);
+      setShowTokenForm(false);
+      setShowTokenGuide(false);
+      onTokenConfiguredChange?.(true);
+      if (!silent) {
+        onNotify(`已永久记住并连接：${info.fullName} (${info.isPrivate ? '私有仓库' : '公开仓库'})！下次打开直接可用~`);
+      }
+      const list = await fetchLatestBuildRuns(cfgToCheck);
+      setRuns(list);
+    } catch (err: any) {
+      setConnectedRepo(null);
+      if (!silent) {
+        setErrMsg(err?.message || String(err));
+      }
+    } finally {
+      if (!silent) setBusyMsg('');
+    }
+  };
+
   const updateGhCfg = (patch: Partial<GitHubSyncConfig>) => {
     const next = { ...ghCfg, ...patch };
     setGhCfg(next);
     saveGitHubConfig(next);
+    onTokenConfiguredChange?.(Boolean(next.token.trim()));
+    // Auto-verify immediately when user pastes a GitHub PAT!
+    if (
+      patch.token !== undefined &&
+      /^(github_pat_|ghp_)[A-Za-z0-9_]{16,}$/.test(patch.token.trim())
+    ) {
+      void runVerifyAndLoadRuns(next, false);
+    }
   };
 
   const refreshRuns = async () => {
@@ -150,27 +195,35 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
   };
 
   useEffect(() => {
-    if (tab === 'cloud' && ghCfg.token.trim()) {
-      void fetchLatestBuildRuns(ghCfg)
-        .then(setRuns)
-        .catch(() => {
-          // Wait until user explicitly clicks test/refresh
-        });
-    }
+    let active = true;
+    void hydrateGitHubConfig().then(({ config }) => {
+      if (!active) return;
+      setGhCfg(config);
+      onTokenConfiguredChange?.(Boolean(config.token.trim()));
+      if (config.token.trim()) {
+        setShowTokenForm(false);
+        setShowTokenGuide(false);
+        void runVerifyAndLoadRuns(config, true);
+      }
+    });
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab]);
+  }, []);
 
   const handleTestRepo = async () => {
+    await runVerifyAndLoadRuns(ghCfg, false);
+  };
+
+  const handleCopyPrivateBookmark = async () => {
+    if (!ghCfg.token.trim()) return;
     try {
-      setErrMsg('');
-      setBusyMsg('正在验证私有反编译仓库连接...');
-      const info = await verifyGitHubRepoAccess(ghCfg);
-      onNotify(`连接成功：${info.fullName} (${info.isPrivate ? '私有仓库' : '公开仓库'})！`);
-      await refreshRuns();
-    } catch (err: any) {
-      setErrMsg(err?.message || String(err));
-    } finally {
-      setBusyMsg('');
+      const url = buildPrivateBookmarkUrl(ghCfg);
+      await navigator.clipboard.writeText(url);
+      onNotify('已复制专属免配置直达书签！存为手机/电脑私密书签，打开即自动配好令牌（仅限本人保存，勿发给他人）！');
+    } catch {
+      onNotify('当前浏览器不允许自动复制，请直接保持当前浏览器，令牌已双保险永久保存在本机！');
     }
   };
 
@@ -373,61 +426,148 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 12 }}>
               {/* Connection & Push Card */}
               <div className="card-box">
-                <div style={{ fontWeight: 600, fontSize: 13.5 }}>连接你的专属私有反编译仓库</div>
-                <div className="field-grid-2">
-                  <div>
-                    <label className="field-lbl">GitHub 用户名</label>
-                    <input
-                      className="input mono"
-                      value={ghCfg.owner}
-                      onChange={(e) => updateGhCfg({ owner: e.target.value })}
-                    />
-                  </div>
-                  <div>
-                    <label className="field-lbl">私有改版源码仓名</label>
-                    <input
-                      className="input mono"
-                      value={ghCfg.repo}
-                      onChange={(e) => updateGhCfg({ repo: e.target.value })}
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <label className="field-lbl">GitHub 访问令牌 PAT（仅存于你本机浏览器）</label>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <span style={{ fontWeight: 600, fontSize: 13.5 }}>连接你的专属私有反编译仓库</span>
+                  {ghCfg.token.trim() && (
                     <button
                       className="btn btn-sm"
-                      style={{ height: 21, fontSize: 11 }}
-                      onClick={() => setShowTokenGuide(!showTokenGuide)}
+                      style={{ height: 22, fontSize: 11 }}
+                      onClick={() => setShowTokenForm(!showTokenForm)}
                     >
-                      {showTokenGuide ? '收起教程' : '如何获取?'}
+                      <KeyRound size={11} /> {showTokenForm ? '收起令牌设置' : '修改令牌'}
                     </button>
-                  </div>
-                  <input
-                    type="password"
-                    className="input mono"
-                    placeholder="github_pat_... 或 ghp_..."
-                    value={ghCfg.token}
-                    onChange={(e) => updateGhCfg({ token: e.target.value })}
-                  />
+                  )}
                 </div>
 
-                {showTokenGuide && (
+                {/* Connected / Saved Banner */}
+                {ghCfg.token.trim() && !showTokenForm && (
                   <div
                     style={{
-                      padding: 9,
+                      padding: 10,
                       borderRadius: 6,
-                      background: 'var(--bg-input)',
-                      fontSize: 11.5,
-                      color: 'var(--text-secondary)',
-                      lineHeight: 1.6,
+                      background: 'var(--bg-active)',
+                      border: '1px solid hsla(156, 68%, 48%, 0.4)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 7,
                     }}
                   >
-                    1. 打开 GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens<br />
-                    2. Repository access 选择 <code>Only select repositories</code> → 勾选 <code>my-rhh-emerald-hack</code><br />
-                    3. Permissions 勾选 <b>Contents (Read and write)</b> 和 <b>Actions (Read and write)</b>，生成后粘贴到上方即可！
+                    <div
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        color: 'var(--accent-jade-bright)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                      }}
+                    >
+                      <CheckCircle2 size={15} />
+                      {connectedRepo
+                        ? `已永久配置并连上：${connectedRepo.fullName} (${connectedRepo.isPrivate ? '私有仓' : '公开仓'})`
+                        : `已永久保存访问令牌 (${ghCfg.owner}/${ghCfg.repo})`}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                      令牌已双重保存在你本机浏览器（localStorage + IndexedDB），以后每次打开网页都是直接配好的状态！
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button className="btn btn-sm" onClick={() => void handleCopyPrivateBookmark()}>
+                        <Copy size={12} /> 复制我的专属免配置书签链接
+                      </button>
+                      <button className="btn btn-sm" disabled={Boolean(busyMsg)} onClick={() => void handleTestRepo()}>
+                        重新验证连接
+                      </button>
+                    </div>
                   </div>
+                )}
+
+                {/* Token & Repo Configuration Form */}
+                {showTokenForm && (
+                  <>
+                    <div className="field-grid-2">
+                      <div>
+                        <label className="field-lbl">GitHub 用户名</label>
+                        <input
+                          className="input mono"
+                          value={ghCfg.owner}
+                          onChange={(e) => updateGhCfg({ owner: e.target.value })}
+                        />
+                      </div>
+                      <div>
+                        <label className="field-lbl">私有改版源码仓名</label>
+                        <input
+                          className="input mono"
+                          value={ghCfg.repo}
+                          onChange={(e) => updateGhCfg({ repo: e.target.value })}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <label className="field-lbl">GitHub 访问令牌 PAT（填一次永久记住）</label>
+                        <button
+                          className="btn btn-sm"
+                          style={{ height: 21, fontSize: 11 }}
+                          onClick={() => setShowTokenGuide(!showTokenGuide)}
+                        >
+                          {showTokenGuide ? '收起步骤' : '3步获取指南'}
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <input
+                          type={showTokenInput ? 'text' : 'password'}
+                          className="input mono"
+                          style={{ flex: 1 }}
+                          placeholder="粘贴 github_pat_... 立即自动连接并永久保存"
+                          value={ghCfg.token}
+                          onChange={(e) => updateGhCfg({ token: e.target.value })}
+                        />
+                        <button
+                          className="btn btn-sm btn-icon"
+                          onClick={() => setShowTokenInput(!showTokenInput)}
+                          title={showTokenInput ? '隐藏令牌' : '显示令牌'}
+                        >
+                          {showTokenInput ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {showTokenGuide && (
+                      <div
+                        style={{
+                          padding: 10,
+                          borderRadius: 6,
+                          background: 'var(--bg-input)',
+                          border: '1px solid var(--border-subtle)',
+                          fontSize: 11.5,
+                          color: 'var(--text-secondary)',
+                          lineHeight: 1.65,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
+                        <a
+                          href="https://github.com/settings/personal-access-tokens/new"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="btn btn-sm btn-primary"
+                          style={{ textDecoration: 'none', justifyContent: 'center' }}
+                        >
+                          <ExternalLink size={13} /> 第 1 步：点我一键直达 GitHub 创建令牌页面
+                        </a>
+                        <div>
+                          • <b>名称 (Token name)</b> 随便填（如 <code>rhh-studio</code>），<b>有效期 (Expiration)</b> 选 <b>No expiration</b>（永不过期，配一次用一辈子！）<br />
+                          • <b>仓库范围 (Repository access)</b> 选 <code>Only select repositories</code> → 勾选 <code>my-rhh-emerald-hack</code><br />
+                          • <b>权限 (Repository permissions)</b> 把 <b>Contents</b> 和 <b>Actions</b> 都选 <b>Read and write</b> → 点底部绿色生成按钮复制粘贴回上方，以后打开永远免重填！
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          🔒 安全说明：公开网页源码不能明文写死令牌（GitHub 会自动秒封并泄露私有仓），粘贴后仅保存在你的手机/电脑本地，绝对安全！
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
 
                 <div>
@@ -440,9 +580,11 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
                 </div>
 
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button className="btn btn-sm" disabled={Boolean(busyMsg)} onClick={() => void handleTestRepo()}>
-                    验证仓库连接
-                  </button>
+                  {showTokenForm && (
+                    <button className="btn btn-sm" disabled={Boolean(busyMsg)} onClick={() => void handleTestRepo()}>
+                      验证并保存
+                    </button>
+                  )}
                   <button
                     className="btn btn-primary"
                     style={{ flex: 1 }}
@@ -454,7 +596,7 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
                 </div>
 
                 <button className="btn btn-sm btn-amber" onClick={() => void handleExportOfflineZip()}>
-                  <Package size={13} /> 暂不填 Token？直接导出离线合体补丁包 (.zip)
+                  <Package size={13} /> 暂不填令牌？直接导出离线合体补丁包 (.zip)
                 </button>
               </div>
 
@@ -473,13 +615,25 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
 
                 {runs.length === 0 ? (
                   <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: 12 }}>
-                    填写 Token 并点击「推送并云端合体编译」后，这里会实时显示 GitHub Actions 的 ARM GCC 编译进度；编译成功后点一下即可把新成品直接载入网页继续改（新系统 + 新地图全都在）！
+                    填好令牌并点「推送并云端合体编译」后，这里会实时显示 GitHub Actions 的 ARM GCC 编译进度；编译成功后点一下即可把新成品直接载入网页继续改（新系统 + 新地图全都在）！
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     {runs.map((r) => {
                       const isOk = r.status === 'completed' && r.conclusion === 'success';
                       const isRunning = r.status !== 'completed';
+                      const statusCn =
+                        r.status === 'queued'
+                          ? '排队等待中...'
+                          : isRunning
+                            ? '云端编译中...'
+                            : r.conclusion === 'success'
+                              ? '编译成功'
+                              : r.conclusion === 'failure'
+                                ? '编译失败'
+                                : r.conclusion === 'cancelled'
+                                  ? '已取消'
+                                  : r.conclusion || '已完成';
                       return (
                         <div
                           key={r.id}
@@ -502,7 +656,7 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
                               ) : (
                                 '⚠️'
                               )}
-                              提交 {r.headSha.slice(0, 7)} · {isRunning ? '云端编译中...' : r.conclusion}
+                              提交 {r.headSha.slice(0, 7)} · {statusCn}
                             </span>
                             <a
                               href={r.htmlUrl}

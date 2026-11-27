@@ -160,12 +160,50 @@ export async function clearWorkingRomOnly(): Promise<void> {
   }
 }
 
+const KEY_GITHUB_SYNC_CFG = 'github_sync_config_v1';
+
+export async function saveGitHubConfigToIdb(cfg: Record<string, string>): Promise<void> {
+  try {
+    const db = await openIdb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put(cfg, KEY_GITHUB_SYNC_CFG);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {
+    // ignore
+  }
+}
+
+export async function loadGitHubConfigFromIdb(): Promise<Record<string, string> | null> {
+  try {
+    const db = await openIdb();
+    const res = await new Promise<Record<string, string> | undefined>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).get(KEY_GITHUB_SYNC_CFG);
+      tx.oncomplete = () => resolve(req.result);
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    return res && typeof res === 'object' ? res : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function clearAllRomCaches(): Promise<void> {
   try {
     const db = await openIdb();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).clear();
+      const store = tx.objectStore(STORE_NAME);
+      store.delete(KEY_WORKING_ROM);
+      store.delete(KEY_WORKING_META);
+      store.delete(KEY_WORKING_MANIFEST);
+      store.delete(KEY_WORKING_SCRIPTS);
+      store.delete(KEY_CLEAN_BASE_ROM);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
