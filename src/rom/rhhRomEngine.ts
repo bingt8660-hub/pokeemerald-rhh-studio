@@ -178,6 +178,7 @@ export class RhhRomEngine {
   public rom: Uint8Array;
   public dv: DataView;
   public manifest: RhhManifest;
+  public autoRelocatedTables = false;
   public gMapGroupsOffset: number;
   public gWildMonHeadersOffset: number;
   private wildHeadersCapacity: number;
@@ -207,13 +208,25 @@ export class RhhRomEngine {
       this.rom = new Uint8Array(rawRom);
     }
     this.dv = new DataView(this.rom.buffer, this.rom.byteOffset, this.rom.byteLength);
-    this.manifest = manifest;
+    // Shallow-clone tables and constants so dynamic relocation never mutates the shared built-in manifest
+    this.manifest = {
+      ...manifest,
+      tables: { ...manifest.tables },
+      constants: { ...manifest.constants },
+    };
 
     // Locate gMapGroups (exact manifest offset first, heuristic scan fallback for recompiled RHH ROMs)
     this.gMapGroupsOffset = this.resolveMapGroupsOffset();
+    if (this.gMapGroupsOffset !== manifest.tables.gMapGroupsOffset) {
+      this.autoRelocatedTables = true;
+      this.manifest.tables.gMapGroupsOffset = this.gMapGroupsOffset;
+    }
+
+    // Auto-relocate NPC sprite pointers, object palettes, gSpeciesInfo, and mon icon palettes if ROM shifted!
+    this.resolveShiftedAuxiliaryTables();
 
     // Initialize free-space allocator at manifest.freeSpaceStart (default 0x01A00000)
-    const allocHeaderOff = manifest.freeSpaceStart;
+    const allocHeaderOff = this.manifest.freeSpaceStart;
     this.allocHeaderOffset = allocHeaderOff;
     const magic = this.dv.getUint32(allocHeaderOff, true);
     if (magic === STUDIO_ALLOC_MAGIC) {
@@ -235,15 +248,21 @@ export class RhhRomEngine {
       this.nextFreeOffset = safeStart + 64;
     }
 
-    // Resolve gWildMonHeaders table offset (check Studio-relocated slot first, then manifest)
+    // Resolve gWildMonHeaders table offset (check Studio-relocated slot first, then manifest/heuristic scan)
     const relocatedWildOff = this.dv.getUint32(this.allocHeaderOffset + 8, true);
     const relocatedWildCap = this.dv.getUint32(this.allocHeaderOffset + 12, true);
     if (relocatedWildOff >= this.allocHeaderOffset + 64 && relocatedWildOff < FULL_32MB && relocatedWildCap > 0) {
       this.gWildMonHeadersOffset = relocatedWildOff;
       this.wildHeadersCapacity = relocatedWildCap;
     } else {
-      this.gWildMonHeadersOffset = manifest.tables.gWildMonHeadersOffset ?? -1;
-      this.wildHeadersCapacity = manifest.tables.wildMonHeaderCount ?? 0;
+      const resolvedWild = this.resolveWildMonHeadersOffset();
+      this.gWildMonHeadersOffset = resolvedWild;
+      if (resolvedWild >= 0 && resolvedWild !== (manifest.tables.gWildMonHeadersOffset ?? -1)) {
+        this.autoRelocatedTables = true;
+        this.manifest.tables.gWildMonHeadersOffset = resolvedWild;
+        this.manifest.tables.wildMonHeaderRefs = undefined;
+      }
+      this.wildHeadersCapacity = this.manifest.tables.wildMonHeaderCount ?? 0;
     }
 
     this.indexObjectPalettes();
@@ -310,6 +329,239 @@ export class RhhRomEngine {
       if (!this.isValidMapHeaderAt(firstMapOff)) return false;
     }
     return true;
+  }
+
+  private scanTableAround(
+    hintOff: number,
+    minOff: number,
+    maxOff: number,
+    step: number,
+    validator: (off: number) => boolean
+  ): number {
+    if (hintOff >= minOff && hintOff <= maxOff && validator(hintOff)) {
+      return hintOff;
+    }
+    const winMin = Math.max(minOff, (hintOff - 0x400000) & ~(step - 1));
+    const winMax = Math.min(maxOff, (hintOff + 0x400000) & ~(step - 1));
+    for (let off = winMin; off <= winMax; off += step) {
+      if (validator(off)) return off;
+    }
+    for (let off = minOff; off <= maxOff; off += step) {
+      if (off >= winMin && off <= winMax) {
+        off = winMax;
+        continue;
+      }
+      if (validator(off)) return off;
+    }
+    return -1;
+  }
+
+  private validateObjGfxPointersTable(off: number): boolean {
+    if (off < 0 || off + 60 * 4 > this.rom.length) return false;
+    const p0 = ptrToOffset(this.dv.getUint32(off, true), this.rom.length);
+    const p1 = ptrToOffset(this.dv.getUint32(off + 4, true), this.rom.length);
+    const p7 = ptrToOffset(this.dv.getUint32(off + 7 * 4, true), this.rom.length);
+    const p58 = ptrToOffset(this.dv.getUint32(off + 58 * 4, true), this.rom.length);
+    if (p0 < 0 || p1 < 0 || p7 < 0 || p58 < 0) return false;
+    if (p0 + 36 > this.rom.length || p1 + 36 > this.rom.length || p7 + 36 > this.rom.length || p58 + 36 > this.rom.length) {
+      return false;
+    }
+    return (
+      this.dv.getUint16(p0 + 2, true) === 0x1100 &&
+      this.dv.getInt16(p0 + 8, true) === 16 &&
+      this.dv.getInt16(p0 + 10, true) === 32 &&
+      this.dv.getUint16(p1 + 2, true) === 0x1100 &&
+      this.dv.getInt16(p1 + 8, true) === 32 &&
+      this.dv.getInt16(p1 + 10, true) === 32 &&
+      this.dv.getUint16(p7 + 2, true) === 0x1105 &&
+      this.dv.getUint16(p7 + 6, true) === 256 &&
+      this.dv.getInt16(p7 + 8, true) === 16 &&
+      this.dv.getInt16(p7 + 10, true) === 32 &&
+      this.dv.getUint16(p58 + 2, true) === 0x1103 &&
+      this.dv.getUint16(p58 + 6, true) === 256 &&
+      this.dv.getInt16(p58 + 8, true) === 16 &&
+      this.dv.getInt16(p58 + 10, true) === 32
+    );
+  }
+
+  private validateObjPalettesTable(off: number): boolean {
+    if (off < 0 || off + 8 * 8 > this.rom.length) return false;
+    for (let i = 0; i < 8; i++) {
+      const p = ptrToOffset(this.dv.getUint32(off + i * 8, true), this.rom.length);
+      if (p < 0 || p + 32 > this.rom.length) return false;
+      if (this.dv.getUint16(off + i * 8 + 4, true) !== 0x1103 + i) return false;
+    }
+    return true;
+  }
+
+  private validateSpeciesInfoTable(off: number): boolean {
+    const stride = this.manifest.tables.speciesInfoSize ?? 264;
+    if (off < 0 || off + 26 * stride > this.rom.length) return false;
+    const o1 = off + stride; // Bulbasaur
+    const o2 = off + 2 * stride; // Ivysaur
+    const o3 = off + 3 * stride; // Venusaur
+    const o25 = off + 25 * stride; // Pikachu
+    return (
+      this.rom[o1] === 45 &&
+      this.rom[o1 + 1] === 49 &&
+      this.rom[o1 + 2] === 49 &&
+      this.rom[o1 + 3] === 45 &&
+      this.rom[o1 + 4] === 65 &&
+      this.rom[o1 + 5] === 65 &&
+      this.rom[o2] === 60 &&
+      this.rom[o2 + 1] === 62 &&
+      this.rom[o2 + 2] === 63 &&
+      this.rom[o3] === 80 &&
+      this.rom[o3 + 1] === 82 &&
+      this.rom[o3 + 2] === 83 &&
+      this.rom[o25] === 35 &&
+      this.rom[o25 + 1] === 55 &&
+      this.rom[o25 + 3] === 90
+    );
+  }
+
+  private validateMonIconPalettesAt(off: number): boolean {
+    if (off < 0 || off + 192 > this.rom.length) return false;
+    // Exact RGB555 signature of gMonIconPalettes[0] (first 8 colors)
+    const sig = [108, 66, 16, 58, 247, 94, 255, 127, 151, 34, 222, 23, 154, 33, 94, 22];
+    for (let i = 0; i < sig.length; i++) {
+      if (this.rom[off + i] !== sig[i]) return false;
+    }
+    return true;
+  }
+
+  private resolveShiftedAuxiliaryTables(): void {
+    const romScanMax = Math.min(this.rom.length - 4096, 0x01c00000);
+
+    // 1. gObjectEventGraphicsInfoPointers (+ auto-detect 16 Studio custom slots!)
+    const origGfxOff = this.manifest.tables.objGfxPointersOffset;
+    const foundGfxOff = this.scanTableAround(origGfxOff, 0x00200000, romScanMax, 4, (o) =>
+      this.validateObjGfxPointersTable(o)
+    );
+    if (foundGfxOff >= 0) {
+      if (foundGfxOff !== origGfxOff) {
+        this.manifest.tables.objGfxPointersOffset = foundGfxOff;
+        this.autoRelocatedTables = true;
+      }
+      // Check if native STUDIO_CUSTOM_1..16 slots (palette tags 0x1170..0x117F) are present at IDs 388..403
+      if (foundGfxOff + 404 * 4 <= this.rom.length) {
+        const p388 = ptrToOffset(this.dv.getUint32(foundGfxOff + 388 * 4, true), this.rom.length);
+        const p403 = ptrToOffset(this.dv.getUint32(foundGfxOff + 403 * 4, true), this.rom.length);
+        if (
+          p388 >= 0 &&
+          p403 >= 0 &&
+          p388 + 36 <= this.rom.length &&
+          p403 + 36 <= this.rom.length &&
+          this.dv.getUint16(p388 + 2, true) === 0x1170 &&
+          this.dv.getUint16(p403 + 2, true) === 0x117f
+        ) {
+          this.manifest.tables.objGfxCount = Math.max(this.manifest.tables.objGfxCount, 404);
+          this.manifest.tables.studioCustomGfxStartId = 388;
+          this.manifest.tables.studioCustomGfxCount = 16;
+          const hasCustomNames = this.manifest.constants.objectGfx.some(
+            (g) => g.id === 388 && g.name === 'OBJ_EVENT_GFX_STUDIO_CUSTOM_1'
+          );
+          if (!hasCustomNames) {
+            const baseGfx = this.manifest.constants.objectGfx.filter((g) => g.id < 388);
+            const customEntries = Array.from({ length: 16 }, (_, i) => ({
+              id: 388 + i,
+              name: `OBJ_EVENT_GFX_STUDIO_CUSTOM_${i + 1}`,
+            }));
+            const varHex = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'];
+            const varEntries = varHex.map((hex, i) => ({
+              id: 405 + i,
+              name: `OBJ_EVENT_GFX_VAR_${hex}`,
+            }));
+            this.manifest.constants.objectGfx = [...baseGfx, ...customEntries, ...varEntries];
+          }
+        }
+      }
+    }
+
+    // 2. sObjectEventSpritePalettes (+ dynamic count including 0x1170..0x117F custom palettes!)
+    const origPalOff = this.manifest.tables.objPalettesOffset;
+    const foundPalOff = this.scanTableAround(origPalOff, 0x00200000, romScanMax, 4, (o) =>
+      this.validateObjPalettesTable(o)
+    );
+    if (foundPalOff >= 0) {
+      if (foundPalOff !== origPalOff) {
+        this.manifest.tables.objPalettesOffset = foundPalOff;
+        this.autoRelocatedTables = true;
+      }
+      let palCount = 0;
+      while (palCount < 160 && foundPalOff + (palCount + 1) * 8 <= this.rom.length) {
+        const tag = this.dv.getUint16(foundPalOff + palCount * 8 + 4, true);
+        if (tag === 0xffff) break;
+        const p = ptrToOffset(this.dv.getUint32(foundPalOff + palCount * 8, true), this.rom.length);
+        if (p < 0) break;
+        palCount++;
+      }
+      if (palCount >= 8) {
+        this.manifest.tables.objPalettesCount = palCount;
+      }
+    }
+
+    // 3. gSpeciesInfo (Pokémon front/back/icon/shiny/overworld table)
+    const origSpOff = this.manifest.tables.gSpeciesInfoOffset ?? 0x006d0000;
+    const foundSpOff = this.scanTableAround(origSpOff, 0x00300000, romScanMax, 4, (o) =>
+      this.validateSpeciesInfoTable(o)
+    );
+    if (foundSpOff >= 0 && foundSpOff !== this.manifest.tables.gSpeciesInfoOffset) {
+      this.manifest.tables.gSpeciesInfoOffset = foundSpOff;
+      this.autoRelocatedTables = true;
+    }
+
+    // 4. gMonIconPalettes (6 official party icon palettes)
+    const origIconPalOff = this.manifest.tables.gMonIconPalettesOffset ?? 0x005a0000;
+    const foundIconPalOff = this.scanTableAround(origIconPalOff, 0x00300000, romScanMax, 2, (o) =>
+      this.validateMonIconPalettesAt(o)
+    );
+    if (foundIconPalOff >= 0 && foundIconPalOff !== this.manifest.tables.gMonIconPalettesOffset) {
+      this.manifest.tables.gMonIconPalettesOffset = foundIconPalOff;
+      this.autoRelocatedTables = true;
+    }
+  }
+
+  private validateWildMonHeadersAt(off: number): boolean {
+    if (off < 0 || off + 6 * 84 > this.rom.length) return false;
+    const expected: [number, number][] = [
+      [0, 16],
+      [0, 17],
+      [0, 18],
+      [0, 19],
+      [0, 20],
+      [0, 25],
+    ];
+    for (let i = 0; i < expected.length; i++) {
+      const o = off + i * 84;
+      if (
+        this.dv.getUint8(o) !== expected[i][0] ||
+        this.dv.getUint8(o + 1) !== expected[i][1] ||
+        this.dv.getUint16(o + 2, true) !== 0
+      ) {
+        return false;
+      }
+      // At least one of land/water/rock/fishing encounter pointers must be a valid ROM pointer
+      let hasValidPtr = false;
+      for (const rel of [4, 8, 12, 16]) {
+        const raw = this.dv.getUint32(o + rel, true);
+        if (raw === 0) continue;
+        if (ptrToOffset(raw, this.rom.length) < 0) return false;
+        hasValidPtr = true;
+      }
+      if (!hasValidPtr) return false;
+    }
+    return true;
+  }
+
+  private resolveWildMonHeadersOffset(): number {
+    const hint = this.manifest.tables.gWildMonHeadersOffset ?? -1;
+    if (hint >= 0 && this.validateWildMonHeadersAt(hint)) return hint;
+    const romScanMax = Math.min(this.rom.length - 1024, 0x01c00000);
+    const found = this.scanTableAround(hint >= 0 ? hint : 0x00550000, 0x00200000, romScanMax, 4, (o) =>
+      this.validateWildMonHeadersAt(o)
+    );
+    return found >= 0 ? found : hint;
   }
 
   private allocBytes(byteLength: number): number {
@@ -1145,11 +1397,10 @@ export class RhhRomEngine {
     for (let i = 0; i < map.objectEvents.length; i++) {
       const ev = map.objectEvents[i];
       const o = objArrOff + i * 24;
-      const isStaticMon = (ev.graphicsId & 0x4000) !== 0;
-      const safeRomGfxId =
-        !isStaticMon && ev.graphicsId >= this.manifest.tables.objGfxCount
-          ? 7 // BOY_1 safe preview fallback until cloud compile adds STUDIO_CUSTOM_1..16
-          : ev.graphicsId;
+      const isVirtualCustomSlot = ev.graphicsId >= 500 && ev.graphicsId <= 515;
+      const safeRomGfxId = isVirtualCustomSlot
+        ? 7 // BOY_1 safe preview fallback until cloud compile adds STUDIO_CUSTOM_1..16
+        : ev.graphicsId;
       this.dv.setUint8(o, ev.localId || i + 1);
       this.dv.setUint16(o + 1, safeRomGfxId & 0xffff, true);
       this.dv.setUint8(o + 3, ev.kind & 0xff);

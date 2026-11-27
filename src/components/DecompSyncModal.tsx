@@ -260,7 +260,9 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
         a.download = `my-rhh-hack-${run.headSha.slice(0, 7)}.gba`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 1500);
-        onNotify(`已下载合体编译成品 my-rhh-hack-${run.headSha.slice(0, 7)}.gba！`);
+        onNotify(
+          `已下载 my-rhh-hack-${run.headSha.slice(0, 7)}.gba（可直接放 GBA 模拟器玩！如要在网页继续编辑源码脚本，请点绿色「载入新成品到工作台继续改」按钮~）`
+        );
       } else {
         setBusyMsg('正在将全新合体编译 ROM 与新符号表热加载到网页工作台...');
         await onHotLoadCompiledBuild({

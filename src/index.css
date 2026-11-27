@@ -372,6 +372,7 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  flex-shrink: 0;
   cursor: pointer;
   font-size: 12.5px;
 }
@@ -535,8 +536,7 @@ body,
 }
 
 .art-studio-picker {
-  max-height: 72vh;
-  overflow: hidden;
+  flex-shrink: 0;
 }
 
 .art-studio-picker-list {
@@ -545,17 +545,24 @@ body,
   flex-direction: column;
   gap: 3px;
   max-height: 54vh;
-  padding-right: 2px;
+  padding: 4px;
+  border-radius: 6px;
+  background: var(--bg-app);
+  border: 1px solid var(--border-subtle);
 }
 
 @media (max-width: 780px) {
   .art-studio-layout {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
   }
   .art-studio-picker {
-    max-height: 220px;
+    width: 100%;
   }
   .art-studio-picker-list {
-    max-height: 135px;
+    height: 170px;
+    max-height: 170px;
+    min-height: 120px;
   }
 }

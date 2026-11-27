@@ -65,7 +65,11 @@ import {
   loadWorkingRomFromCache,
   saveWorkingRomToCache,
 } from './rom/romStorage';
-import { hydrateGitHubConfig, loadSavedGitHubConfig } from './rom/githubSync';
+import {
+  hydrateGitHubConfig,
+  loadSavedGitHubConfig,
+  parseCompiledBuildZip,
+} from './rom/githubSync';
 import {
   getMapTypeCnLabel,
   getObjGfxCnLabel,
@@ -283,11 +287,11 @@ export function App() {
             const activeMf = cached.customManifest || mf;
             const activeScr = cached.customScripts || scrBundle;
             decompScriptsRef.current = activeScr;
-            setManifest(activeMf);
             if (activeMf.activeConfigFlags) {
               setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...activeMf.activeConfigFlags });
             }
             const eng = new RhhRomEngine(cached.bytes, activeMf);
+            setManifest(eng.manifest);
             const rawMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
             const initialMap = attachDecompMetadataToMap(rawMap, activeScr[rawMap.name]);
             setEngine(eng);
@@ -346,10 +350,12 @@ export function App() {
       const startMap = attachDecompMetadataToMap(rawStart, targetScr[rawStart.name]);
 
       if (overrideManifest) {
-        setManifest(overrideManifest);
+        setManifest(eng.manifest);
         if (overrideManifest.activeConfigFlags) {
           setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...overrideManifest.activeConfigFlags });
         }
+      } else if (eng.autoRelocatedTables) {
+        setManifest(eng.manifest);
       }
       decompScriptsRef.current = targetScr;
 
@@ -374,11 +380,17 @@ export function App() {
         await saveWorkingRomToCache(
           eng.rom,
           label,
-          isBuiltInBase ? null : overrideManifest !== undefined ? overrideManifest : undefined,
+          isBuiltInBase ? null : overrideManifest !== undefined ? eng.manifest : eng.autoRelocatedTables ? eng.manifest : undefined,
           isBuiltInBase ? null : overrideScripts !== undefined ? overrideScripts : undefined
         );
       }
-      notify(`成功读取 ROM：${label} (${eng.getRomHeaderInfo().code})，共 518 张地图已就绪！`);
+      if (eng.autoRelocatedTables && !overrideScripts) {
+        notify(
+          `已读取重编译 ROM：${label} 并自动重定位全部 NPC 与宝可梦贴图！注：裸 .gba 不含源码 scripts.inc，如需同步你的新脚本请点「源码合体」→「载入新成品」`
+        );
+      } else {
+        notify(`成功读取 ROM：${label} (${eng.getRomHeaderInfo().code})，共 518 张地图已就绪！`);
+      }
     },
     [manifest, notify, syncHistoryUi]
   );
@@ -455,7 +467,19 @@ export function App() {
     if (!file || !manifest) return;
     try {
       setBootError('');
-      const buf = new Uint8Array(await file.arrayBuffer());
+      const arrayBuf = await file.arrayBuffer();
+      if (file.name.toLowerCase().endsWith('.zip')) {
+        const parsed = await parseCompiledBuildZip(arrayBuf);
+        await mountRomBuffer(
+          parsed.romBytes,
+          `合体编译成品 (${file.name})`,
+          true,
+          parsed.manifest,
+          parsed.decompScripts
+        );
+        return;
+      }
+      const buf = new Uint8Array(arrayBuf);
       await mountRomBuffer(buf, file.name, true);
     } catch (err: any) {
       const msg = err?.message || String(err);
@@ -1459,7 +1483,7 @@ export function App() {
                   从手机/电脑读取本地 .gba ROM 文件...
                   <input
                     type="file"
-                    accept=".gba,application/octet-stream"
+                    accept=".gba,.zip,application/octet-stream,application/zip"
                     style={{ display: 'none' }}
                     onChange={handleLocalRomFile}
                   />
@@ -1561,7 +1585,7 @@ export function App() {
             <FolderOpen size={14} /> 读取ROM
             <input
               type="file"
-              accept=".gba,application/octet-stream"
+              accept=".gba,.zip,application/octet-stream,application/zip"
               style={{ display: 'none' }}
               onChange={handleLocalRomFile}
             />
@@ -2317,6 +2341,32 @@ export function App() {
                     {activeMap.scriptsDirty ? ' (已改)' : ''}
                   </button>
 
+                  {engine.autoRelocatedTables && (
+                    <div
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        background: 'var(--accent-amber-soft)',
+                        border: '1px solid hsla(38, 92%, 56%, 0.45)',
+                        color: 'var(--accent-amber)',
+                        fontSize: 11.5,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <div>
+                        💡 当前加载的是本地裸 <code>.gba</code>（已自动重定位全部 NPC 与宝可梦贴图）。因为 <code>.gba</code> 文件里不含人类可读的 <code>scripts.inc</code> 源码，想看到你云编译新增的自定义脚本，请点下方按钮一键同步云端最新成品与源码：
+                      </div>
+                      <button
+                        className="btn btn-sm btn-primary"
+                        onClick={() => setShowDecompSyncModal(true)}
+                      >
+                        <GitBranch size={12} /> 打开「源码合体」一键载入最新成品与源码
+                      </button>
+                    </div>
+                  )}
+
                   {selectedEvent?.kind === 'npc' && activeMap.objectEvents[selectedEvent.index] && (
                     <SelectedNpcInspector
                       engine={engine}
@@ -2596,7 +2646,7 @@ export function App() {
                   <FolderOpen size={15} /> 读取手机/电脑本地 .gba 文件...
                   <input
                     type="file"
-                    accept=".gba,application/octet-stream"
+                    accept=".gba,.zip,application/octet-stream,application/zip"
                     style={{ display: 'none' }}
                     onChange={handleLocalRomFile}
                   />

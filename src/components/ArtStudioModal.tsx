@@ -219,11 +219,13 @@ export const ArtStudioModal: React.FC<ArtStudioModalProps> = ({
   const filteredNpcList = useMemo(() => {
     const q = npcSearch.trim().toLowerCase();
     if (!q) return npcCatalog;
+    const qNoHash = q.replace(/^#/, '');
     return npcCatalog.filter(
       (x) =>
         x.label.toLowerCase().includes(q) ||
         x.name.toLowerCase().includes(q) ||
-        String(x.id) === q
+        String(x.id) === qNoHash ||
+        String(x.id).includes(qNoHash)
     );
   }, [npcCatalog, npcSearch]);
 
@@ -397,15 +399,20 @@ export const ArtStudioModal: React.FC<ArtStudioModalProps> = ({
   const filteredSpecies = useMemo(() => {
     const q = speciesSearch.trim().toLowerCase();
     if (!q) return speciesList.slice(0, 60);
-    return speciesList
-      .filter(
-        (s) =>
-          s.cn.toLowerCase().includes(q) ||
-          s.en.toLowerCase().includes(q) ||
-          s.macro.toLowerCase().includes(q) ||
-          String(s.id) === q
-      )
-      .slice(0, 60);
+    const qNoHash = q.replace(/^#/, '');
+    const exactId = /^\d+$/.test(qNoHash) ? parseInt(qNoHash, 10) : -1;
+    const matches = speciesList.filter(
+      (s) =>
+        s.cn.toLowerCase().includes(q) ||
+        s.en.toLowerCase().includes(q) ||
+        s.macro.toLowerCase().includes(q) ||
+        String(s.id) === qNoHash ||
+        (exactId >= 0 && String(s.id).includes(qNoHash))
+    );
+    if (exactId >= 0) {
+      matches.sort((a, b) => (a.id === exactId ? -1 : b.id === exactId ? 1 : a.id - b.id));
+    }
+    return matches.slice(0, 60);
   }, [speciesList, speciesSearch]);
 
   const loadSpeciesIntoEditor = (spId: number) => {
@@ -769,51 +776,92 @@ export const ArtStudioModal: React.FC<ArtStudioModalProps> = ({
 
         {/* ==================== TAB 1: NPC 4-DIRECTION WORKSHOP ==================== */}
         {tab === 'npc' && (
-          <div className="panel-body art-studio-layout" style={{ padding: 14 }}>
-            {/* Left Column: Searchable NPC & 16 Custom Slots Selector */}
-            <div className="card-box art-studio-picker" style={{ gap: 8 }}>
-              <div style={{ fontWeight: 600, fontSize: 13 }}>选择角色 / 原创独立槽位</div>
-              <div style={{ position: 'relative' }}>
-                <Search size={13} style={{ position: 'absolute', left: 8, top: 9, color: 'var(--text-muted)' }} />
-                <input
-                  className="input"
-                  style={{ paddingLeft: 26 }}
-                  placeholder="搜 原创 / 祐树 / 小遥 / 博士 / #7"
-                  value={npcSearch}
-                  onChange={(e) => setNpcSearch(e.target.value)}
-                />
-              </div>
-
-              <div className="art-studio-picker-list">
-                {filteredNpcList.map((item) => {
-                  const isEdited = engine.editedNpcSprites.has(item.id);
-                  return (
+          <div className="panel-body" style={{ padding: 14 }}>
+            <div className="art-studio-layout">
+              {/* Left Column: Searchable NPC & 16 Custom Slots Selector */}
+              <div className="card-box art-studio-picker" style={{ gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <span style={{ fontWeight: 600, fontSize: 13 }}>选择角色 / 原创独立槽位</span>
+                  <span className="badge" style={{ color: 'var(--accent-jade-bright)' }}>
+                    {npcSearch.trim() ? `匹配 ${filteredNpcList.length} 项` : `共 ${npcCatalog.length} 个`}
+                  </span>
+                </div>
+                <div style={{ position: 'relative' }}>
+                  <Search size={13} style={{ position: 'absolute', left: 8, top: 9, color: 'var(--text-muted)' }} />
+                  <input
+                    className="input"
+                    style={{ paddingLeft: 26, paddingRight: npcSearch ? 28 : 8 }}
+                    placeholder="搜 原创 / 祐树 / 小遥 / 博士 / #7 (回车切换)"
+                    value={npcSearch}
+                    onChange={(e) => setNpcSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && filteredNpcList.length > 0) {
+                        loadNpcIntoEditor(filteredNpcList[0].id);
+                      }
+                    }}
+                  />
+                  {npcSearch && (
                     <button
-                      key={item.id}
-                      className={`map-tree-btn ${selectedNpcId === item.id ? 'active' : ''}`}
-                      onClick={() => loadNpcIntoEditor(item.id)}
+                      type="button"
+                      onClick={() => setNpcSearch('')}
+                      aria-label="清空搜索"
+                      style={{
+                        position: 'absolute',
+                        right: 4,
+                        top: 4,
+                        width: 22,
+                        height: 22,
+                        border: 'none',
+                        borderRadius: 4,
+                        background: 'var(--bg-elevated)',
+                        color: 'var(--text-secondary)',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
                     >
-                      <span
-                        style={{
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                          color: item.isCustom ? 'var(--accent-amber)' : undefined,
-                          fontWeight: item.isCustom ? 600 : undefined,
-                        }}
-                      >
-                        {item.label}
-                      </span>
-                      {isEdited && (
-                        <span className="badge" style={{ color: 'var(--accent-jade-bright)' }}>
-                          已改
-                        </span>
-                      )}
+                      <X size={12} />
                     </button>
-                  );
-                })}
+                  )}
+                </div>
+
+                <div className="art-studio-picker-list">
+                  {filteredNpcList.map((item) => {
+                    const isEdited = engine.editedNpcSprites.has(item.id);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`map-tree-btn ${selectedNpcId === item.id ? 'active' : ''}`}
+                        onClick={() => loadNpcIntoEditor(item.id)}
+                      >
+                        <span
+                          style={{
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            color: item.isCustom ? 'var(--accent-amber)' : undefined,
+                            fontWeight: item.isCustom ? 600 : undefined,
+                          }}
+                        >
+                          {item.label}
+                        </span>
+                        {isEdited && (
+                          <span className="badge" style={{ color: 'var(--accent-jade-bright)' }}>
+                            已改
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                  {filteredNpcList.length === 0 && (
+                    <div style={{ padding: 14, textAlign: 'center', fontSize: 12, color: 'var(--text-muted)' }}>
+                      未找到「{npcSearch}」，换个关键词或编号试试~
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
 
             {/* Right Column: Live 4-Dir Preview + 9-Frame Strip + Pixel Editor + PNG Importer */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -1118,71 +1166,114 @@ export const ArtStudioModal: React.FC<ArtStudioModalProps> = ({
                 </div>
               </div>
             </div>
+            </div>
           </div>
         )}
 
         {/* ==================== TAB 2: POKEMON SPRITE WORKSHOP ==================== */}
         {tab === 'pokemon' && (
-          <div className="panel-body art-studio-layout" style={{ padding: 14 }}>
-            {/* Left Column: Gen 1-9 Chinese Pokémon Picker */}
-            <div className="card-box art-studio-picker" style={{ gap: 8 }}>
-              <div style={{ fontWeight: 600, fontSize: 13 }}>
-                选择宝可梦 (1~9 世代共 {speciesList.length} 种)
-              </div>
-              <div style={{ position: 'relative' }}>
-                <Search size={13} style={{ position: 'absolute', left: 8, top: 9, color: 'var(--text-muted)' }} />
-                <input
-                  className="input"
-                  style={{ paddingLeft: 26 }}
-                  placeholder="搜中文/英文/编号 (皮卡丘 / 新叶喵 / 384)"
-                  value={speciesSearch}
-                  onChange={(e) => setSpeciesSearch(e.target.value)}
-                />
-              </div>
+          <div className="panel-body" style={{ padding: 14 }}>
+            <div className="art-studio-layout">
+              {/* Left Column: Gen 1-9 Chinese Pokémon Picker */}
+              <div className="card-box art-studio-picker" style={{ gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <span style={{ fontWeight: 600, fontSize: 13 }}>
+                    选择宝可梦 (1~9世代)
+                  </span>
+                  <span className="badge" style={{ color: 'var(--accent-jade-bright)' }}>
+                    {speciesSearch.trim() ? `匹配 ${filteredSpecies.length} 只` : `共 ${speciesList.length} 种`}
+                  </span>
+                </div>
+                <div style={{ position: 'relative' }}>
+                  <Search size={13} style={{ position: 'absolute', left: 8, top: 9, color: 'var(--text-muted)' }} />
+                  <input
+                    className="input"
+                    style={{ paddingLeft: 26, paddingRight: speciesSearch ? 28 : 8 }}
+                    placeholder="搜中文/英文/编号 (皮卡丘 / 111 / 新叶喵)"
+                    value={speciesSearch}
+                    onChange={(e) => setSpeciesSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && filteredSpecies.length > 0) {
+                        loadSpeciesIntoEditor(filteredSpecies[0].id);
+                      }
+                    }}
+                  />
+                  {speciesSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setSpeciesSearch('')}
+                      aria-label="清空搜索"
+                      style={{
+                        position: 'absolute',
+                        right: 4,
+                        top: 4,
+                        width: 22,
+                        height: 22,
+                        border: 'none',
+                        borderRadius: 4,
+                        background: 'var(--bg-elevated)',
+                        color: 'var(--text-secondary)',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
 
-              {/* Popular Quick Picks */}
-              {!speciesSearch.trim() && (
-                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                  {QUICK_SPECIES_IDS.map((id) => {
-                    const sp = speciesById.get(id);
-                    if (!sp) return null;
+                {/* Popular Quick Picks */}
+                {!speciesSearch.trim() && (
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                    {QUICK_SPECIES_IDS.map((id) => {
+                      const sp = speciesById.get(id);
+                      if (!sp) return null;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          className={`btn btn-sm ${selectedSpeciesId === id ? 'active' : ''}`}
+                          style={{ height: 23, fontSize: 11, padding: '0 6px' }}
+                          onClick={() => loadSpeciesIntoEditor(id)}
+                        >
+                          {sp.cn}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="art-studio-picker-list">
+                  {filteredSpecies.map((sp) => {
+                    const isEdited = engine.editedPokemonSprites.has(sp.id);
                     return (
                       <button
-                        key={id}
-                        className={`btn btn-sm ${selectedSpeciesId === id ? 'active' : ''}`}
-                        style={{ height: 23, fontSize: 11, padding: '0 6px' }}
-                        onClick={() => loadSpeciesIntoEditor(id)}
+                        key={sp.id}
+                        type="button"
+                        className={`map-tree-btn ${selectedSpeciesId === sp.id ? 'active' : ''}`}
+                        onClick={() => loadSpeciesIntoEditor(sp.id)}
                       >
-                        {sp.cn}
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          #{sp.id} {sp.cn}{' '}
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{sp.en}</span>
+                        </span>
+                        {isEdited && (
+                          <span className="badge" style={{ color: 'var(--accent-jade-bright)' }}>
+                            已改
+                          </span>
+                        )}
                       </button>
                     );
                   })}
+                  {filteredSpecies.length === 0 && (
+                    <div style={{ padding: 14, textAlign: 'center', fontSize: 12, color: 'var(--text-muted)' }}>
+                      未找到「{speciesSearch}」，换个中文名、英文名或图鉴编号试试~
+                    </div>
+                  )}
                 </div>
-              )}
-
-              <div className="art-studio-picker-list">
-                {filteredSpecies.map((sp) => {
-                  const isEdited = engine.editedPokemonSprites.has(sp.id);
-                  return (
-                    <button
-                      key={sp.id}
-                      className={`map-tree-btn ${selectedSpeciesId === sp.id ? 'active' : ''}`}
-                      onClick={() => loadSpeciesIntoEditor(sp.id)}
-                    >
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        #{sp.id} {sp.cn}{' '}
-                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{sp.en}</span>
-                      </span>
-                      {isEdited && (
-                        <span className="badge" style={{ color: 'var(--accent-jade-bright)' }}>
-                          已改
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
               </div>
-            </div>
 
             {/* Right Column: Pokémon Sprite Editor */}
             {!pkmnSet ? (
@@ -1860,6 +1951,7 @@ export const ArtStudioModal: React.FC<ArtStudioModalProps> = ({
                 </div>
               </div>
             )}
+            </div>
           </div>
         )}
       </div>
