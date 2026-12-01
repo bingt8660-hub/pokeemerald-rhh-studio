@@ -37,6 +37,7 @@ import { AddNpcWizardModal } from './components/AddNpcWizardModal';
 import { ArtStudioModal } from './components/ArtStudioModal';
 import { DecompSyncModal } from './components/DecompSyncModal';
 import { EmulatorModal } from './components/EmulatorModal';
+import { GlobalBackupModal } from './components/GlobalBackupModal';
 import { ItemWorkshopModal } from './components/ItemWorkshopModal';
 import { ScriptEditorModal } from './components/ScriptEditorModal';
 import { SelectedNpcInspector } from './components/SelectedNpcInspector';
@@ -56,19 +57,33 @@ import {
   cloneDecodedTileset,
   cloneWildEncounters,
   createMapSnapshot,
+  hasStudioAllocHeader,
   RhhRomEngine,
 } from './rom/rhhRomEngine';
 import {
-  clearAllRomCaches,
   clearWorkingRomOnly,
+  countBackupSnapshotsInDb,
   fetchDecompScriptsBundle,
   fetchItemsList,
   fetchManifest,
   fetchSpeciesList,
   getOrFetchCleanBaseRom,
+  loadCleanBaseRomFromCache,
+  loadWorkingBaseRomFromCache,
+  loadWorkingDeltaSnapshotFromCache,
   loadWorkingRomFromCache,
+  pruneAutoBackupSnapshotsInDb,
+  saveBackupSnapshotToDb,
+  saveWorkingBaseRomToCache,
+  saveWorkingDeltaSnapshotToCache,
   saveWorkingRomToCache,
 } from './rom/romStorage';
+import {
+  createGlobalBackupSnapshot,
+  restoreGlobalBackupOntoBase,
+  type GlobalBackupSnapshot,
+  type GlobalBackupSummary,
+} from './rom/globalBackup';
 import {
   hydrateGitHubConfig,
   loadSavedGitHubConfig,
@@ -123,6 +138,10 @@ export function App() {
   const builtInManifestRef = useRef<RhhManifest | null>(null);
   const builtInScriptsRef = useRef<DecompScriptsBundle | null>(null);
   const decompScriptsRef = useRef<DecompScriptsBundle | null>(null);
+  // Clean unedited bytes of the currently mounted base ROM, used for lossless zero-residue backup restores
+  const cleanWorkingBaseRomRef = useRef<Uint8Array | null>(null);
+  const isBuiltInBaseRef = useRef<boolean>(true);
+  const [isBuiltInBaseRom, setIsBuiltInBaseRom] = useState<boolean>(true);
   const [engine, setEngine] = useState<RhhRomEngine | null>(null);
   const [romSourceLabel, setRomSourceLabel] = useState<string>('');
 
@@ -187,6 +206,22 @@ export function App() {
   const [showDecompSyncModal, setShowDecompSyncModal] = useState<boolean>(false);
   const [showAddNpcWizard, setShowAddNpcWizard] = useState<boolean>(false);
   const [showItemWorkshopModal, setShowItemWorkshopModal] = useState<boolean>(false);
+  const [showGlobalBackupModal, setShowGlobalBackupModal] = useState<boolean>(false);
+  const [backupCount, setBackupCount] = useState<number>(0);
+  const [currentBackupSummary, setCurrentBackupSummary] = useState<GlobalBackupSummary>({
+    mapsCount: 0,
+    tilesetsCount: 0,
+    scriptsCount: 0,
+    wildsCount: 0,
+    itemsCount: 0,
+    npcSpritesCount: 0,
+    pokemonSpritesCount: 0,
+    customFilesCount: 0,
+    changedConfigCount: 0,
+    changedItemConfigCount: 0,
+    hasAnyChanges: false,
+    mapNames: [],
+  });
   const [sourceIdeLaunch, setSourceIdeLaunch] = useState<{
     filePath?: string;
     searchQuery?: string;
@@ -302,26 +337,124 @@ export function App() {
         setSpeciesList(spList);
         setItemsCatalog(itList);
 
-        const cached = await loadWorkingRomFromCache();
+        const [cached, savedBackupCount, savedDelta] = await Promise.all([
+          loadWorkingRomFromCache(),
+          countBackupSnapshotsInDb().catch(() => 0),
+          loadWorkingDeltaSnapshotFromCache().catch(() => null),
+        ]);
         if (!mounted) return;
+        setBackupCount(savedBackupCount);
         if (cached) {
           try {
             const activeMf = cached.customManifest || mf;
             const activeScr = cached.customScripts || scrBundle;
             decompScriptsRef.current = activeScr;
-            setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...(activeMf.activeConfigFlags || {}) });
-            setItemConfigFlags({ ...DEFAULT_ITEM_CONFIG_FLAGS, ...(activeMf.activeItemConfigFlags || {}) });
-            const eng = new RhhRomEngine(cached.bytes, activeMf);
-            setManifest(eng.manifest);
-            const rawMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
-            const initialMap = attachDecompMetadataToMap(rawMap, activeScr[rawMap.name]);
-            setEngine(eng);
+
+            const cachedIsBuiltIn =
+              typeof cached.isBuiltInBase === 'boolean'
+                ? cached.isBuiltInBase
+                : !cached.sourceLabel || cached.sourceLabel.includes('RHH 内置原版');
+            isBuiltInBaseRef.current = cachedIsBuiltIn;
+            setIsBuiltInBaseRom(cachedIsBuiltIn);
+
+            const savedBase = await loadWorkingBaseRomFromCache();
+            if (savedBase && savedBase.byteLength >= 8 * 1024 * 1024) {
+              cleanWorkingBaseRomRef.current = new Uint8Array(savedBase);
+            } else if (cachedIsBuiltIn) {
+              const cleanBuiltIn = await loadCleanBaseRomFromCache();
+              if (cleanBuiltIn) {
+                cleanWorkingBaseRomRef.current = new Uint8Array(cleanBuiltIn);
+              } else if (!hasStudioAllocHeader(cached.bytes, activeMf.freeSpaceStart)) {
+                cleanWorkingBaseRomRef.current = new Uint8Array(cached.bytes);
+              } else {
+                cleanWorkingBaseRomRef.current = null;
+              }
+            } else if (!hasStudioAllocHeader(cached.bytes, activeMf.freeSpaceStart)) {
+              cleanWorkingBaseRomRef.current = new Uint8Array(cached.bytes);
+              void saveWorkingBaseRomToCache(cached.bytes);
+            } else {
+              // Legacy upgraded dirty external ROM: never taint working_base_rom_bytes with dirty bytes
+              cleanWorkingBaseRomRef.current = null;
+            }
+
+            // CRITICAL-1 fix: if a persisted workspace delta snapshot exists alongside a clean base ROM,
+            // replay it cleanly so page reloads preserve maps, scripts, sprites, items, flags & customFiles!
+            let eng: RhhRomEngine;
+            let initialMap: EditableMapState;
+            let restoredFromDelta = false;
+            if (savedDelta && cleanWorkingBaseRomRef.current) {
+              try {
+                const replayed = restoreGlobalBackupOntoBase({
+                  snapshot: savedDelta,
+                  baseRomBytes: cleanWorkingBaseRomRef.current,
+                  baseManifest: activeMf,
+                  decompScripts: activeScr,
+                  attachDecompMetadata: attachDecompMetadataToMap,
+                });
+                eng = replayed.engine;
+                setManifest(eng.manifest);
+                setConfigFlags(replayed.configFlags);
+                setItemConfigFlags(replayed.itemConfigFlags);
+                setCustomFiles(replayed.customFiles);
+                modifiedMapsRef.current = replayed.restoredMaps;
+                sessionTouchedMapKeysRef.current = replayed.touchedKeys;
+                dirtyMapKeysRef.current = new Set();
+
+                let picked: EditableMapState | null = null;
+                const keysToTry = [replayed.activeMapKey, '0:9'].filter(
+                  (k): k is string => Boolean(k)
+                );
+                for (const k of keysToTry) {
+                  const found = replayed.restoredMaps.get(k);
+                  if (found) {
+                    picked = found;
+                    break;
+                  }
+                  const [gStr, nStr] = k.split(':');
+                  const g = parseInt(gStr, 10);
+                  const n = parseInt(nStr, 10);
+                  if (!Number.isNaN(g) && !Number.isNaN(n)) {
+                    try {
+                      const raw = eng.readMap(g, n);
+                      picked = attachDecompMetadataToMap(raw, activeScr[raw.name]);
+                      replayed.restoredMaps.set(picked.key, picked);
+                      break;
+                    } catch {
+                      // Fallback to default map
+                    }
+                  }
+                }
+                if (!picked) {
+                  const raw = eng.readMap(0, 9);
+                  picked = attachDecompMetadataToMap(raw, activeScr[raw.name]);
+                  replayed.restoredMaps.set(picked.key, picked);
+                }
+                initialMap = picked;
+                restoredFromDelta = true;
+              } catch (deltaErr) {
+                console.warn('[Boot delta snapshot replay fallback]', deltaErr);
+              }
+            }
+
+            if (!restoredFromDelta) {
+              setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...(activeMf.activeConfigFlags || {}) });
+              setItemConfigFlags({
+                ...DEFAULT_ITEM_CONFIG_FLAGS,
+                ...(activeMf.activeItemConfigFlags || {}),
+              });
+              eng = new RhhRomEngine(cached.bytes, activeMf);
+              setManifest(eng.manifest);
+              const rawMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
+              initialMap = attachDecompMetadataToMap(rawMap, activeScr[rawMap.name]);
+              modifiedMapsRef.current.set(initialMap.key, initialMap);
+            }
+
+            setEngine(eng!);
             setRomSourceLabel(cached.sourceLabel);
-            modifiedMapsRef.current.set(initialMap.key, initialMap);
-            setActiveMap(initialMap);
-            setResizeW(initialMap.width);
-            setResizeH(initialMap.height);
-            syncHistoryUi(initialMap.key);
+            setActiveMap(initialMap!);
+            setResizeW(initialMap!.width);
+            setResizeH(initialMap!.height);
+            syncHistoryUi(initialMap!.key);
           } catch (cacheErr: any) {
             await clearWorkingRomOnly();
             if (mounted) {
@@ -353,13 +486,82 @@ export function App() {
     };
   }, [notify, syncHistoryUi]);
 
+  const buildCurrentBackupSnapshot = useCallback(
+    (name: string, kind: 'manual' | 'auto' | 'imported'): GlobalBackupSnapshot | null => {
+      if (!engine || !manifest) return null;
+      return createGlobalBackupSnapshot({
+        name,
+        kind,
+        engine,
+        manifest,
+        romSourceLabel: romSourceLabel || 'pokeemerald-rhh.gba',
+        activeMap,
+        modifiedMaps: modifiedMapsRef.current,
+        sessionTouchedMapKeys: sessionTouchedMapKeysRef.current,
+        configFlags,
+        itemConfigFlags,
+        customFiles,
+      });
+    },
+    [activeMap, configFlags, customFiles, engine, itemConfigFlags, manifest, romSourceLabel]
+  );
+
+  const createAutoProtectBackup = useCallback(
+    async (reasonLabel: string) => {
+      try {
+        const snap = buildCurrentBackupSnapshot(`[自动保护] ${reasonLabel}`, 'auto');
+        if (!snap || !snap.summary.hasAnyChanges) return;
+        await saveBackupSnapshotToDb(snap);
+        await pruneAutoBackupSnapshotsInDb(8);
+        const cnt = await countBackupSnapshotsInDb();
+        setBackupCount(cnt);
+      } catch {
+        // Auto-protect is best-effort and must never block the primary user action
+      }
+    },
+    [buildCurrentBackupSnapshot]
+  );
+
+  const autoProtectRef = useRef(createAutoProtectBackup);
+  useEffect(() => {
+    autoProtectRef.current = createAutoProtectBackup;
+  }, [createAutoProtectBackup]);
+
+  // Debounced persistence of lightweight workspace delta snapshot so browser reloads never lose tracking state
+  useEffect(() => {
+    if (!engine || !manifest) return;
+    const timer = window.setTimeout(() => {
+      try {
+        const snap = buildCurrentBackupSnapshot('__working_session__', 'auto');
+        if (!snap) return;
+        void saveWorkingDeltaSnapshotToCache(snap.summary.hasAnyChanges ? snap : null);
+      } catch {
+        // Best-effort session persistence
+      }
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [
+    activeMap,
+    buildCurrentBackupSnapshot,
+    configFlags,
+    customFiles,
+    engine,
+    historyUi.touchedCount,
+    historyUi.undoCount,
+    itemConfigFlags,
+    itemRevision,
+    manifest,
+    spriteRevision,
+  ]);
+
   const mountRomBuffer = useCallback(
     async (
       bytes: Uint8Array,
       label: string,
       persistCache = true,
       overrideManifest?: RhhManifest | null,
-      overrideScripts?: DecompScriptsBundle | null
+      overrideScripts?: DecompScriptsBundle | null,
+      isBuiltInBaseFlag = false
     ) => {
       const targetMf = overrideManifest || manifest || builtInManifestRef.current;
       if (!targetMf) return;
@@ -369,9 +571,16 @@ export function App() {
           : decompScriptsRef.current || builtInScriptsRef.current || {};
 
       // Validate engine & map parsing BEFORE mutating any state or overwriting IndexedDB cache!
-      const eng = new RhhRomEngine(bytes, targetMf);
+      const cleanBaseCopy = new Uint8Array(bytes);
+      const eng = new RhhRomEngine(new Uint8Array(bytes), targetMf);
       const rawStart = eng.readMap(0, 9); // LittlerootTown
       const startMap = attachDecompMetadataToMap(rawStart, targetScr[rawStart.name]);
+
+      // Best-effort automatic protection snapshot if replacing an active workspace with edits
+      await autoProtectRef.current(`切换底座(${label.slice(0, 36)})前`);
+      cleanWorkingBaseRomRef.current = cleanBaseCopy;
+      isBuiltInBaseRef.current = isBuiltInBaseFlag;
+      setIsBuiltInBaseRom(isBuiltInBaseFlag);
 
       setManifest(eng.manifest);
       setConfigFlags({
@@ -382,6 +591,7 @@ export function App() {
         ...DEFAULT_ITEM_CONFIG_FLAGS,
         ...(eng.manifest.activeItemConfigFlags || {}),
       });
+      setCustomFiles([]);
       decompScriptsRef.current = targetScr;
 
       modifiedMapsRef.current.clear();
@@ -389,8 +599,23 @@ export function App() {
       sessionTouchedMapKeysRef.current.clear();
       historyMapRef.current.clear();
       setEngine(eng);
+      setSpriteRevision((r) => r + 1);
       setItemRevision((r) => r + 1);
       setRomSourceLabel(label);
+      setCurrentBackupSummary({
+        mapsCount: 0,
+        tilesetsCount: 0,
+        scriptsCount: 0,
+        wildsCount: 0,
+        itemsCount: 0,
+        npcSpritesCount: 0,
+        pokemonSpritesCount: 0,
+        customFilesCount: 0,
+        changedConfigCount: 0,
+        changedItemConfigCount: 0,
+        hasAnyChanges: false,
+        mapNames: [],
+      });
 
       modifiedMapsRef.current.set(startMap.key, startMap);
       setActiveMap(startMap);
@@ -402,8 +627,10 @@ export function App() {
       syncHistoryUi(startMap.key);
 
       if (persistCache) {
-        const isBuiltInBase = overrideManifest === builtInManifestRef.current;
-        const manifestToPersist = isBuiltInBase
+        // Reuse KEY_CLEAN_BASE_ROM for the built-in base ROM to avoid duplicating 32MB in IndexedDB
+        await saveWorkingBaseRomToCache(isBuiltInBaseFlag ? null : cleanBaseCopy);
+        await saveWorkingDeltaSnapshotToCache(null);
+        const manifestToPersist = isBuiltInBaseFlag
           ? eng.autoRelocatedTables
             ? eng.manifest
             : null
@@ -418,7 +645,13 @@ export function App() {
             : overrideScripts !== undefined
               ? overrideScripts
               : undefined;
-        await saveWorkingRomToCache(eng.rom, label, manifestToPersist, scriptsToPersist);
+        await saveWorkingRomToCache(
+          eng.rom,
+          label,
+          manifestToPersist,
+          scriptsToPersist,
+          isBuiltInBaseFlag
+        );
       }
       if (eng.autoRelocatedTables && !overrideScripts) {
         notify(
@@ -438,30 +671,18 @@ export function App() {
       setBootError('');
       setIsDownloadingRom(true);
       setBootPct(5);
-      setBootPhase(forceRefetch ? '正在清空缓存并重新拉取原版底座...' : '正在准备内置 RHH 原版底座...');
-      if (forceRefetch) {
-        await clearAllRomCaches();
-      } else {
-        await clearWorkingRomOnly();
-      }
+      setBootPhase(forceRefetch ? '正在重新拉取纯净 RHH 原版底座...' : '正在准备内置 RHH 原版底座...');
       const romBytes = await getOrFetchCleanBaseRom((phase, pct) => {
         setBootPhase(phase);
         setBootPct(pct);
       }, forceRefetch);
-      setConfigFlags({
-        ...DEFAULT_CONFIG_FLAGS,
-        ...(baseMf.activeConfigFlags || {}),
-      });
-      setItemConfigFlags({
-        ...DEFAULT_ITEM_CONFIG_FLAGS,
-        ...(baseMf.activeItemConfigFlags || {}),
-      });
       await mountRomBuffer(
         romBytes,
         'pokeemerald-expansion (RHH 内置原版)',
         true,
         baseMf,
-        builtInScriptsRef.current
+        builtInScriptsRef.current,
+        true
       );
     } catch (err: any) {
       const msg = err?.message || String(err);
@@ -662,6 +883,7 @@ export function App() {
         showDecompSyncModal ||
         showAddNpcWizard ||
         showItemWorkshopModal ||
+        showGlobalBackupModal ||
         sourceIdeLaunch !== null ||
         artStudioLaunch !== null ||
         scriptEditorNpcIdx !== undefined ||
@@ -692,12 +914,218 @@ export function App() {
     showDecompSyncModal,
     showAddNpcWizard,
     showItemWorkshopModal,
+    showGlobalBackupModal,
     sourceIdeLaunch,
     artStudioLaunch,
     scriptEditorNpcIdx,
     emulatorRomBytes,
     isDownloadingRom,
   ]);
+
+  const handleCreateManualBackup = useCallback(
+    async (name: string): Promise<GlobalBackupSnapshot> => {
+      const snap = buildCurrentBackupSnapshot(name, 'manual');
+      if (!snap) throw new Error('引擎尚未就绪，请稍后再保存备份');
+      await saveBackupSnapshotToDb(snap);
+      const cnt = await countBackupSnapshotsInDb();
+      setBackupCount(cnt);
+      return snap;
+    },
+    [buildCurrentBackupSnapshot]
+  );
+
+  const handleRestoreLocalBackup = useCallback(
+    async (snapshot: GlobalBackupSnapshot) => {
+      if (!engine || !manifest) throw new Error('引擎尚未就绪，无法恢复备份');
+
+      // 1. Auto-save current workspace before restoring so the restore itself is 100% reversible
+      await createAutoProtectBackup(`恢复「${snapshot.name.slice(0, 24)}」前`);
+
+      // 2. Resolve clean unedited base ROM bytes for zero-residue restore (never silently use dirty ROM!)
+      let baseBytes = cleanWorkingBaseRomRef.current;
+      if (!baseBytes) {
+        if (isBuiltInBaseRef.current) {
+          baseBytes =
+            (await loadCleanBaseRomFromCache()) ||
+            (await loadWorkingBaseRomFromCache()) ||
+            (await getOrFetchCleanBaseRom(() => undefined, false).catch(() => null));
+        } else {
+          baseBytes = await loadWorkingBaseRomFromCache();
+        }
+      }
+      if (!baseBytes) {
+        const romIsDirty = hasStudioAllocHeader(engine.rom, manifest.freeSpaceStart);
+        if (romIsDirty) {
+          const proceedAnyway = window.confirm(
+            '⚠️ 检测到当前外部 ROM 是老版本缓存，缺少纯净初始底座副本。\n\n若继续恢复，该备份之前写入 ROM 的旧二进制修改可能会有残留。建议先通过「读取ROM」或「源码合体 → 载入成品」重新载入一次底座，再来读取备份！\n\n确定仍要直接覆盖恢复吗？'
+          );
+          if (!proceedAnyway) {
+            throw new Error('已取消恢复：请先重新载入一次纯净底座后再读取备份以保证零残留。');
+          }
+        }
+        baseBytes = new Uint8Array(engine.rom);
+      } else {
+        cleanWorkingBaseRomRef.current = new Uint8Array(baseBytes);
+      }
+
+      // 3. Replay snapshot cleanly onto fresh RhhRomEngine
+      const restored = restoreGlobalBackupOntoBase({
+        snapshot,
+        baseRomBytes: baseBytes,
+        baseManifest: manifest,
+        decompScripts: decompScriptsRef.current,
+        attachDecompMetadata: attachDecompMetadataToMap,
+      });
+      if (snapshot.payload.maps.length > 0 && restored.restoredMaps.size === 0) {
+        throw new Error(
+          `该备份中的 ${snapshot.payload.maps.length} 张地图全部恢复失败，已中止恢复以保护当前工作台：${restored.warnings.slice(0, 2).join('；')}`
+        );
+      }
+
+      // 4. Pick active map (prefer snapshot's activeMapKey, fallback to current map or LittlerootTown 0:9)
+      let nextActiveMap: EditableMapState | null = null;
+      const tryKeys = [
+        restored.activeMapKey,
+        activeMap?.key ?? null,
+        '0:9',
+      ].filter((k): k is string => Boolean(k));
+      for (const k of tryKeys) {
+        const existing = restored.restoredMaps.get(k);
+        if (existing) {
+          nextActiveMap = existing;
+          break;
+        }
+        const [gStr, nStr] = k.split(':');
+        const g = parseInt(gStr, 10);
+        const n = parseInt(nStr, 10);
+        if (!Number.isNaN(g) && !Number.isNaN(n)) {
+          try {
+            const raw = restored.engine.readMap(g, n);
+            nextActiveMap = attachDecompMetadataToMap(raw, decompScriptsRef.current?.[raw.name]);
+            restored.restoredMaps.set(nextActiveMap.key, nextActiveMap);
+            break;
+          } catch {
+            // Try next fallback key
+          }
+        }
+      }
+      if (!nextActiveMap) {
+        const raw = restored.engine.readMap(0, 9);
+        nextActiveMap = attachDecompMetadataToMap(raw, decompScriptsRef.current?.[raw.name]);
+        restored.restoredMaps.set(nextActiveMap.key, nextActiveMap);
+      }
+
+      // 5. Commit restored state atomically into React + refs + IndexedDB working ROM
+      modifiedMapsRef.current = restored.restoredMaps;
+      sessionTouchedMapKeysRef.current = restored.touchedKeys;
+      dirtyMapKeysRef.current = new Set();
+      historyMapRef.current.clear();
+
+      setEngine(restored.engine);
+      setManifest(restored.engine.manifest);
+      setConfigFlags(restored.configFlags);
+      setItemConfigFlags(restored.itemConfigFlags);
+      setCustomFiles(restored.customFiles);
+      setActiveMap(nextActiveMap);
+      setResizeW(nextActiveMap.width);
+      setResizeH(nextActiveMap.height);
+      setSelectedEvent(null);
+      setStamp({ width: 1, height: 1, metatileIds: [1] });
+      setPalSelRect({ x0: 1, y0: 0, x1: 1, y1: 0 });
+      setSpriteRevision((r) => r + 1);
+      setItemRevision((r) => r + 1);
+      syncHistoryUi(nextActiveMap.key);
+
+      const restoredSessionSnap = createGlobalBackupSnapshot({
+        name: '__working_session__',
+        kind: 'auto',
+        engine: restored.engine,
+        manifest: restored.engine.manifest,
+        romSourceLabel: romSourceLabel || 'pokeemerald-rhh.gba',
+        activeMap: nextActiveMap,
+        modifiedMaps: restored.restoredMaps,
+        sessionTouchedMapKeys: restored.touchedKeys,
+        configFlags: restored.configFlags,
+        itemConfigFlags: restored.itemConfigFlags,
+        customFiles: restored.customFiles,
+      });
+      setCurrentBackupSummary(restoredSessionSnap.summary);
+
+      await Promise.all([
+        saveWorkingRomToCache(restored.engine.rom, romSourceLabel || 'pokeemerald-rhh.gba'),
+        saveWorkingDeltaSnapshotToCache(
+          restoredSessionSnap.summary.hasAnyChanges ? restoredSessionSnap : null
+        ),
+      ]);
+
+      if (restored.warnings.length > 0) {
+        console.warn('[GlobalBackup restore warnings]', restored.warnings);
+      }
+      const warnPreview =
+        restored.warnings.length > 0
+          ? ` ⚠️ 兼容提示(${restored.warnings.length})：${restored.warnings.slice(0, 2).join('；')}`
+          : '';
+      notify(
+        `✅ 已恢复全局备份「${snapshot.name}」：${restored.touchedKeys.size} 张地图 / ${restored.engine.editedItems.size} 个道具 / ${restored.engine.editedNpcSprites.size + restored.engine.editedPokemonSprites.size} 套贴图，已热写回 32MB ROM！${warnPreview}`
+      );
+    },
+    [activeMap?.key, createAutoProtectBackup, engine, manifest, notify, romSourceLabel, syncHistoryUi]
+  );
+
+  // Compute live workspace change summary right when opening GlobalBackupModal (avoids reading refs in render)
+  const openGlobalBackupModal = useCallback(() => {
+    if (!engine || !manifest) return;
+    const mapNames: string[] = [];
+    const tiles = new Set<string>();
+    let scriptsCount = 0;
+    let wildsCount = 0;
+    for (const k of sessionTouchedMapKeysRef.current) {
+      const m = modifiedMapsRef.current.get(k);
+      if (!m) continue;
+      mapNames.push(m.name);
+      if (m.secondaryTilesetDirty || m.secondaryTileset.isCustomAllocated) {
+        tiles.add(m.secondaryTileset.name);
+      }
+      if (m.scriptsDirty) scriptsCount++;
+      if (m.wildEncountersDirty) wildsCount++;
+    }
+    const baseCfg = { ...DEFAULT_CONFIG_FLAGS, ...(manifest.activeConfigFlags || {}) };
+    let changedConfigCount = 0;
+    for (const key of Object.keys(DEFAULT_CONFIG_FLAGS) as (keyof StudioConfigFlags)[]) {
+      if (configFlags[key] !== baseCfg[key]) changedConfigCount++;
+    }
+    const baseItemCfg = { ...DEFAULT_ITEM_CONFIG_FLAGS, ...(manifest.activeItemConfigFlags || {}) };
+    let changedItemConfigCount = 0;
+    for (const key of Object.keys(DEFAULT_ITEM_CONFIG_FLAGS) as (keyof StudioItemConfigFlags)[]) {
+      if (itemConfigFlags[key] !== baseItemCfg[key]) changedItemConfigCount++;
+    }
+    const itemsCount = engine.editedItems.size;
+    const npcSpritesCount = engine.editedNpcSprites.size;
+    const pokemonSpritesCount = engine.editedPokemonSprites.size;
+    const customFilesCount = customFiles.length;
+    setCurrentBackupSummary({
+      mapsCount: mapNames.length,
+      tilesetsCount: tiles.size,
+      scriptsCount,
+      wildsCount,
+      itemsCount,
+      npcSpritesCount,
+      pokemonSpritesCount,
+      customFilesCount,
+      changedConfigCount,
+      changedItemConfigCount,
+      hasAnyChanges:
+        mapNames.length > 0 ||
+        itemsCount > 0 ||
+        npcSpritesCount > 0 ||
+        pokemonSpritesCount > 0 ||
+        customFilesCount > 0 ||
+        changedConfigCount > 0 ||
+        changedItemConfigCount > 0,
+      mapNames,
+    });
+    setShowGlobalBackupModal(true);
+  }, [configFlags, customFiles.length, engine, itemConfigFlags, manifest]);
 
   // Unified helper so every entry point computes live summary counts before opening DecompSyncModal
   const openDecompSyncModal = useCallback(() => {
@@ -1652,7 +2080,7 @@ export function App() {
   }
 
   const selectedMetatileId = stamp.metatileIds[0] ?? 0;
-  const isExternalRom = Boolean(romSourceLabel && !romSourceLabel.includes('RHH 内置原版'));
+  const isExternalRom = Boolean(romSourceLabel && !isBuiltInBaseRom);
 
   return (
     <div className="app-shell">
@@ -1729,6 +2157,21 @@ export function App() {
             title="自由源码工坊：直连私有仓库浏览、搜索、手机分段编辑任意 C / H / 脚本源码并打包原子提交"
           >
             <Code2 size={14} /> 源码工坊
+          </button>
+
+          {/* Global Backup & Cloud Time Machine */}
+          <button
+            className="btn btn-sm"
+            id="btn-open-global-backup"
+            onClick={openGlobalBackupModal}
+            title="全局备份与时光机：一键保存当前所有改版进度、导出/导入备份文件，改错了随时读回，还支持云端仓库一键全仓回滚！"
+            style={{
+              borderColor: 'hsla(156, 68%, 48%, 0.45)',
+              color: 'var(--accent-jade-bright)',
+            }}
+          >
+            <ShieldCheck size={14} /> 全局备份
+            {backupCount > 0 ? ` (${backupCount})` : ''}
           </button>
 
           {/* Import Other Map Tiles */}
@@ -2917,6 +3360,28 @@ export function App() {
         />
       )}
 
+      {showGlobalBackupModal && (
+        <GlobalBackupModal
+          romSourceLabel={romSourceLabel}
+          activeMapLabel={activeMap.label}
+          currentSummary={currentBackupSummary}
+          onCreateManualBackup={handleCreateManualBackup}
+          onBuildCurrentExportSnapshot={(name) => {
+            const snap = buildCurrentBackupSnapshot(name, 'manual');
+            if (!snap) throw new Error('引擎尚未就绪，无法打包导出');
+            return snap;
+          }}
+          onRestoreLocalBackup={handleRestoreLocalBackup}
+          onHotLoadCompiledBuild={async ({ romBytes, manifest: newMf, decompScripts, label }) => {
+            await mountRomBuffer(romBytes, label, true, newMf, decompScripts);
+          }}
+          onBackupsChanged={setBackupCount}
+          onOpenDecompSync={openDecompSyncModal}
+          onNotify={notify}
+          onClose={() => setShowGlobalBackupModal(false)}
+        />
+      )}
+
       {sourceIdeLaunch && (
         <SourceCodeIdeModal
           initialFilePath={sourceIdeLaunch.filePath}
@@ -2935,6 +3400,9 @@ export function App() {
           onChangeCustomFiles={setCustomFiles}
           summary={decompSummary}
           onOpenSourceIde={() => setSourceIdeLaunch({})}
+          onBeforePushToCloud={async () => {
+            await createAutoProtectBackup('推送源码合体云编译前');
+          }}
           buildPatch={() => {
             const touched: EditableMapState[] = [];
             for (const key of sessionTouchedMapKeysRef.current) {

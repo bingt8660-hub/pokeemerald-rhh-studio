@@ -46,6 +46,18 @@ export function offsetToPtr(offset: number): number {
   return (ROM_BASE + offset) >>> 0;
 }
 
+/**
+ * Checks whether a ROM buffer has already been written/initialized by RHH Studio
+ * (indicated by the 'RHHS' allocator magic 0x53484852 at `freeSpaceStart`).
+ */
+export function hasStudioAllocHeader(rom: Uint8Array, freeSpaceStart: number): boolean {
+  if (!rom || freeSpaceStart < 0 || freeSpaceStart + 4 > rom.byteLength) {
+    return false;
+  }
+  const dv = new DataView(rom.buffer, rom.byteOffset, rom.byteLength);
+  return dv.getUint32(freeSpaceStart, true) === STUDIO_ALLOC_MAGIC;
+}
+
 export function bgr555ToRgb(c: number): RgbColor {
   const r5 = c & 0x1f;
   const g5 = (c >>> 5) & 0x1f;
@@ -1052,18 +1064,40 @@ export class RhhRomEngine {
   }
 
   public readMap(group: number, num: number): EditableMapState {
-    const grpPtr = this.dv.getUint32(this.gMapGroupsOffset + group * 4, true);
+    if (!Number.isInteger(group) || !Number.isInteger(num) || group < 0 || num < 0) {
+      throw new Error(`非法地图索引 (${group}, ${num})：地图组和地图编号必须为非负整数`);
+    }
+    const manifestGroup = this.manifest.groups.find((g) => g.index === group);
+    if (!manifestGroup) {
+      throw new Error(`地图组索引越界 (${group})：当前 ROM 清单中不存在该地图组`);
+    }
+    const manifestMap = manifestGroup.maps.find((m) => m.num === num);
+    if (!manifestMap) {
+      throw new Error(
+        `地图编号越界 (${group}, ${num})：地图组「${manifestGroup.label || manifestGroup.name}」中不存在该地图`
+      );
+    }
+
+    const grpPtrOff = this.gMapGroupsOffset + group * 4;
+    if (grpPtrOff < 0 || grpPtrOff + 4 > this.rom.length) {
+      throw new Error(`地图组 (${group}) 指针表偏移越界`);
+    }
+    const grpPtr = this.dv.getUint32(grpPtrOff, true);
     const grpOff = ptrToOffset(grpPtr, this.rom.length);
-    if (grpOff < 0) throw new Error(`Map group ${group} is NULL`);
+    if (grpOff < 0 || grpOff + num * 4 + 4 > this.rom.length) {
+      throw new Error(`地图组 (${group}) 在 ROM 中无效或为空指针`);
+    }
 
     const headerPtr = this.dv.getUint32(grpOff + num * 4, true);
     const headerOff = ptrToOffset(headerPtr, this.rom.length);
-    if (headerOff < 0) throw new Error(`Map (${group}, ${num}) header is NULL`);
-
-    const manifestGroup = this.manifest.groups.find((g) => g.index === group);
-    const manifestMap = manifestGroup?.maps.find((m) => m.num === num);
+    if (headerOff < 0 || headerOff + 28 > this.rom.length) {
+      throw new Error(`地图 (${group}, ${num}) 头部指针在 ROM 中无效或为空`);
+    }
 
     const layoutOff = ptrToOffset(this.dv.getUint32(headerOff, true), this.rom.length);
+    if (layoutOff < 0 || layoutOff + 28 > this.rom.length) {
+      throw new Error(`地图 (${group}, ${num}) 的 MapLayout 指针无效`);
+    }
     const eventsOff = ptrToOffset(this.dv.getUint32(headerOff + 4, true), this.rom.length);
     const mapScriptsPtr = this.dv.getUint32(headerOff + 8, true);
     const connsOff = ptrToOffset(this.dv.getUint32(headerOff + 12, true), this.rom.length);
@@ -1409,13 +1443,60 @@ export class RhhRomEngine {
   }
 
   /**
+   * Checks whether any map other than (selfGroup, selfNum) currently has its MapHeader+0
+   * pointing to `targetLayoutOff` in ROM.
+   */
+  private isLayoutSharedWithOtherMap(
+    targetLayoutOff: number,
+    selfGroup: number,
+    selfNum: number
+  ): boolean {
+    if (targetLayoutOff < 0) return false;
+    for (const grp of this.manifest.groups) {
+      const grpPtrOff = this.gMapGroupsOffset + grp.index * 4;
+      if (grpPtrOff < 0 || grpPtrOff + 4 > this.rom.length) continue;
+      const grpOff = ptrToOffset(this.dv.getUint32(grpPtrOff, true), this.rom.length);
+      if (grpOff < 0) continue;
+      for (const mp of grp.maps) {
+        if (grp.index === selfGroup && mp.num === selfNum) continue;
+        const mapPtrOff = grpOff + mp.num * 4;
+        if (mapPtrOff < 0 || mapPtrOff + 4 > this.rom.length) continue;
+        const otherHeaderOff = ptrToOffset(this.dv.getUint32(mapPtrOff, true), this.rom.length);
+        if (otherHeaderOff < 0 || otherHeaderOff + 4 > this.rom.length) continue;
+        const otherLayoutOff = ptrToOffset(this.dv.getUint32(otherHeaderOff, true), this.rom.length);
+        if (otherLayoutOff === targetLayoutOff) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
    * Commits an EditableMapState directly into the 32MB GBA ROM binary (`this.rom`),
    * repointing blockdata, border, custom secondary tilesets, events, and wild encounters into Studio Free Space
    * (and reusing Studio-allocated blocks in-place on subsequent saves of the same map!).
    */
   public writeMapToRom(map: EditableMapState): void {
     const headerOff = map.headerOffset;
-    const layoutOff = map.layoutOffset;
+    const liveLayoutOff = ptrToOffset(this.dv.getUint32(headerOff, true), this.rom.length);
+    let layoutOff = liveLayoutOff >= 0 ? liveLayoutOff : map.layoutOffset;
+
+    // 0. Copy-on-write shared vanilla MapLayout (31 shared indoor groups such as PokemonCenter/Mart/Houses)
+    //    so modifying one map never mutates sibling maps' layout, blockdata, border, or tileset!
+    let forkedSharedLayout = false;
+    if (
+      layoutOff >= 0 &&
+      layoutOff < this.allocHeaderOffset &&
+      this.isLayoutSharedWithOtherMap(layoutOff, map.group, map.num)
+    ) {
+      const newLayoutOff = this.allocBytes(28);
+      this.rom.set(this.rom.subarray(layoutOff, layoutOff + 28), newLayoutOff);
+      this.dv.setUint32(headerOff, offsetToPtr(newLayoutOff), true);
+      layoutOff = newLayoutOff;
+      forkedSharedLayout = true;
+    }
+    map.layoutOffset = layoutOff;
 
     // 1. Write MapHeader scalar fields
     this.dv.setUint16(headerOff + 16, map.music & 0xffff, true);
@@ -1443,9 +1524,17 @@ export class RhhRomEngine {
     const neededMapBytes = map.blockdata.length * 2;
 
     let targetMapOff: number;
-    if (oldMapOff >= this.allocHeaderOffset && oldWidth * oldHeight * 2 >= neededMapBytes) {
+    if (
+      !forkedSharedLayout &&
+      oldMapOff >= this.allocHeaderOffset &&
+      oldWidth * oldHeight * 2 >= neededMapBytes
+    ) {
       targetMapOff = oldMapOff;
-    } else if (oldWidth * oldHeight === map.blockdata.length && oldMapOff >= 0) {
+    } else if (
+      !forkedSharedLayout &&
+      oldWidth * oldHeight === map.blockdata.length &&
+      oldMapOff >= 0
+    ) {
       targetMapOff = oldMapOff;
     } else {
       targetMapOff = this.allocBytes(neededMapBytes);
@@ -1459,7 +1548,17 @@ export class RhhRomEngine {
     const oldBh = this.dv.getUint8(layoutOff + 26) || 2;
     const oldBorderOff = ptrToOffset(this.dv.getUint32(layoutOff + 8, true), this.rom.length);
     let targetBorderOff: number;
-    if (oldBw * oldBh === map.border.length && oldBorderOff >= 0) {
+    if (
+      !forkedSharedLayout &&
+      oldBorderOff >= this.allocHeaderOffset &&
+      oldBw * oldBh >= map.border.length
+    ) {
+      targetBorderOff = oldBorderOff;
+    } else if (
+      !forkedSharedLayout &&
+      oldBw * oldBh === map.border.length &&
+      oldBorderOff >= 0
+    ) {
       targetBorderOff = oldBorderOff;
     } else {
       targetBorderOff = this.allocBytes(map.border.length * 2);

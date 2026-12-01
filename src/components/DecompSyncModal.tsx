@@ -57,6 +57,7 @@ interface DecompSyncModalProps {
     changedConfigCount: number;
   };
   onOpenSourceIde?: () => void;
+  onBeforePushToCloud?: () => Promise<void>;
   buildPatch: () => StudioDecompPatch;
   onHotLoadCompiledBuild: (payload: {
     romBytes: Uint8Array;
@@ -126,6 +127,7 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
   onChangeCustomFiles,
   summary,
   onOpenSourceIde,
+  onBeforePushToCloud,
   buildPatch,
   onHotLoadCompiledBuild,
   onTokenConfiguredChange,
@@ -147,15 +149,38 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
   const [newFilePath, setNewFilePath] = useState<string>('src/custom_systems/chain_system_notes.h');
   const [activeCustomIdx, setActiveCustomIdx] = useState<number>(0);
 
+  const mountedRef = useRef<boolean>(false);
+  const busyRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const guardedClose = () => {
+    if (busyRef.current || busyMsg) {
+      onNotify('正在同步或载入云端数据，请稍等几秒完成再关闭哦～');
+      return;
+    }
+    onClose();
+  };
+
   const runVerifyAndLoadRuns = async (cfgToCheck: GitHubSyncConfig, silent = false) => {
     if (!cfgToCheck.token.trim()) {
       setConnectedRepo(null);
       return;
     }
+    if (!silent) {
+      if (busyRef.current) return;
+      busyRef.current = true;
+    }
     try {
       setErrMsg('');
       if (!silent) setBusyMsg('正在验证私有反编译仓库连接...');
       const info = await verifyGitHubRepoAccess(cfgToCheck);
+      if (!mountedRef.current) return;
       setConnectedRepo(info);
       setShowTokenForm(false);
       setShowTokenGuide(false);
@@ -164,14 +189,19 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
         onNotify(`已永久记住并连接：${info.fullName} (${info.isPrivate ? '私有仓库' : '公开仓库'})！下次打开直接可用~`);
       }
       const list = await fetchLatestBuildRuns(cfgToCheck);
+      if (!mountedRef.current) return;
       setRuns(list);
     } catch (err: any) {
+      if (!mountedRef.current) return;
       setConnectedRepo(null);
       if (!silent) {
         setErrMsg(err?.message || String(err));
       }
     } finally {
-      if (!silent) setBusyMsg('');
+      if (!silent) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusyMsg('');
+      }
     }
   };
 
@@ -194,9 +224,10 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
     try {
       setErrMsg('');
       const list = await fetchLatestBuildRuns(ghCfg);
+      if (!mountedRef.current) return;
       setRuns(list);
     } catch (err: any) {
-      setErrMsg(err?.message || String(err));
+      if (mountedRef.current) setErrMsg(err?.message || String(err));
     }
   };
 
@@ -234,27 +265,43 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
   };
 
   const handlePushAndTriggerCloudBuild = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     try {
       setErrMsg('');
+      if (onBeforePushToCloud) {
+        setBusyMsg('正在自动留存本地保护备份以防改错...');
+        await onBeforePushToCloud().catch(() => undefined);
+        if (!mountedRef.current) return;
+      }
       setBusyMsg('正在打包地图 + 图块 + 脚本 + 野生精灵 + 配置开关为统一反编译补丁...');
       const patch = buildPatch();
       setBusyMsg(`正在推送到 ${ghCfg.owner}/${ghCfg.repo} 并触发 ARM GCC 云端合体编译...`);
       const { commitSha } = await pushStudioPatchToGitHub(ghCfg, patch, commitMsg);
+      if (!mountedRef.current) return;
       onNotify(`已推送补丁 (${commitSha.slice(0, 7)})，GitHub Actions 合体编译已自动启动！`);
       setBusyMsg('等待 GitHub Actions 创建编译任务...');
       await new Promise((r) => setTimeout(r, 2500));
+      if (!mountedRef.current) return;
       await refreshRuns();
     } catch (err: any) {
-      setErrMsg(err?.message || String(err));
+      if (mountedRef.current) setErrMsg(err?.message || String(err));
     } finally {
-      setBusyMsg('');
+      busyRef.current = false;
+      if (mountedRef.current) setBusyMsg('');
     }
   };
 
   const handleLoadRunIntoStudio = async (run: WorkflowRunStatus, alsoDownloadGba: boolean) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     try {
       setErrMsg('');
-      const result = await downloadCompiledRunArtifact(ghCfg, run.id, (m) => setBusyMsg(m));
+      setBusyMsg(`正在下载并解压 ${run.headSha.slice(0, 7)} 的云端编译产物...`);
+      const result = await downloadCompiledRunArtifact(ghCfg, run.id, (m) => {
+        if (mountedRef.current) setBusyMsg(m);
+      });
+      if (!mountedRef.current) return;
       if (alsoDownloadGba) {
         const copy = new Uint8Array(result.romBytes.byteLength);
         copy.set(result.romBytes);
@@ -275,12 +322,13 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
           decompScripts: result.decompScripts,
           label: `云编译合体成品 (${run.headSha.slice(0, 7)})`,
         });
-        onClose();
+        if (mountedRef.current) onClose();
       }
     } catch (err: any) {
-      setErrMsg(err?.message || String(err));
+      if (mountedRef.current) setErrMsg(err?.message || String(err));
     } finally {
-      setBusyMsg('');
+      busyRef.current = false;
+      if (mountedRef.current) setBusyMsg('');
     }
   };
 
@@ -289,12 +337,17 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
   const handleImportLocalBuildZip = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!file || busyRef.current) return;
+    busyRef.current = true;
     try {
       setErrMsg('');
       setBusyMsg(`正在读取本地编译产物 ${file.name}...`);
       const buf = await file.arrayBuffer();
-      const result = await parseCompiledBuildZip(buf, (m) => setBusyMsg(m));
+      if (!mountedRef.current) return;
+      const result = await parseCompiledBuildZip(buf, (m) => {
+        if (mountedRef.current) setBusyMsg(m);
+      });
+      if (!mountedRef.current) return;
       setBusyMsg('正在将全新合体编译 ROM 与新符号表热加载到网页工作台...');
       await onHotLoadCompiledBuild({
         romBytes: result.romBytes,
@@ -302,18 +355,24 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
         decompScripts: result.decompScripts,
         label: `合体编译成品 (${file.name})`,
       });
-      onClose();
+      if (mountedRef.current) onClose();
     } catch (err: any) {
-      setErrMsg(err?.message || String(err));
+      if (mountedRef.current) setErrMsg(err?.message || String(err));
     } finally {
-      setBusyMsg('');
+      busyRef.current = false;
+      if (mountedRef.current) setBusyMsg('');
     }
   };
 
   const handleExportOfflineZip = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     try {
+      setErrMsg('');
+      setBusyMsg('正在打包离线反编译合体补丁包 (.zip)...');
       const patch = buildPatch();
       const blob = await exportStudioPatchZip(patch);
+      if (!mountedRef.current) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -322,12 +381,15 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
       setTimeout(() => URL.revokeObjectURL(url), 1500);
       onNotify('已导出完整反编译工程合体补丁包 (my-rhh-studio-patch.zip)！');
     } catch (err: any) {
-      setErrMsg(err?.message || String(err));
+      if (mountedRef.current) setErrMsg(err?.message || String(err));
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setBusyMsg('');
     }
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay" onClick={guardedClose}>
       <div
         className="modal-window"
         style={{ width: 'min(860px, 100%)', maxHeight: '92vh' }}
@@ -338,7 +400,7 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
             <GitBranch size={16} color="var(--accent-jade-bright)" />
             反编译合体工程中心 · 地图 + 图块 + 脚本 + 野生精灵 + C系统 一体化编译
           </span>
-          <button className="btn btn-sm btn-icon" onClick={onClose} aria-label="关闭">
+          <button className="btn btn-sm btn-icon" onClick={guardedClose} aria-label="关闭">
             <X size={15} />
           </button>
         </div>
@@ -612,7 +674,11 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
                   </button>
                 </div>
 
-                <button className="btn btn-sm btn-amber" onClick={() => void handleExportOfflineZip()}>
+                <button
+                  className="btn btn-sm btn-amber"
+                  disabled={Boolean(busyMsg)}
+                  onClick={() => void handleExportOfflineZip()}
+                >
                   <Package size={13} /> 暂不填令牌？直接导出离线合体补丁包 (.zip)
                 </button>
               </div>
@@ -749,7 +815,9 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
                   <button
                     type="button"
                     className="btn btn-sm btn-primary"
+                    disabled={Boolean(busyMsg)}
                     onClick={() => {
+                      if (busyRef.current || busyMsg) return;
                       onClose();
                       onOpenSourceIde();
                     }}
@@ -819,7 +887,11 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
               )}
 
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                <button className="btn btn-amber" onClick={() => void handleExportOfflineZip()}>
+                <button
+                  className="btn btn-amber"
+                  disabled={Boolean(busyMsg)}
+                  onClick={() => void handleExportOfflineZip()}
+                >
                   <Package size={14} /> 导出整套反编译合体补丁包 (.zip)
                 </button>
               </div>

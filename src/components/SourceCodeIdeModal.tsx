@@ -108,6 +108,11 @@ const NEW_FILE_TEMPLATES: { id: string; label: string; defaultPath: string; cont
 // Session-level file tree cache so reopening Source Code IDE is instant!
 const repoTreeCache = new Map<string, RepoCodeFileEntry[]>();
 
+// oxlint-disable-next-line react/only-export-components
+export function clearRepoTreeCache(): void {
+  repoTreeCache.clear();
+}
+
 const CHUNK_AUTO_THRESHOLD = 600;
 
 export const SourceCodeIdeModal: React.FC<SourceCodeIdeModalProps> = ({

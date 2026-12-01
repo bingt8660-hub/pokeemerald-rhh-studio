@@ -436,6 +436,14 @@ function encodeGitHubRepoPath(filePath: string): string {
     .join('/');
 }
 
+function encodeGitRefPath(refPath: string): string {
+  return refPath
+    .trim()
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
 export function sanitizeRepoFilePath(filePath: string): string {
   const clean = filePath.replace(/^\/+/, '').replace(/\/+/g, '/').trim();
   if (!clean || clean.includes('..') || clean.includes('\\') || clean.endsWith('/')) {
@@ -574,7 +582,8 @@ export async function commitMultipleRepoFiles(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const bust = `_t=${Date.now()}`;
-    const refUrl = `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/ref/heads/${encodeURIComponent(cfg.branch)}`;
+    const encodedBranch = encodeGitRefPath(cfg.branch);
+    const refUrl = `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/ref/heads/${encodedBranch}`;
     const refResp = await fetch(`${refUrl}?${bust}`, {
       headers: ghHeaders(cfg.token),
       cache: 'no-store',
@@ -674,7 +683,7 @@ export async function commitMultipleRepoFiles(
     const newCommitSha = String(newCommitData.sha);
 
     const patchRefResp = await fetch(
-      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/refs/heads/${encodeURIComponent(cfg.branch)}`,
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/refs/heads/${encodedBranch}`,
       {
         method: 'PATCH',
         headers: { ...ghHeaders(cfg.token), 'Content-Type': 'application/json' },
@@ -696,3 +705,629 @@ export async function commitMultipleRepoFiles(
   throw new Error('多文件原子提交发生并发冲突，请稍后重试');
 }
 
+// ==================== CLOUD GLOBAL BACKUP & TIME MACHINE API ====================
+
+export interface CloudBackupTagEntry {
+  tagName: string;
+  shortLabel: string;
+  commitSha: string;
+  message: string;
+  createdAt: string;
+  buildRun?: WorkflowRunStatus;
+  commitUrl?: string;
+}
+
+export interface CloudRepoCommitSnapshot {
+  sha: string;
+  shortSha: string;
+  message: string;
+  author: string;
+  date: string;
+  htmlUrl: string;
+  backupTags: CloudBackupTagEntry[];
+  buildRun?: WorkflowRunStatus;
+}
+
+const STANDARD_BACKUP_TAG_TS_RE = /^refs\/tags\/backup\/(\d{8}-\d{6})/;
+
+function extractTagShortLabel(tagName: string, message: string): string {
+  const firstLine = message
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (firstLine) return firstLine;
+  const stripped = tagName.replace(/^backup\//, '').trim();
+  return stripped || tagName;
+}
+
+function buildBackupTagSlug(label: string): string {
+  const asciiSlug = label
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+    .replace(/-+$/g, '');
+  return asciiSlug || 'snap';
+}
+
+function formatBackupTagTimestamp(date: Date): string {
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}-${pad2(date.getHours())}${pad2(date.getMinutes())}${pad2(date.getSeconds())}`;
+}
+
+function randomBase36Suffix(len = 4): string {
+  let out = '';
+  while (out.length < len) {
+    out += Math.floor(Math.random() * 36).toString(36);
+  }
+  return out.slice(0, len);
+}
+
+/**
+ * Fetches recent repository commits, `backup/*` cloud backup tags (annotated + lightweight),
+ * and recent `build-rhh-rom.yml` workflow runs in parallel, correlating tags and the latest
+ * build status onto both tags and commit snapshots for the Cloud Time Machine timeline.
+ */
+export async function fetchRepoGlobalSnapshots(
+  cfg: GitHubSyncConfig,
+  limit = 20
+): Promise<{
+  commits: CloudRepoCommitSnapshot[];
+  tags: CloudBackupTagEntry[];
+  totalTagsCount: number;
+  warnings: string[];
+}> {
+  if (!cfg.token.trim()) return { commits: [], tags: [], totalTagsCount: 0, warnings: [] };
+
+  const bust = `_t=${Date.now()}`;
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit || 20)));
+  const headers = ghHeaders(cfg.token);
+  const warnings: string[] = [];
+
+  const [commitsResp, refsResp, runsResp] = await Promise.all([
+    fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/commits?sha=${encodeURIComponent(cfg.branch)}&per_page=${safeLimit}&${bust}`,
+      { headers, cache: 'no-store' }
+    ),
+    fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/matching-refs/tags/backup/?${bust}`,
+      { headers, cache: 'no-store' }
+    ).catch(() => null),
+    fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/actions/workflows/build-rhh-rom.yml/runs?branch=${encodeURIComponent(cfg.branch)}&per_page=50&${bust}`,
+      { headers, cache: 'no-store' }
+    ).catch(() => null),
+  ]);
+
+  if (!commitsResp.ok) {
+    throw new Error(
+      `拉取云端全局提交快照失败 (HTTP ${commitsResp.status})，请检查令牌权限 (Contents: Read & Write)`
+    );
+  }
+
+  interface RawCommitItem {
+    sha?: string;
+    html_url?: string;
+    commit?: {
+      message?: string;
+      author?: { name?: string; date?: string };
+      committer?: { name?: string; date?: string };
+    };
+    author?: { login?: string } | null;
+  }
+
+  const rawCommitsJson = await commitsResp.json();
+  const rawCommits: RawCommitItem[] = Array.isArray(rawCommitsJson)
+    ? (rawCommitsJson as RawCommitItem[])
+    : [];
+
+  // Map commit SHA -> commit date (used as fallback timestamp for lightweight tags)
+  const commitDateBySha = new Map<string, string>();
+  for (const c of rawCommits) {
+    const sha = String(c.sha || '');
+    const date = String(c.commit?.author?.date || c.commit?.committer?.date || '');
+    if (sha && date) commitDateBySha.set(sha, date);
+  }
+
+  // Correlate latest workflow run per headSha (gracefully degrade with warning if Actions request failed)
+  const runBySha = new Map<string, WorkflowRunStatus>();
+  if (!runsResp) {
+    warnings.push('拉取云端编译记录失败（网络异常），暂无法显示绿灯/编译中状态，请稍后刷新重试。');
+  } else if (!runsResp.ok) {
+    if (runsResp.status !== 404) {
+      warnings.push(
+        `拉取云端编译记录失败 (HTTP ${runsResp.status})，暂无法显示绿灯状态，请确认令牌已开启 Actions 权限。`
+      );
+    }
+  } else {
+    try {
+      const runsData = (await runsResp.json()) as {
+        workflow_runs?: Array<{
+          id?: number;
+          status?: string;
+          conclusion?: string | null;
+          html_url?: string;
+          created_at?: string;
+          updated_at?: string;
+          head_sha?: string;
+        }>;
+      };
+      const runs: WorkflowRunStatus[] = (runsData.workflow_runs || []).map((r) => ({
+        id: Number(r.id || 0),
+        status: String(r.status || ''),
+        conclusion: r.conclusion ?? null,
+        htmlUrl: String(r.html_url || ''),
+        createdAt: String(r.created_at || ''),
+        updatedAt: String(r.updated_at || ''),
+        headSha: String(r.head_sha || ''),
+      }));
+      runs.sort((a, b) => {
+        const ta = Date.parse(a.createdAt || '');
+        const tb = Date.parse(b.createdAt || '');
+        if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return tb - ta;
+        return b.id - a.id;
+      });
+      for (const run of runs) {
+        if (run.headSha && !runBySha.has(run.headSha)) {
+          runBySha.set(run.headSha, run);
+        }
+      }
+    } catch {
+      warnings.push('解析云端编译状态响应失败，暂仅展示提交记录。');
+    }
+  }
+
+  // Parse `refs/tags/backup/*` (only 404 is silently treated as empty; other failures surface warnings)
+  interface RawMatchingRef {
+    ref?: string;
+    object?: {
+      sha?: string;
+      type?: string;
+    };
+  }
+
+  let rawRefs: RawMatchingRef[] = [];
+  if (!refsResp) {
+    warnings.push('拉取云端存档里程碑标签失败（网络异常），暂仅展示提交历史，请点击「刷新云端历史」重试。');
+  } else if (refsResp.status === 404) {
+    rawRefs = [];
+  } else if (!refsResp.ok) {
+    warnings.push(
+      `拉取云端存档里程碑标签失败 (HTTP ${refsResp.status})，暂无法显示里程碑标签，请检查令牌权限或稍后重试。`
+    );
+  } else {
+    try {
+      const parsedRefs: unknown = await refsResp.json();
+      const refList: RawMatchingRef[] = Array.isArray(parsedRefs)
+        ? (parsedRefs as RawMatchingRef[])
+        : parsedRefs && typeof parsedRefs === 'object'
+          ? [parsedRefs as RawMatchingRef]
+          : [];
+      rawRefs = refList.filter(
+        (item) =>
+          typeof item?.ref === 'string' &&
+          item.ref.startsWith('refs/tags/backup/') &&
+          typeof item?.object?.sha === 'string' &&
+          item.object.sha.length > 0
+      );
+    } catch {
+      rawRefs = [];
+      warnings.push('解析云端存档里程碑标签数据失败，暂仅展示提交历史。');
+    }
+  }
+
+  // Prioritize standard `backup/YYYYMMDD-HHMMSS*` timestamped tags descending so manual tags like `backup/v1` never push out recent backups
+  rawRefs.sort((a, b) => {
+    const refA = String(a.ref || '');
+    const refB = String(b.ref || '');
+    const matchA = STANDARD_BACKUP_TAG_TS_RE.exec(refA);
+    const matchB = STANDARD_BACKUP_TAG_TS_RE.exec(refB);
+    if (matchA && matchB) {
+      if (matchA[1] !== matchB[1]) return matchB[1].localeCompare(matchA[1]);
+      return refB.localeCompare(refA);
+    }
+    if (matchA && !matchB) return -1;
+    if (!matchA && matchB) return 1;
+    return refB.localeCompare(refA);
+  });
+
+  const totalTagsCount = rawRefs.length;
+
+  const annotatedRefs: RawMatchingRef[] = [];
+  const lightweightRefs: RawMatchingRef[] = [];
+  for (const refItem of rawRefs) {
+    if (refItem.object?.type === 'tag') {
+      annotatedRefs.push(refItem);
+    } else if (refItem.object?.type === 'commit') {
+      lightweightRefs.push(refItem);
+    }
+  }
+
+  const tags: CloudBackupTagEntry[] = [];
+
+  for (const refItem of lightweightRefs) {
+    const tagName = String(refItem.ref || '').replace(/^refs\/tags\//, '');
+    const commitSha = String(refItem.object?.sha || '');
+    if (!tagName || !commitSha) continue;
+    const commitUrl = `https://github.com/${cfg.owner}/${cfg.repo}/commit/${commitSha}`;
+    const buildRun = runBySha.get(commitSha);
+    const entry: CloudBackupTagEntry = {
+      tagName,
+      shortLabel: extractTagShortLabel(tagName, ''),
+      commitSha,
+      message: '',
+      createdAt: commitDateBySha.get(commitSha) || '',
+      commitUrl,
+    };
+    if (buildRun) entry.buildRun = buildRun;
+    tags.push(entry);
+  }
+
+  interface RawGitTagObject {
+    message?: string;
+    object?: { sha?: string; type?: string };
+    tagger?: { date?: string };
+  }
+
+  const fetchTagObject = async (sha: string): Promise<RawGitTagObject | null> => {
+    const tagResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/tags/${encodeURIComponent(sha)}?${bust}`,
+      { headers, cache: 'no-store' }
+    );
+    if (!tagResp.ok) return null;
+    return (await tagResp.json()) as RawGitTagObject;
+  };
+
+  // Resolve up to 15 newest annotated tags concurrently (safely dereferencing nested tag objects at most 1 level)
+  const annotatedResults = await Promise.all(
+    annotatedRefs.slice(0, 15).map(async (refItem): Promise<CloudBackupTagEntry | null> => {
+      const tagName = String(refItem.ref || '').replace(/^refs\/tags\//, '');
+      const tagObjSha = String(refItem.object?.sha || '');
+      if (!tagName || !tagObjSha) return null;
+      try {
+        const tagObj = await fetchTagObject(tagObjSha);
+        if (!tagObj) return null;
+
+        let targetObj = tagObj.object;
+        let message = String(tagObj.message || '').trim();
+        let taggerDate = String(tagObj.tagger?.date || '');
+
+        if (targetObj?.type === 'tag' && targetObj.sha) {
+          const nestedTagObj = await fetchTagObject(targetObj.sha);
+          if (!nestedTagObj) return null;
+          targetObj = nestedTagObj.object;
+          if (!message && nestedTagObj.message) {
+            message = String(nestedTagObj.message).trim();
+          }
+          if (!taggerDate && nestedTagObj.tagger?.date) {
+            taggerDate = String(nestedTagObj.tagger.date);
+          }
+        }
+
+        if (targetObj?.type !== 'commit') return null;
+        const commitSha = String(targetObj.sha || '');
+        if (!commitSha) return null;
+
+        const createdAt = taggerDate || commitDateBySha.get(commitSha) || '';
+        const commitUrl = `https://github.com/${cfg.owner}/${cfg.repo}/commit/${commitSha}`;
+        const buildRun = runBySha.get(commitSha);
+        const entry: CloudBackupTagEntry = {
+          tagName,
+          shortLabel: extractTagShortLabel(tagName, message),
+          commitSha,
+          message,
+          createdAt,
+          commitUrl,
+        };
+        if (buildRun) entry.buildRun = buildRun;
+        return entry;
+      } catch {
+        return null;
+      }
+    })
+  );
+
+  for (const entry of annotatedResults) {
+    if (entry) tags.push(entry);
+  }
+
+  // Sort backup tags newest-first by createdAt, falling back to tagName descending
+  tags.sort((a, b) => {
+    const ta = a.createdAt ? Date.parse(a.createdAt) : Number.NaN;
+    const tb = b.createdAt ? Date.parse(b.createdAt) : Number.NaN;
+    if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) {
+      return tb - ta;
+    }
+    if (a.createdAt && !b.createdAt) return -1;
+    if (!a.createdAt && b.createdAt) return 1;
+    return b.tagName.localeCompare(a.tagName);
+  });
+
+  const tagsByCommitSha = new Map<string, CloudBackupTagEntry[]>();
+  for (const tag of tags) {
+    const existing = tagsByCommitSha.get(tag.commitSha);
+    if (existing) {
+      existing.push(tag);
+    } else {
+      tagsByCommitSha.set(tag.commitSha, [tag]);
+    }
+  }
+
+  const commits: CloudRepoCommitSnapshot[] = rawCommits
+    .map((c) => {
+      const sha = String(c.sha || '');
+      if (!sha) return null;
+      const buildRun = runBySha.get(sha);
+      const snapshot: CloudRepoCommitSnapshot = {
+        sha,
+        shortSha: sha.slice(0, 7),
+        message: String(c.commit?.message || '').split(/\r?\n/)[0].trim(),
+        author: String(
+          c.commit?.author?.name || c.author?.login || c.commit?.committer?.name || ''
+        ),
+        date: String(c.commit?.author?.date || c.commit?.committer?.date || ''),
+        htmlUrl: String(c.html_url || `https://github.com/${cfg.owner}/${cfg.repo}/commit/${sha}`),
+        backupTags: tagsByCommitSha.get(sha) || [],
+      };
+      if (buildRun) {
+        snapshot.buildRun = buildRun;
+      }
+      return snapshot;
+    })
+    .filter((item): item is CloudRepoCommitSnapshot => item !== null);
+
+  return { commits, tags, totalTagsCount, warnings };
+}
+
+/**
+ * Creates an annotated Git backup tag (`backup/YYYYMMDD-HHMMSS-<slug>-<rand4>`) on the current branch HEAD.
+ * Preserves full Unicode/Chinese labels and optional notes inside the annotated tag message.
+ * Because creating a tag ref does not push to `branches: [main]`, it finishes instantly without triggering ROM builds.
+ */
+export async function createCloudBackupTag(
+  cfg: GitHubSyncConfig,
+  label: string,
+  note?: string
+): Promise<CloudBackupTagEntry> {
+  if (!cfg.token.trim()) throw new Error('请先配置 GitHub 仓库访问令牌');
+
+  const cleanLabel = (label || '').trim() || '云端备份快照';
+  const cleanNote = (note || '').trim();
+  const headers = ghHeaders(cfg.token);
+  const bust = `_t=${Date.now()}`;
+
+  const refResp = await fetch(
+    `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/ref/heads/${encodeGitRefPath(cfg.branch)}?${bust}`,
+    { headers, cache: 'no-store' }
+  );
+  if (!refResp.ok) {
+    throw new Error(`读取分支 HEAD 失败 (HTTP ${refResp.status})`);
+  }
+  const refData = (await refResp.json()) as { object?: { sha?: string } };
+  const headSha = String(refData.object?.sha || '');
+  if (!headSha) {
+    throw new Error('无法解析分支 HEAD 提交 (返回数据异常)，请稍后重试');
+  }
+
+  const now = new Date();
+  const createdAt = now.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const tagBasePrefix = `backup/${formatBackupTagTimestamp(now)}-${buildBackupTagSlug(cleanLabel)}`;
+  const tagMessage = cleanNote ? `${cleanLabel}\n\n${cleanNote}` : cleanLabel;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const tagName = `${tagBasePrefix}-${randomBase36Suffix(4)}`;
+
+    const tagObjResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/tags`,
+      {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tag: tagName,
+          message: tagMessage,
+          object: headSha,
+          type: 'commit',
+          tagger: {
+            name: 'RHH Map Studio',
+            email: 'studio@rhh.local',
+            date: createdAt,
+          },
+        }),
+        cache: 'no-store',
+      }
+    );
+    if (!tagObjResp.ok) {
+      const errText = await tagObjResp.text();
+      throw new Error(`创建云端备份标签对象失败 (HTTP ${tagObjResp.status}): ${errText.slice(0, 140)}`);
+    }
+    const tagObjData = (await tagObjResp.json()) as { sha?: string };
+    const tagObjectSha = String(tagObjData.sha || '');
+    if (!tagObjectSha) {
+      throw new Error('创建云端备份标签返回数据异常 (缺少 tag SHA)，请稍后重试');
+    }
+
+    const createRefResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/refs`,
+      {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ref: `refs/tags/${tagName}`,
+          sha: tagObjectSha,
+        }),
+        cache: 'no-store',
+      }
+    );
+    if (createRefResp.ok) {
+      return {
+        tagName,
+        shortLabel: cleanLabel,
+        commitSha: headSha,
+        message: tagMessage,
+        createdAt,
+        commitUrl: `https://github.com/${cfg.owner}/${cfg.repo}/commit/${headSha}`,
+      };
+    }
+    if (createRefResp.status === 422 && attempt === 0) {
+      continue;
+    }
+    const errText = await createRefResp.text();
+    throw new Error(`写入云端备份标签引用失败 (HTTP ${createRefResp.status}): ${errText.slice(0, 140)}`);
+  }
+
+  throw new Error('写入云端备份标签引用发生重名冲突，请稍后重试');
+}
+
+/**
+ * Deletes a cloud backup tag under the `backup/` namespace.
+ * Strictly blocks any tag outside `backup/` to prevent accidental deletion of release or user tags.
+ */
+export async function deleteCloudBackupTag(
+  cfg: GitHubSyncConfig,
+  tagName: string
+): Promise<void> {
+  if (!cfg.token.trim()) throw new Error('请先配置 GitHub 仓库访问令牌');
+
+  const cleanTag = (tagName || '').trim();
+  if (
+    !cleanTag.startsWith('backup/') ||
+    cleanTag.length <= 'backup/'.length ||
+    cleanTag.includes('..') ||
+    cleanTag.includes('\\') ||
+    cleanTag.endsWith('/') ||
+    cleanTag.split('/').some((seg) => !seg)
+  ) {
+    throw new Error(`安全拦截：仅允许删除以 backup/ 开头的云端备份标签（非法标签名：${tagName}）`);
+  }
+
+  const encodedTagPath = encodeGitRefPath(cleanTag);
+
+  const resp = await fetch(
+    `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/refs/tags/${encodedTagPath}`,
+    {
+      method: 'DELETE',
+      headers: ghHeaders(cfg.token),
+      cache: 'no-store',
+    }
+  );
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(`删除云端备份标签失败 (HTTP ${resp.status}): ${errText.slice(0, 140)}`);
+  }
+}
+
+/**
+ * Performs a non-destructive full-repository rollback to `targetCommitSha` by creating a new forward
+ * commit whose root Git tree equals the target snapshot's tree (`parents: [baseCommitSha]`, `force: false`).
+ * Preserves full commit history and automatically triggers a fresh cloud ROM build on the branch.
+ */
+export async function rollbackRepoToCommit(
+  cfg: GitHubSyncConfig,
+  targetCommitSha: string,
+  reasonLabel: string
+): Promise<{ commitSha: string; restoredFromSha: string }> {
+  if (!cfg.token.trim()) throw new Error('请先配置 GitHub 仓库访问令牌');
+  const cleanTargetSha = (targetCommitSha || '').trim();
+  if (!cleanTargetSha) throw new Error('请提供要回滚的目标备份提交 SHA');
+  const cleanReason = (reasonLabel || '').trim() || cleanTargetSha.slice(0, 7);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const bust = `_t=${Date.now()}`;
+    const headers = ghHeaders(cfg.token);
+    const encodedBranch = encodeGitRefPath(cfg.branch);
+
+    const refResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/ref/heads/${encodedBranch}?${bust}`,
+      { headers, cache: 'no-store' }
+    );
+    if (!refResp.ok) {
+      throw new Error(`读取分支 HEAD 失败 (HTTP ${refResp.status})`);
+    }
+    const refData = (await refResp.json()) as { object?: { sha?: string } };
+    const baseCommitSha = String(refData.object?.sha || '');
+    if (!baseCommitSha) {
+      throw new Error('无法解析分支 HEAD 提交 (返回数据异常)，请稍后重试');
+    }
+
+    const [baseCommitResp, targetCommitResp] = await Promise.all([
+      fetch(
+        `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/commits/${encodeURIComponent(baseCommitSha)}?${bust}`,
+        { headers, cache: 'no-store' }
+      ),
+      fetch(
+        `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/commits/${encodeURIComponent(cleanTargetSha)}?${bust}`,
+        { headers, cache: 'no-store' }
+      ),
+    ]);
+
+    if (!baseCommitResp.ok) {
+      throw new Error(`读取当前分支提交树失败 (HTTP ${baseCommitResp.status})`);
+    }
+    if (!targetCommitResp.ok) {
+      throw new Error(`读取目标备份提交失败 (HTTP ${targetCommitResp.status})，请确认目标快照存在`);
+    }
+
+    const [baseCommitData, targetCommitData] = (await Promise.all([
+      baseCommitResp.json(),
+      targetCommitResp.json(),
+    ])) as [{ tree?: { sha?: string } }, { sha?: string; tree?: { sha?: string } }];
+
+    const baseTreeSha = String(baseCommitData.tree?.sha || '');
+    const targetTreeSha = String(targetCommitData.tree?.sha || '');
+    const resolvedTargetSha = String(targetCommitData.sha || cleanTargetSha);
+    if (!baseTreeSha) {
+      throw new Error('无法解析当前分支源码树 (tree.sha 缺失)，请稍后重试');
+    }
+    if (!targetTreeSha) {
+      throw new Error('无法解析目标备份版本的源码树 (tree.sha 缺失)，已中止回滚');
+    }
+
+    if (baseTreeSha === targetTreeSha) {
+      throw new Error('当前云端源码已经和该备份版本完全一致，无需重复回滚～');
+    }
+
+    const newCommitResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/commits`,
+      {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tree: targetTreeSha,
+          parents: [baseCommitSha],
+          message: `revert(backup): 一键全局回滚到 ${cleanReason} (${resolvedTargetSha.slice(0, 7)})`,
+        }),
+        cache: 'no-store',
+      }
+    );
+    if (!newCommitResp.ok) {
+      const errText = await newCommitResp.text();
+      throw new Error(`创建云端回滚提交失败 (HTTP ${newCommitResp.status}): ${errText.slice(0, 140)}`);
+    }
+    const newCommitData = (await newCommitResp.json()) as { sha?: string };
+    const newCommitSha = String(newCommitData.sha || '');
+    if (!newCommitSha) {
+      throw new Error('创建云端回滚提交返回数据异常 (缺少 commit SHA)，请稍后重试');
+    }
+
+    const patchRefResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/refs/heads/${encodedBranch}`,
+      {
+        method: 'PATCH',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha: newCommitSha, force: false }),
+        cache: 'no-store',
+      }
+    );
+    if (patchRefResp.ok) {
+      return { commitSha: newCommitSha, restoredFromSha: resolvedTargetSha };
+    }
+    if ((patchRefResp.status === 422 || patchRefResp.status === 409) && attempt === 0) {
+      await new Promise((r) => setTimeout(r, 600));
+      continue;
+    }
+    const errText = await patchRefResp.text();
+    throw new Error(`更新分支指向失败 (HTTP ${patchRefResp.status}): ${errText.slice(0, 140)}`);
+  }
+
+  throw new Error('云端全局回滚发生并发冲突，请稍后重试');
+}

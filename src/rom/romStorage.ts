@@ -1,30 +1,114 @@
+import type { GlobalBackupSnapshot } from './globalBackup';
 import type { DecompScriptsBundle, ItemCatalogEntry, RhhManifest, SpeciesEntry } from './types';
 
 const DB_NAME = 'rhh_emerald_studio_db_v1';
+const DB_VERSION = 2;
 const STORE_NAME = 'rom_blobs';
+const BACKUP_STORE_NAME = 'backup_snapshots';
 const KEY_WORKING_ROM = 'working_rom_bytes';
+const KEY_WORKING_BASE_ROM = 'working_base_rom_bytes';
 const KEY_WORKING_META = 'working_rom_meta';
 const KEY_WORKING_MANIFEST = 'working_custom_manifest';
 const KEY_WORKING_SCRIPTS = 'working_custom_scripts';
+const KEY_WORKING_DELTA_SNAPSHOT = 'working_delta_snapshot';
 const KEY_CLEAN_BASE_ROM = 'clean_rhh_base_rom_bytes';
 const EXPECTED_FULL_ROM_BYTES = 32 * 1024 * 1024;
+const IDB_BLOCKED_GRACE_MS = 2800;
 
 export function resolvePublicUrl(relPath: string): string {
   const clean = relPath.replace(/^\/+/, '');
   return new URL(clean, document.baseURI).href;
 }
 
+function formatIdbError(err: unknown, fallback: string): Error {
+  const errName =
+    err && typeof err === 'object' && 'name' in err && typeof (err as { name: unknown }).name === 'string'
+      ? (err as { name: string }).name
+      : '';
+  const errMessage =
+    err instanceof Error
+      ? err.message
+      : err && typeof err === 'object' && 'message' in err && typeof (err as { message: unknown }).message === 'string'
+        ? (err as { message: string }).message
+        : err !== null && err !== undefined
+          ? String(err)
+          : '';
+  const errCode =
+    err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'number'
+      ? (err as { code: number }).code
+      : 0;
+
+  if (
+    errName === 'QuotaExceededError' ||
+    errName === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    errCode === 22 ||
+    /quota/i.test(errName) ||
+    /quota/i.test(errMessage)
+  ) {
+    return new Error(
+      '手机/浏览器本地存储空间已满，请先删除不需要的旧备份，或点「导出备份文件 (.json)」保存到手机本地！'
+    );
+  }
+
+  const detail = [errName && errName !== 'Error' ? errName : '', errMessage]
+    .filter(Boolean)
+    .join(': ')
+    .trim();
+
+  if (detail) {
+    return new Error(`${fallback}（${detail}）`);
+  }
+  return new Error(fallback);
+}
+
 function openIdb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    let settled = false;
+    let blockedTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearBlockedTimer = () => {
+      if (blockedTimer !== null) {
+        clearTimeout(blockedTimer);
+        blockedTimer = null;
+      }
+    };
+
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME);
       }
+      if (!db.objectStoreNames.contains(BACKUP_STORE_NAME)) {
+        db.createObjectStore(BACKUP_STORE_NAME, { keyPath: 'id' });
+      }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      clearBlockedTimer();
+      const db = req.result;
+      if (settled) {
+        // Connection opened after blocked timeout already rejected — close immediately to prevent handle leak
+        db.close();
+        return;
+      }
+      settled = true;
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
+    req.onerror = () => {
+      clearBlockedTimer();
+      if (settled) return;
+      settled = true;
+      reject(formatIdbError(req.error, '打开浏览器本地数据库失败'));
+    };
+    req.onblocked = () => {
+      if (settled || blockedTimer !== null) return;
+      blockedTimer = setTimeout(() => {
+        blockedTimer = null;
+        if (settled) return;
+        settled = true;
+        reject(new Error('IndexedDB 升级被其他标签页占用，请关闭其他编辑器页面后重试'));
+      }, IDB_BLOCKED_GRACE_MS);
+    };
   });
 }
 
@@ -32,30 +116,60 @@ export async function saveWorkingRomToCache(
   romBytes: Uint8Array,
   sourceLabel: string,
   customManifest?: RhhManifest | null,
-  customScripts?: DecompScriptsBundle | null
+  customScripts?: DecompScriptsBundle | null,
+  isBuiltInBase?: boolean
 ): Promise<void> {
   try {
     const db = await openIdb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.put(new Uint8Array(romBytes), KEY_WORKING_ROM);
-      store.put(
-        { sourceLabel, savedAt: Date.now(), size: romBytes.length },
-        KEY_WORKING_META
-      );
-      if (customManifest !== undefined) {
-        if (customManifest === null) store.delete(KEY_WORKING_MANIFEST);
-        else store.put(customManifest, KEY_WORKING_MANIFEST);
-      }
-      if (customScripts !== undefined) {
-        if (customScripts === null) store.delete(KEY_WORKING_SCRIPTS);
-        else store.put(customScripts, KEY_WORKING_SCRIPTS);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        store.put(new Uint8Array(romBytes), KEY_WORKING_ROM);
+
+        const putMeta = (resolvedBuiltIn?: boolean) => {
+          const meta: {
+            sourceLabel: string;
+            savedAt: number;
+            size: number;
+            isBuiltInBase?: boolean;
+          } = {
+            sourceLabel,
+            savedAt: Date.now(),
+            size: romBytes.length,
+          };
+          if (typeof resolvedBuiltIn === 'boolean') {
+            meta.isBuiltInBase = resolvedBuiltIn;
+          }
+          store.put(meta, KEY_WORKING_META);
+        };
+
+        if (typeof isBuiltInBase === 'boolean') {
+          putMeta(isBuiltInBase);
+        } else {
+          // Preserve previously recorded isBuiltInBase flag on incremental saves that omit it
+          const existingMetaReq = store.get(KEY_WORKING_META);
+          existingMetaReq.onsuccess = () => {
+            const prev = existingMetaReq.result as { isBuiltInBase?: unknown } | undefined;
+            putMeta(typeof prev?.isBuiltInBase === 'boolean' ? prev.isBuiltInBase : undefined);
+          };
+        }
+
+        if (customManifest !== undefined) {
+          if (customManifest === null) store.delete(KEY_WORKING_MANIFEST);
+          else store.put(customManifest, KEY_WORKING_MANIFEST);
+        }
+        if (customScripts !== undefined) {
+          if (customScripts === null) store.delete(KEY_WORKING_SCRIPTS);
+          else store.put(customScripts, KEY_WORKING_SCRIPTS);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(formatIdbError(tx.error, '保存工作区 ROM 缓存失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '保存工作区 ROM 缓存事务已中止'));
+      });
+    } finally {
+      db.close();
+    }
   } catch {
     // Private browsing or quota limit — silently ignore
   }
@@ -67,41 +181,148 @@ export async function loadWorkingRomFromCache(): Promise<{
   savedAt: number;
   customManifest?: RhhManifest;
   customScripts?: DecompScriptsBundle;
+  isBuiltInBase?: boolean;
 } | null> {
   try {
     const db = await openIdb();
-    const res = await new Promise<{
-      bytes?: Uint8Array;
-      meta?: any;
-      customManifest?: RhhManifest;
-      customScripts?: DecompScriptsBundle;
-    }>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const store = tx.objectStore(STORE_NAME);
-      const rBytes = store.get(KEY_WORKING_ROM);
-      const rMeta = store.get(KEY_WORKING_META);
-      const rMan = store.get(KEY_WORKING_MANIFEST);
-      const rScr = store.get(KEY_WORKING_SCRIPTS);
-      tx.oncomplete = () =>
-        resolve({
-          bytes: rBytes.result,
-          meta: rMeta.result,
-          customManifest: rMan.result,
-          customScripts: rScr.result,
-        });
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
-    if (res.bytes && res.bytes.byteLength >= 8 * 1024 * 1024) {
-      return {
-        bytes: new Uint8Array(res.bytes),
-        sourceLabel: res.meta?.sourceLabel || '上次缓存的 RHH ROM',
-        savedAt: res.meta?.savedAt || Date.now(),
-        customManifest: res.customManifest,
-        customScripts: res.customScripts,
-      };
+    try {
+      const res = await new Promise<{
+        bytes?: Uint8Array;
+        meta?: { sourceLabel?: string; savedAt?: number; isBuiltInBase?: unknown };
+        customManifest?: RhhManifest;
+        customScripts?: DecompScriptsBundle;
+      }>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const store = tx.objectStore(STORE_NAME);
+        const rBytes = store.get(KEY_WORKING_ROM);
+        const rMeta = store.get(KEY_WORKING_META);
+        const rMan = store.get(KEY_WORKING_MANIFEST);
+        const rScr = store.get(KEY_WORKING_SCRIPTS);
+        tx.oncomplete = () =>
+          resolve({
+            bytes: rBytes.result,
+            meta: rMeta.result,
+            customManifest: rMan.result,
+            customScripts: rScr.result,
+          });
+        tx.onerror = () => reject(formatIdbError(tx.error, '读取工作区 ROM 缓存失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '读取工作区 ROM 缓存事务已中止'));
+      });
+      if (res.bytes && res.bytes.byteLength >= 8 * 1024 * 1024) {
+        return {
+          bytes: new Uint8Array(res.bytes),
+          sourceLabel: res.meta?.sourceLabel || '上次缓存的 RHH ROM',
+          savedAt: res.meta?.savedAt || Date.now(),
+          customManifest: res.customManifest,
+          customScripts: res.customScripts,
+          isBuiltInBase:
+            typeof res.meta?.isBuiltInBase === 'boolean' ? res.meta.isBuiltInBase : undefined,
+        };
+      }
+      return null;
+    } finally {
+      db.close();
     }
+  } catch {
     return null;
+  }
+}
+
+export async function saveWorkingBaseRomToCache(romBytes: Uint8Array | null): Promise<void> {
+  try {
+    const db = await openIdb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        if (romBytes === null) {
+          store.delete(KEY_WORKING_BASE_ROM);
+        } else {
+          store.put(new Uint8Array(romBytes), KEY_WORKING_BASE_ROM);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(formatIdbError(tx.error, '保存工作区底座 ROM 缓存失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '保存工作区底座 ROM 缓存事务已中止'));
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Private browsing or quota limit — silently ignore
+  }
+}
+
+export async function loadWorkingBaseRomFromCache(): Promise<Uint8Array | null> {
+  try {
+    const db = await openIdb();
+    try {
+      const bytes = await new Promise<Uint8Array | undefined>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).get(KEY_WORKING_BASE_ROM);
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = () => reject(formatIdbError(tx.error, '读取工作区底座 ROM 缓存失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '读取工作区底座 ROM 缓存事务已中止'));
+      });
+      if (bytes && bytes.byteLength >= 8 * 1024 * 1024) {
+        return new Uint8Array(bytes);
+      }
+      return null;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function saveWorkingDeltaSnapshotToCache(
+  snapshot: GlobalBackupSnapshot | null
+): Promise<void> {
+  try {
+    const db = await openIdb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        if (snapshot === null) {
+          store.delete(KEY_WORKING_DELTA_SNAPSHOT);
+        } else {
+          store.put(snapshot, KEY_WORKING_DELTA_SNAPSHOT);
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(formatIdbError(tx.error, '保存工作区增量快照失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '保存工作区增量快照事务已中止'));
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Private browsing or quota limit — silently ignore
+  }
+}
+
+export async function loadWorkingDeltaSnapshotFromCache(): Promise<GlobalBackupSnapshot | null> {
+  try {
+    const db = await openIdb();
+    try {
+      const snap = await new Promise<unknown>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).get(KEY_WORKING_DELTA_SNAPSHOT);
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = () => reject(formatIdbError(tx.error, '读取工作区增量快照失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '读取工作区增量快照事务已中止'));
+      });
+      if (
+        snap &&
+        typeof snap === 'object' &&
+        (snap as GlobalBackupSnapshot).format === 'rhh-studio-backup'
+      ) {
+        return snap as GlobalBackupSnapshot;
+      }
+      return null;
+    } finally {
+      db.close();
+    }
   } catch {
     return null;
   }
@@ -110,13 +331,17 @@ export async function loadWorkingRomFromCache(): Promise<{
 export async function saveCleanBaseRomToCache(romBytes: Uint8Array): Promise<void> {
   try {
     const db = await openIdb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(new Uint8Array(romBytes), KEY_CLEAN_BASE_ROM);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put(new Uint8Array(romBytes), KEY_CLEAN_BASE_ROM);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(formatIdbError(tx.error, '保存内置纯净底座缓存失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '保存内置纯净底座缓存事务已中止'));
+      });
+    } finally {
+      db.close();
+    }
   } catch {
     // Ignore quota limits
   }
@@ -125,17 +350,21 @@ export async function saveCleanBaseRomToCache(romBytes: Uint8Array): Promise<voi
 export async function loadCleanBaseRomFromCache(): Promise<Uint8Array | null> {
   try {
     const db = await openIdb();
-    const bytes = await new Promise<Uint8Array | undefined>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(KEY_CLEAN_BASE_ROM);
-      tx.oncomplete = () => resolve(req.result);
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
-    if (bytes && bytes.byteLength === EXPECTED_FULL_ROM_BYTES) {
-      return new Uint8Array(bytes);
+    try {
+      const bytes = await new Promise<Uint8Array | undefined>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).get(KEY_CLEAN_BASE_ROM);
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = () => reject(formatIdbError(tx.error, '读取内置纯净底座缓存失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '读取内置纯净底座缓存事务已中止'));
+      });
+      if (bytes && bytes.byteLength === EXPECTED_FULL_ROM_BYTES) {
+        return new Uint8Array(bytes);
+      }
+      return null;
+    } finally {
+      db.close();
     }
-    return null;
   } catch {
     return null;
   }
@@ -144,17 +373,23 @@ export async function loadCleanBaseRomFromCache(): Promise<Uint8Array | null> {
 export async function clearWorkingRomOnly(): Promise<void> {
   try {
     const db = await openIdb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.delete(KEY_WORKING_ROM);
-      store.delete(KEY_WORKING_META);
-      store.delete(KEY_WORKING_MANIFEST);
-      store.delete(KEY_WORKING_SCRIPTS);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        store.delete(KEY_WORKING_ROM);
+        store.delete(KEY_WORKING_BASE_ROM);
+        store.delete(KEY_WORKING_DELTA_SNAPSHOT);
+        store.delete(KEY_WORKING_META);
+        store.delete(KEY_WORKING_MANIFEST);
+        store.delete(KEY_WORKING_SCRIPTS);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(formatIdbError(tx.error, '清理工作区 ROM 缓存失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '清理工作区 ROM 缓存事务已中止'));
+      });
+    } finally {
+      db.close();
+    }
   } catch {
     // ignore
   }
@@ -165,13 +400,17 @@ const KEY_GITHUB_SYNC_CFG = 'github_sync_config_v1';
 export async function saveGitHubConfigToIdb(cfg: Record<string, string>): Promise<void> {
   try {
     const db = await openIdb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(cfg, KEY_GITHUB_SYNC_CFG);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put(cfg, KEY_GITHUB_SYNC_CFG);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(formatIdbError(tx.error, '保存 GitHub 配置失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '保存 GitHub 配置事务已中止'));
+      });
+    } finally {
+      db.close();
+    }
   } catch {
     // ignore
   }
@@ -180,14 +419,18 @@ export async function saveGitHubConfigToIdb(cfg: Record<string, string>): Promis
 export async function loadGitHubConfigFromIdb(): Promise<Record<string, string> | null> {
   try {
     const db = await openIdb();
-    const res = await new Promise<Record<string, string> | undefined>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(KEY_GITHUB_SYNC_CFG);
-      tx.oncomplete = () => resolve(req.result);
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
-    return res && typeof res === 'object' ? res : null;
+    try {
+      const res = await new Promise<Record<string, string> | undefined>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).get(KEY_GITHUB_SYNC_CFG);
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = () => reject(formatIdbError(tx.error, '读取 GitHub 配置失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '读取 GitHub 配置事务已中止'));
+      });
+      return res && typeof res === 'object' ? res : null;
+    } finally {
+      db.close();
+    }
   } catch {
     return null;
   }
@@ -196,20 +439,167 @@ export async function loadGitHubConfigFromIdb(): Promise<Record<string, string> 
 export async function clearAllRomCaches(): Promise<void> {
   try {
     const db = await openIdb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.delete(KEY_WORKING_ROM);
-      store.delete(KEY_WORKING_META);
-      store.delete(KEY_WORKING_MANIFEST);
-      store.delete(KEY_WORKING_SCRIPTS);
-      store.delete(KEY_CLEAN_BASE_ROM);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    db.close();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        store.delete(KEY_WORKING_ROM);
+        store.delete(KEY_WORKING_BASE_ROM);
+        store.delete(KEY_WORKING_DELTA_SNAPSHOT);
+        store.delete(KEY_WORKING_META);
+        store.delete(KEY_WORKING_MANIFEST);
+        store.delete(KEY_WORKING_SCRIPTS);
+        store.delete(KEY_CLEAN_BASE_ROM);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(formatIdbError(tx.error, '清理全部 ROM 缓存失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '清理全部 ROM 缓存事务已中止'));
+      });
+    } finally {
+      db.close();
+    }
   } catch {
     // ignore
+  }
+}
+
+// ==================== Global Backup Snapshots Store (Preserved Across ROM Cache Clears) ====================
+
+function toSortableTimestamp(ts: number | string | undefined): number {
+  if (typeof ts === 'number' && Number.isFinite(ts)) return ts;
+  if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
+export async function saveBackupSnapshotToDb(snapshot: GlobalBackupSnapshot): Promise<void> {
+  const db = await openIdb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(BACKUP_STORE_NAME, 'readwrite');
+      tx.objectStore(BACKUP_STORE_NAME).put(snapshot);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(formatIdbError(tx.error, '保存全局备份快照失败'));
+      tx.onabort = () => reject(formatIdbError(tx.error, '保存全局备份快照事务已中止'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function countBackupSnapshotsInDb(): Promise<number> {
+  const db = await openIdb();
+  try {
+    return await new Promise<number>((resolve, reject) => {
+      const tx = db.transaction(BACKUP_STORE_NAME, 'readonly');
+      const req = tx.objectStore(BACKUP_STORE_NAME).count();
+      tx.oncomplete = () => resolve(typeof req.result === 'number' ? req.result : 0);
+      tx.onerror = () => reject(formatIdbError(tx.error, '统计全局备份快照数量失败'));
+      tx.onabort = () => reject(formatIdbError(tx.error, '统计全局备份快照数量事务已中止'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function listBackupSnapshotsFromDb(): Promise<GlobalBackupSnapshot[]> {
+  const db = await openIdb();
+  try {
+    const records = await new Promise<GlobalBackupSnapshot[]>((resolve, reject) => {
+      const tx = db.transaction(BACKUP_STORE_NAME, 'readonly');
+      const req = tx.objectStore(BACKUP_STORE_NAME).getAll();
+      tx.oncomplete = () =>
+        resolve(Array.isArray(req.result) ? (req.result as GlobalBackupSnapshot[]) : []);
+      tx.onerror = () => reject(formatIdbError(tx.error, '读取全局备份快照列表失败'));
+      tx.onabort = () => reject(formatIdbError(tx.error, '读取全局备份快照列表事务已中止'));
+    });
+    return records.sort(
+      (a, b) => toSortableTimestamp(b.createdAt) - toSortableTimestamp(a.createdAt)
+    );
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteBackupSnapshotFromDb(id: string): Promise<void> {
+  const db = await openIdb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(BACKUP_STORE_NAME, 'readwrite');
+      tx.objectStore(BACKUP_STORE_NAME).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(formatIdbError(tx.error, '删除备份快照失败'));
+      tx.onabort = () => reject(formatIdbError(tx.error, '删除备份快照事务已中止'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function renameBackupSnapshotInDb(id: string, nextName: string): Promise<void> {
+  const trimmed = nextName.trim();
+  if (!trimmed) {
+    throw new Error('备份名称不能为空');
+  }
+  const db = await openIdb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(BACKUP_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(BACKUP_STORE_NAME);
+      let notFound = false;
+      const req = store.get(id);
+      req.onsuccess = () => {
+        const existing = req.result as GlobalBackupSnapshot | undefined;
+        if (!existing) {
+          notFound = true;
+          return;
+        }
+        store.put({ ...existing, name: trimmed });
+      };
+      tx.oncomplete = () => {
+        if (notFound) {
+          reject(new Error('找不到该备份快照，可能已被删除'));
+        } else {
+          resolve();
+        }
+      };
+      tx.onerror = () => reject(formatIdbError(tx.error, '重命名备份快照失败'));
+      tx.onabort = () => reject(formatIdbError(tx.error, '重命名备份快照事务已中止'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function pruneAutoBackupSnapshotsInDb(maxKeep = 8): Promise<void> {
+  const keepCount = Math.max(0, Math.floor(maxKeep));
+  try {
+    const db = await openIdb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(BACKUP_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(BACKUP_STORE_NAME);
+        const req = store.getAll();
+        req.onsuccess = () => {
+          const all = Array.isArray(req.result) ? (req.result as GlobalBackupSnapshot[]) : [];
+          // Strictly prune only 'auto' snapshots; never touch 'manual' or 'imported' snapshots
+          const autoSnapshots = all
+            .filter((snap) => snap && snap.kind === 'auto')
+            .sort((a, b) => toSortableTimestamp(b.createdAt) - toSortableTimestamp(a.createdAt));
+          for (let i = keepCount; i < autoSnapshots.length; i++) {
+            store.delete(autoSnapshots[i].id);
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(formatIdbError(tx.error, '清理旧自动保护快照失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '清理旧自动保护快照事务已中止'));
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Best-effort cleanup
   }
 }
 
