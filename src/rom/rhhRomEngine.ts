@@ -1,3 +1,4 @@
+import { decodeGbaString } from './itemPresets';
 import { compressGbaLz77, decompressRhhData, getDecompressedSize } from './smolAndLz77';
 import {
   decodeFrames4bppToStrip,
@@ -12,7 +13,9 @@ import type {
   CoordEventData,
   DecodedTileset,
   DecompMapScriptsEntry,
+  EditableItemData,
   EditableMapState,
+  ItemCatalogEntry,
   MapConnectionData,
   MapHistorySnapshot,
   MapWildEncounters,
@@ -190,6 +193,7 @@ export class RhhRomEngine {
   private objPaletteOffsetMap = new Map<number, number>();
   public editedNpcSprites = new Map<number, NpcSpriteSheetData>();
   public editedPokemonSprites = new Map<number, PokemonSpriteSetData>();
+  public editedItems = new Map<number, EditableItemData>();
   private monIconPalettesCache: RgbColor[][] | null = null;
 
   constructor(rawRom: Uint8Array, manifest: RhhManifest) {
@@ -520,6 +524,95 @@ export class RhhRomEngine {
       this.manifest.tables.gMonIconPalettesOffset = foundIconPalOff;
       this.autoRelocatedTables = true;
     }
+
+    // 5. gItemsInfo (48-byte ItemInfo structs + native ITEM_STUDIO_CUSTOM_1..16 detection)
+    const hadItemsHint =
+      typeof this.manifest.tables.gItemsInfoOffset === 'number' &&
+      this.manifest.tables.gItemsInfoOffset > 0;
+    const origItemsOff = hadItemsHint ? this.manifest.tables.gItemsInfoOffset! : 0x00691fc0;
+    const foundItemsOff = this.scanTableAround(origItemsOff, 0x00300000, romScanMax, 4, (o) =>
+      this.validateItemsInfoTable(o)
+    );
+    if (foundItemsOff >= 0) {
+      if (hadItemsHint && foundItemsOff !== origItemsOff) {
+        this.autoRelocatedTables = true;
+      }
+      this.manifest.tables.gItemsInfoOffset = foundItemsOff;
+      this.manifest.tables.itemInfoSize = 48;
+      // Auto-detect native ITEM_STUDIO_CUSTOM_1..16 at IDs 874..889
+      const stride = 48;
+      const o874 = foundItemsOff + 874 * stride;
+      const o889 = foundItemsOff + 889 * stride;
+      if (
+        o889 + stride <= this.rom.length &&
+        ptrToOffset(this.dv.getUint32(o874 + 0x14, true), this.rom.length) >= 0 &&
+        ptrToOffset(this.dv.getUint32(o874 + 0x24, true), this.rom.length) >= 0 &&
+        ptrToOffset(this.dv.getUint32(o874 + 0x28, true), this.rom.length) >= 0 &&
+        ptrToOffset(this.dv.getUint32(o889 + 0x14, true), this.rom.length) >= 0 &&
+        ptrToOffset(this.dv.getUint32(o889 + 0x24, true), this.rom.length) >= 0 &&
+        ptrToOffset(this.dv.getUint32(o889 + 0x28, true), this.rom.length) >= 0 &&
+        (this.rom[o874 + 0x1e] >> 3) <= 4 &&
+        (this.rom[o889 + 0x1e] >> 3) <= 4 &&
+        ptrToOffset(this.dv.getUint32(o874 + 0x08, true), this.rom.length) >= 0 &&
+        this.dv.getUint32(o874 + 0x08, true) === this.dv.getUint32(o889 + 0x08, true)
+      ) {
+        this.manifest.tables.itemsCount = Math.max(this.manifest.tables.itemsCount ?? 0, 890);
+        this.manifest.tables.studioCustomItemStartId = 874;
+        this.manifest.tables.studioCustomItemCount = 16;
+      } else {
+        this.manifest.tables.itemsCount = Math.max(this.manifest.tables.itemsCount ?? 0, 874);
+      }
+    }
+  }
+
+  private validateItemsInfoTable(off: number): boolean {
+    const stride = 48;
+    if (off < 0 || off + 500 * stride > this.rom.length) return false;
+    // Entry 0 (ITEM_NONE): price=0, battleUsage=0
+    if (this.dv.getUint32(off, true) !== 0 || this.rom[off + 0x21] !== 0) return false;
+    // Entries 1..4 (POKE/GREAT/ULTRA/MASTER BALL): battleUsage=8 (EFFECT_ITEM_THROW_BALL) + valid name/desc/icon/pal ptrs
+    for (let id = 1; id <= 4; id++) {
+      const o = off + id * stride;
+      if (this.rom[o + 0x21] !== 8) return false;
+      if (
+        ptrToOffset(this.dv.getUint32(o + 0x0c, true), this.rom.length) < 0 ||
+        ptrToOffset(this.dv.getUint32(o + 0x14, true), this.rom.length) < 0 ||
+        ptrToOffset(this.dv.getUint32(o + 0x24, true), this.rom.length) < 0 ||
+        ptrToOffset(this.dv.getUint32(o + 0x28, true), this.rom.length) < 0
+      ) {
+        return false;
+      }
+    }
+    // Entry 28 (ITEM_POTION): battleUsage=1 (EFFECT_ITEM_RESTORE_HP) + valid effect & icon ptrs
+    const o28 = off + 28 * stride;
+    if (
+      this.rom[o28 + 0x21] !== 1 ||
+      ptrToOffset(this.dv.getUint32(o28 + 0x10, true), this.rom.length) < 0 ||
+      ptrToOffset(this.dv.getUint32(o28 + 0x24, true), this.rom.length) < 0
+    ) {
+      return false;
+    }
+    // Entry 102 (ITEM_RARE_CANDY): battleUsage=0, valid fieldUseFunc, effect, icon, pal ptrs
+    const o102 = off + 102 * stride;
+    if (
+      this.rom[o102 + 0x21] !== 0 ||
+      ptrToOffset(this.dv.getUint32(o102 + 0x08, true), this.rom.length) < 0 ||
+      ptrToOffset(this.dv.getUint32(o102 + 0x10, true), this.rom.length) < 0 ||
+      ptrToOffset(this.dv.getUint32(o102 + 0x24, true), this.rom.length) < 0 ||
+      ptrToOffset(this.dv.getUint32(o102 + 0x28, true), this.rom.length) < 0
+    ) {
+      return false;
+    }
+    // Entry 472 (ITEM_LEFTOVERS): flingPower=10, valid icon/pal ptrs
+    const o472 = off + 472 * stride;
+    if (
+      this.rom[o472 + 0x22] !== 10 ||
+      ptrToOffset(this.dv.getUint32(o472 + 0x24, true), this.rom.length) < 0 ||
+      ptrToOffset(this.dv.getUint32(o472 + 0x28, true), this.rom.length) < 0
+    ) {
+      return false;
+    }
+    return true;
   }
 
   private validateWildMonHeadersAt(off: number): boolean {
@@ -2050,6 +2143,177 @@ export class RhhRomEngine {
         this.writePalette16At(spDst, ow.shinyPal);
         this.dv.setUint32(off + 248, offsetToPtr(spDst), true);
       }
+    }
+
+    this.fixGbaHeaderChecksum();
+  }
+
+  // ==================== GLOBAL ITEM & 16 CUSTOM ITEM SLOT STUDIO API ====================
+
+  public getCustomItemSlotId(slot1to16: number): number {
+    const clamped = Math.max(1, Math.min(16, Math.round(slot1to16)));
+    const nativeStart = this.manifest.tables.studioCustomItemStartId ?? -1;
+    return nativeStart >= 0 ? nativeStart + (clamped - 1) : 874 + (clamped - 1);
+  }
+
+  public readItemData(itemId: number, catalogEntry?: ItemCatalogEntry): EditableItemData {
+    const existing = this.editedItems.get(itemId);
+    if (existing) {
+      return {
+        ...existing,
+        iconPixels: new Uint8Array(existing.iconPixels),
+        iconPalette: existing.iconPalette.map((c) => [c[0], c[1], c[2]] as RgbColor),
+      };
+    }
+
+    const nativeCustomStart = this.manifest.tables.studioCustomItemStartId ?? 874;
+    const isCustomSlot = itemId >= nativeCustomStart && itemId < nativeCustomStart + 16;
+    const customSlotNumber = isCustomSlot ? itemId - nativeCustomStart + 1 : undefined;
+
+    const itemMacro =
+      catalogEntry?.macro ||
+      (customSlotNumber !== undefined ? `ITEM_STUDIO_CUSTOM_${customSlotNumber}` : `ITEM_${itemId}`);
+
+    const baseOff = this.manifest.tables.gItemsInfoOffset ?? -1;
+    const stride = this.manifest.tables.itemInfoSize ?? 48;
+    const itemsCount = this.manifest.tables.itemsCount ?? 0;
+
+    // Default starter icon/palette (24x24)
+    let iconPixels: Uint8Array = new Uint8Array(24 * 24);
+    let iconPalette: RgbColor[] = Array.from({ length: 16 }, (_, i) => [i * 16, i * 16, i * 16] as RgbColor);
+    let price = 0;
+    let holdEffect = 0;
+    let holdEffectParam = 0;
+    let importance = customSlotNumber !== undefined ? 1 : 0;
+    let notConsumed = customSlotNumber !== undefined;
+    let pocket = catalogEntry?.pocket ?? (customSlotNumber !== undefined ? 4 : 0);
+    let name =
+      catalogEntry?.en ||
+      (customSlotNumber !== undefined ? `Custom Tool ${customSlotNumber}` : `Item ${itemId}`);
+    let description =
+      customSlotNumber !== undefined
+        ? 'A custom global\ntool crafted in\nRHH Map Studio.'
+        : 'A Pokémon item.';
+
+    const decodeIconAt = (entryOff: number) => {
+      const picOff = ptrToOffset(this.dv.getUint32(entryOff + 0x24, true), this.rom.length);
+      const palOff = ptrToOffset(this.dv.getUint32(entryOff + 0x28, true), this.rom.length);
+      if (palOff >= 0 && palOff + 32 <= this.rom.length) {
+        iconPalette = this.readPalette16At(palOff);
+      }
+      if (picOff >= 0) {
+        try {
+          const decomp = decompressRhhData(this.rom, picOff, 512);
+          if (decomp.length >= 288) {
+            iconPixels = decodeLinear4bppToIndexed(decomp.subarray(0, 288), 24, 24);
+          }
+        } catch {
+          // Leave blank icon if unknown compression
+        }
+      }
+    };
+
+    if (baseOff >= 0 && itemId >= 0 && itemId < itemsCount && baseOff + (itemId + 1) * stride <= this.rom.length) {
+      const off = baseOff + itemId * stride;
+      price = this.dv.getUint32(off + 0x00, true);
+      holdEffect = this.rom[off + 0x1c];
+      holdEffectParam = this.rom[off + 0x1d];
+      const packed = this.rom[off + 0x1e];
+      importance = packed & 0x03;
+      notConsumed = Boolean((packed >> 2) & 0x01);
+      pocket = (packed >> 3) & 0x1f; // keep raw value (e.g. POCKET_DUMMY=5) so untouched bits round-trip
+
+      const nameOff = ptrToOffset(this.dv.getUint32(off + 0x14, true), this.rom.length);
+      if (nameOff >= 0) {
+        const decoded = decodeGbaString(this.rom, nameOff, 32).trim();
+        if (decoded) name = decoded;
+      }
+      const descOff = ptrToOffset(this.dv.getUint32(off + 0x0c, true), this.rom.length);
+      if (descOff >= 0) {
+        const decoded = decodeGbaString(this.rom, descOff, 140).trim();
+        if (decoded) description = decoded;
+      }
+      decodeIconAt(off);
+    } else if (baseOff >= 0 && customSlotNumber !== undefined && itemsCount > 4) {
+      // Pre-v4 base ROM preview: borrow Master Ball (4) icon as editable starter canvas!
+      decodeIconAt(baseOff + 4 * stride);
+    }
+
+    const customScript =
+      customSlotNumber !== undefined
+        ? this.manifest.studioCustomItemScripts?.[String(customSlotNumber)] ||
+          `EventScript_StudioCustomItem_${customSlotNumber}::\n\tlockall\n\tmsgbox gText_DadsAdvice, MSGBOX_DEFAULT\n\treleaseall\n\tend`
+        : undefined;
+
+    return {
+      itemId,
+      itemMacro,
+      name,
+      description,
+      price,
+      pocket,
+      importance,
+      notConsumed,
+      holdEffect,
+      holdEffectParam,
+      iconPixels,
+      iconPalette,
+      customSlotNumber,
+      customScript,
+      nameDirty: false,
+      descriptionDirty: false,
+      priceDirty: false,
+      pocketDirty: false,
+      importanceDirty: false,
+      notConsumedDirty: false,
+      holdEffectDirty: false,
+      iconDirty: false,
+      scriptDirty: false,
+    };
+  }
+
+  public applyItemData(data: EditableItemData): void {
+    const copy: EditableItemData = {
+      ...data,
+      iconPixels: new Uint8Array(data.iconPixels),
+      iconPalette: data.iconPalette.map((c) => [c[0], c[1], c[2]] as RgbColor),
+    };
+    this.editedItems.set(copy.itemId, copy);
+
+    // Hot-write numeric fields & 24x24 LZ77 icon/palette straight into 32MB ROM when slot exists natively!
+    const baseOff = this.manifest.tables.gItemsInfoOffset ?? -1;
+    const stride = this.manifest.tables.itemInfoSize ?? 48;
+    const itemsCount = this.manifest.tables.itemsCount ?? 0;
+    if (baseOff < 0 || copy.itemId < 0 || copy.itemId >= itemsCount) {
+      return;
+    }
+    const off = baseOff + copy.itemId * stride;
+    if (off + stride > this.rom.length) return;
+
+    if (copy.priceDirty) {
+      this.dv.setUint32(off + 0x00, Math.max(0, Math.min(999999, Math.round(copy.price))) >>> 0, true);
+    }
+    if (copy.holdEffectDirty) {
+      this.rom[off + 0x1c] = copy.holdEffect & 0xff;
+      this.rom[off + 0x1d] = copy.holdEffectParam & 0xff;
+    }
+    if (copy.importanceDirty || copy.notConsumedDirty || copy.pocketDirty) {
+      const packed =
+        (copy.importance & 0x03) |
+        ((copy.notConsumed ? 1 : 0) << 2) |
+        ((copy.pocket & 0x1f) << 3);
+      this.rom[off + 0x1e] = packed & 0xff;
+    }
+    if (copy.iconDirty) {
+      const raw4bpp = encodeIndexedToLinear4bpp(copy.iconPixels, 24, 24);
+      const lz = compressGbaLz77(raw4bpp);
+      const picDst = this.allocBytes(lz.length);
+      this.rom.set(lz, picDst);
+      this.dv.setUint32(off + 0x24, offsetToPtr(picDst), true);
+
+      const palDst = this.allocBytes(32);
+      this.writePalette16At(palDst, copy.iconPalette);
+      this.dv.setUint32(off + 0x28, offsetToPtr(palDst), true);
     }
 
     this.fixGbaHeaderChecksum();

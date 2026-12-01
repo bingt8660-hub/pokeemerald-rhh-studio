@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  Backpack,
   Brush,
   ChevronDown,
   ChevronUp,
@@ -36,8 +37,10 @@ import { AddNpcWizardModal } from './components/AddNpcWizardModal';
 import { ArtStudioModal } from './components/ArtStudioModal';
 import { DecompSyncModal } from './components/DecompSyncModal';
 import { EmulatorModal } from './components/EmulatorModal';
+import { ItemWorkshopModal } from './components/ItemWorkshopModal';
 import { ScriptEditorModal } from './components/ScriptEditorModal';
 import { SelectedNpcInspector } from './components/SelectedNpcInspector';
+import { SourceCodeIdeModal } from './components/SourceCodeIdeModal';
 import { TileImportModal } from './components/TileImportModal';
 import { WildEncounterPanel } from './components/WildEncounterPanel';
 import {
@@ -59,6 +62,7 @@ import {
   clearAllRomCaches,
   clearWorkingRomOnly,
   fetchDecompScriptsBundle,
+  fetchItemsList,
   fetchManifest,
   fetchSpeciesList,
   getOrFetchCleanBaseRom,
@@ -75,16 +79,20 @@ import {
   getObjGfxCnLabel,
   getWeatherCnLabel,
 } from './rom/i18nCn';
+import { DEFAULT_ITEM_CONFIG_FLAGS } from './rom/itemPresets';
 import { buildUnifiedStudioPatch } from './rom/studioPatchBuilder';
 import type { MultiTileStamp } from './rom/tileImporter';
 import type {
   CustomSourceFile,
   DecompScriptsBundle,
   EditableMapState,
+  ItemCatalogEntry,
   MapHistorySnapshot,
+  RhhItemOption,
   RhhManifest,
   SpeciesEntry,
   StudioConfigFlags,
+  StudioItemConfigFlags,
 } from './rom/types';
 
 type EditLayer = 'metatile' | 'collision' | 'events' | 'wild' | 'header';
@@ -111,6 +119,7 @@ const DEFAULT_CONFIG_FLAGS: StudioConfigFlags = {
 export function App() {
   const [manifest, setManifest] = useState<RhhManifest | null>(null);
   const [speciesList, setSpeciesList] = useState<SpeciesEntry[]>([]);
+  const [itemsCatalog, setItemsCatalog] = useState<ItemCatalogEntry[]>([]);
   const builtInManifestRef = useRef<RhhManifest | null>(null);
   const builtInScriptsRef = useRef<DecompScriptsBundle | null>(null);
   const decompScriptsRef = useRef<DecompScriptsBundle | null>(null);
@@ -122,8 +131,9 @@ export function App() {
   const [isDownloadingRom, setIsDownloadingRom] = useState<boolean>(false);
   const [bootError, setBootError] = useState<string>('');
 
-  // Unified Decomp Project State (Config Toggles + Custom C/Pory Files + Touched Maps)
+  // Unified Decomp Project State (Config Toggles + Item Rules + Custom C/Pory Files + Touched Maps)
   const [configFlags, setConfigFlags] = useState<StudioConfigFlags>(DEFAULT_CONFIG_FLAGS);
+  const [itemConfigFlags, setItemConfigFlags] = useState<StudioItemConfigFlags>(DEFAULT_ITEM_CONFIG_FLAGS);
   const [customFiles, setCustomFiles] = useState<CustomSourceFile[]>([]);
 
   // Map Working States & Per-Map Undo/Redo History
@@ -176,12 +186,18 @@ export function App() {
   const [showRomManagerModal, setShowRomManagerModal] = useState<boolean>(false);
   const [showDecompSyncModal, setShowDecompSyncModal] = useState<boolean>(false);
   const [showAddNpcWizard, setShowAddNpcWizard] = useState<boolean>(false);
+  const [showItemWorkshopModal, setShowItemWorkshopModal] = useState<boolean>(false);
+  const [sourceIdeLaunch, setSourceIdeLaunch] = useState<{
+    filePath?: string;
+    searchQuery?: string;
+  } | null>(null);
   const [artStudioLaunch, setArtStudioLaunch] = useState<{
     tab: 'npc' | 'pokemon';
     npcGfxId?: number;
     speciesId?: number;
   } | null>(null);
   const [spriteRevision, setSpriteRevision] = useState<number>(0);
+  const [itemRevision, setItemRevision] = useState<number>(0);
   const [hasGhToken, setHasGhToken] = useState<boolean>(() => Boolean(loadSavedGitHubConfig().token.trim()));
   const [decompSummary, setDecompSummary] = useState<{
     modifiedMaps: string[];
@@ -190,6 +206,8 @@ export function App() {
     modifiedWilds: string[];
     modifiedNpcSprites: number;
     modifiedPokemonSprites: number;
+    modifiedItems: number;
+    changedItemConfigCount: number;
     changedConfigCount: number;
   }>({
     modifiedMaps: [],
@@ -198,6 +216,8 @@ export function App() {
     modifiedWilds: [],
     modifiedNpcSprites: 0,
     modifiedPokemonSprites: 0,
+    modifiedItems: 0,
+    changedItemConfigCount: 0,
     changedConfigCount: 0,
   });
   const [scriptEditorNpcIdx, setScriptEditorNpcIdx] = useState<number | null | undefined>(undefined);
@@ -270,15 +290,17 @@ export function App() {
             notify('✅ 已从专属书签自动导入并永久保存你的私有仓库访问令牌！');
           }
         }
-        const [mf, spList, scrBundle] = await Promise.all([
+        const [mf, spList, itList, scrBundle] = await Promise.all([
           fetchManifest(),
           fetchSpeciesList().catch(() => [] as SpeciesEntry[]),
+          fetchItemsList().catch(() => [] as ItemCatalogEntry[]),
           fetchDecompScriptsBundle().catch(() => ({}) as DecompScriptsBundle),
         ]);
         if (!mounted) return;
         builtInManifestRef.current = mf;
         builtInScriptsRef.current = scrBundle;
         setSpeciesList(spList);
+        setItemsCatalog(itList);
 
         const cached = await loadWorkingRomFromCache();
         if (!mounted) return;
@@ -287,9 +309,8 @@ export function App() {
             const activeMf = cached.customManifest || mf;
             const activeScr = cached.customScripts || scrBundle;
             decompScriptsRef.current = activeScr;
-            if (activeMf.activeConfigFlags) {
-              setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...activeMf.activeConfigFlags });
-            }
+            setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...(activeMf.activeConfigFlags || {}) });
+            setItemConfigFlags({ ...DEFAULT_ITEM_CONFIG_FLAGS, ...(activeMf.activeItemConfigFlags || {}) });
             const eng = new RhhRomEngine(cached.bytes, activeMf);
             setManifest(eng.manifest);
             const rawMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
@@ -317,6 +338,9 @@ export function App() {
           setManifest(mf);
           if (mf.activeConfigFlags) {
             setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...mf.activeConfigFlags });
+          }
+          if (mf.activeItemConfigFlags) {
+            setItemConfigFlags({ ...DEFAULT_ITEM_CONFIG_FLAGS, ...mf.activeItemConfigFlags });
           }
           setBootPhase('准备就绪');
         }
@@ -349,14 +373,15 @@ export function App() {
       const rawStart = eng.readMap(0, 9); // LittlerootTown
       const startMap = attachDecompMetadataToMap(rawStart, targetScr[rawStart.name]);
 
-      if (overrideManifest) {
-        setManifest(eng.manifest);
-        if (overrideManifest.activeConfigFlags) {
-          setConfigFlags({ ...DEFAULT_CONFIG_FLAGS, ...overrideManifest.activeConfigFlags });
-        }
-      } else if (eng.autoRelocatedTables) {
-        setManifest(eng.manifest);
-      }
+      setManifest(eng.manifest);
+      setConfigFlags({
+        ...DEFAULT_CONFIG_FLAGS,
+        ...(eng.manifest.activeConfigFlags || {}),
+      });
+      setItemConfigFlags({
+        ...DEFAULT_ITEM_CONFIG_FLAGS,
+        ...(eng.manifest.activeItemConfigFlags || {}),
+      });
       decompScriptsRef.current = targetScr;
 
       modifiedMapsRef.current.clear();
@@ -364,6 +389,7 @@ export function App() {
       sessionTouchedMapKeysRef.current.clear();
       historyMapRef.current.clear();
       setEngine(eng);
+      setItemRevision((r) => r + 1);
       setRomSourceLabel(label);
 
       modifiedMapsRef.current.set(startMap.key, startMap);
@@ -377,12 +403,22 @@ export function App() {
 
       if (persistCache) {
         const isBuiltInBase = overrideManifest === builtInManifestRef.current;
-        await saveWorkingRomToCache(
-          eng.rom,
-          label,
-          isBuiltInBase ? null : overrideManifest !== undefined ? eng.manifest : eng.autoRelocatedTables ? eng.manifest : undefined,
-          isBuiltInBase ? null : overrideScripts !== undefined ? overrideScripts : undefined
-        );
+        const manifestToPersist = isBuiltInBase
+          ? eng.autoRelocatedTables
+            ? eng.manifest
+            : null
+          : overrideManifest !== undefined
+            ? eng.manifest
+            : eng.autoRelocatedTables
+              ? eng.manifest
+              : null;
+        const scriptsToPersist =
+          overrideScripts === null || overrideScripts === builtInScriptsRef.current
+            ? null
+            : overrideScripts !== undefined
+              ? overrideScripts
+              : undefined;
+        await saveWorkingRomToCache(eng.rom, label, manifestToPersist, scriptsToPersist);
       }
       if (eng.autoRelocatedTables && !overrideScripts) {
         notify(
@@ -415,6 +451,10 @@ export function App() {
       setConfigFlags({
         ...DEFAULT_CONFIG_FLAGS,
         ...(baseMf.activeConfigFlags || {}),
+      });
+      setItemConfigFlags({
+        ...DEFAULT_ITEM_CONFIG_FLAGS,
+        ...(baseMf.activeItemConfigFlags || {}),
       });
       await mountRomBuffer(
         romBytes,
@@ -480,7 +520,7 @@ export function App() {
         return;
       }
       const buf = new Uint8Array(arrayBuf);
-      await mountRomBuffer(buf, file.name, true);
+      await mountRomBuffer(buf, file.name, true, builtInManifestRef.current, null);
     } catch (err: any) {
       const msg = err?.message || String(err);
       setBootError(msg);
@@ -621,9 +661,12 @@ export function App() {
         showRomManagerModal ||
         showDecompSyncModal ||
         showAddNpcWizard ||
+        showItemWorkshopModal ||
+        sourceIdeLaunch !== null ||
         artStudioLaunch !== null ||
         scriptEditorNpcIdx !== undefined ||
-        emulatorRomBytes
+        emulatorRomBytes ||
+        isDownloadingRom
       ) {
         return;
       }
@@ -648,10 +691,106 @@ export function App() {
     showRomManagerModal,
     showDecompSyncModal,
     showAddNpcWizard,
+    showItemWorkshopModal,
+    sourceIdeLaunch,
     artStudioLaunch,
     scriptEditorNpcIdx,
     emulatorRomBytes,
+    isDownloadingRom,
   ]);
+
+  // Unified helper so every entry point computes live summary counts before opening DecompSyncModal
+  const openDecompSyncModal = useCallback(() => {
+    if (!engine || !manifest) return;
+    const modMaps: string[] = [];
+    const modTiles = new Set<string>();
+    const modScripts: string[] = [];
+    const modWilds: string[] = [];
+    for (const k of sessionTouchedMapKeysRef.current) {
+      const m = modifiedMapsRef.current.get(k);
+      if (!m) continue;
+      modMaps.push(m.name);
+      if (m.secondaryTilesetDirty || m.secondaryTileset.isCustomAllocated) {
+        modTiles.add(m.secondaryTileset.name);
+      }
+      if (m.scriptsDirty) modScripts.push(m.name);
+      if (m.wildEncountersDirty) modWilds.push(m.name);
+    }
+    const baseFlags = {
+      ...DEFAULT_CONFIG_FLAGS,
+      ...(manifest.activeConfigFlags || {}),
+    };
+    let changedCfg = 0;
+    for (const key of Object.keys(DEFAULT_CONFIG_FLAGS) as (keyof StudioConfigFlags)[]) {
+      if (configFlags[key] !== baseFlags[key]) changedCfg++;
+    }
+    const baseItemFlags = {
+      ...DEFAULT_ITEM_CONFIG_FLAGS,
+      ...(manifest.activeItemConfigFlags || {}),
+    };
+    let changedItemCfg = 0;
+    for (const key of Object.keys(DEFAULT_ITEM_CONFIG_FLAGS) as (keyof StudioItemConfigFlags)[]) {
+      if (itemConfigFlags[key] !== baseItemFlags[key]) changedItemCfg++;
+    }
+    setDecompSummary({
+      modifiedMaps: modMaps,
+      modifiedTilesets: Array.from(modTiles),
+      modifiedScripts: modScripts,
+      modifiedWilds: modWilds,
+      modifiedNpcSprites: engine.editedNpcSprites.size,
+      modifiedPokemonSprites: engine.editedPokemonSprites.size,
+      modifiedItems: engine.editedItems.size,
+      changedItemConfigCount: changedItemCfg,
+      changedConfigCount: changedCfg,
+    });
+    setShowDecompSyncModal(true);
+  }, [configFlags, engine, itemConfigFlags, manifest]);
+
+  // Unified items list for AddNpcWizard & ScriptEditor: 16 custom global items first (with live custom names!), then featured staples, then all 870+ items!
+  const effectiveItemsList = useMemo<RhhItemOption[]>(() => {
+    void itemRevision;
+    const out: RhhItemOption[] = [];
+    const seen = new Set<string>();
+
+    // 1. Custom global item slots 1..16 (highlighted at top!)
+    for (let slot = 1; slot <= 16; slot++) {
+      const macro = `ITEM_STUDIO_CUSTOM_${slot}`;
+      const id = engine ? engine.getCustomItemSlotId(slot) : 873 + slot;
+      const edited = engine?.editedItems.get(id);
+      const fromMf = manifest?.constants.items?.find((x) => x.name === macro);
+      const label = edited?.name
+        ? `★ ${edited.name} (原创#${slot})`
+        : fromMf?.cn || `★ 原创全局道具 ${slot}`;
+      out.push({ id, name: macro, cn: label });
+      seen.add(macro);
+    }
+
+    // 2. Featured items from manifest (popular balls, candies, potions, charms)
+    for (const it of manifest?.constants.items || []) {
+      if (seen.has(it.name)) continue;
+      const edited = engine?.editedItems.get(it.id);
+      out.push({
+        id: it.id,
+        name: it.name,
+        cn: edited?.nameDirty ? `${edited.name} (${it.cn})` : it.cn,
+      });
+      seen.add(it.name);
+    }
+
+    // 3. Full 870+ bilingual item catalog
+    for (const it of itemsCatalog) {
+      if (seen.has(it.macro)) continue;
+      const edited = engine?.editedItems.get(it.id);
+      out.push({
+        id: it.id,
+        name: it.macro,
+        cn: edited?.nameDirty ? `${edited.name} (${it.cn})` : it.cn,
+      });
+      seen.add(it.macro);
+    }
+
+    return out;
+  }, [engine, itemRevision, itemsCatalog, manifest]);
 
   // ==================== REBUILD ATLAS & RENDER PALETTE / BORDER / MAP ====================
   const primaryTileset = activeMap?.primaryTileset ?? null;
@@ -1571,6 +1710,27 @@ export function App() {
               : ''}
           </button>
 
+          {/* Global Item Workshop: 16 Custom Global Items + 870+ Item Editor + Global Item Rules */}
+          <button
+            className="btn btn-sm btn-amber"
+            id="btn-open-item-workshop"
+            onClick={() => setShowItemWorkshopModal(true)}
+            title="全局道具工坊：16个原创神器槽（随身医疗/PC/商店/传送石）+ 870+道具属性与24×24图标 + 无限TM/全队学习装置开关"
+          >
+            <Backpack size={14} /> 道具工坊
+            {engine.editedItems.size > 0 ? ` (${engine.editedItems.size})` : ''}
+          </button>
+
+          {/* Free In-Browser Decomp Source Code IDE (Browse & Edit ANY C/H/Script in Repo!) */}
+          <button
+            className="btn btn-sm"
+            id="btn-open-source-ide"
+            onClick={() => setSourceIdeLaunch({})}
+            title="自由源码工坊：直连私有仓库浏览、搜索、手机分段编辑任意 C / H / 脚本源码并打包原子提交"
+          >
+            <Code2 size={14} /> 源码工坊
+          </button>
+
           {/* Import Other Map Tiles */}
           <button
             className="btn btn-sm btn-amber"
@@ -1601,42 +1761,12 @@ export function App() {
             <RotateCcw size={14} /> 恢复原版
           </button>
 
-          {/* Unified Decomp Sync & Cloud Build (Maps + Tilesets + Scripts + Wilds + Sprites + Followers/C Systems) */}
+          {/* Unified Decomp Sync & Cloud Build (Maps + Tilesets + Scripts + Wilds + Sprites + Items + Followers/C Systems) */}
           <button
             className="btn btn-sm btn-primary"
             id="btn-decomp-sync"
-            onClick={() => {
-              const modMaps: string[] = [];
-              const modTiles = new Set<string>();
-              const modScripts: string[] = [];
-              const modWilds: string[] = [];
-              for (const k of sessionTouchedMapKeysRef.current) {
-                const m = modifiedMapsRef.current.get(k);
-                if (!m) continue;
-                modMaps.push(m.name);
-                if (m.secondaryTilesetDirty || m.secondaryTileset.isCustomAllocated) {
-                  modTiles.add(m.secondaryTileset.name);
-                }
-                if (m.scriptsDirty) modScripts.push(m.name);
-                if (m.wildEncountersDirty) modWilds.push(m.name);
-              }
-              const baseFlags = manifest.activeConfigFlags || DEFAULT_CONFIG_FLAGS;
-              let changedCfg = 0;
-              for (const key of Object.keys(DEFAULT_CONFIG_FLAGS) as (keyof StudioConfigFlags)[]) {
-                if (configFlags[key] !== baseFlags[key]) changedCfg++;
-              }
-              setDecompSummary({
-                modifiedMaps: modMaps,
-                modifiedTilesets: Array.from(modTiles),
-                modifiedScripts: modScripts,
-                modifiedWilds: modWilds,
-                modifiedNpcSprites: engine.editedNpcSprites.size,
-                modifiedPokemonSprites: engine.editedPokemonSprites.size,
-                changedConfigCount: changedCfg,
-              });
-              setShowDecompSyncModal(true);
-            }}
-            title="将地图、图块、NPC脚本、人物四向图、宝可梦贴图、野生精灵与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
+            onClick={openDecompSyncModal}
+            title="将地图、图块、NPC脚本、全局道具、人物四向图、宝可梦贴图、野生精灵与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
           >
             <GitBranch size={14} /> 源码合体
             {hasGhToken && (
@@ -1651,8 +1781,17 @@ export function App() {
                 }}
               />
             )}
-            {historyUi.touchedCount + engine.editedNpcSprites.size + engine.editedPokemonSprites.size > 0
-              ? ` (${historyUi.touchedCount + engine.editedNpcSprites.size + engine.editedPokemonSprites.size})`
+            {historyUi.touchedCount +
+              engine.editedNpcSprites.size +
+              engine.editedPokemonSprites.size +
+              engine.editedItems.size >
+            0
+              ? ` (${
+                  historyUi.touchedCount +
+                  engine.editedNpcSprites.size +
+                  engine.editedPokemonSprites.size +
+                  engine.editedItems.size
+                })`
               : ''}
           </button>
 
@@ -2360,7 +2499,7 @@ export function App() {
                       </div>
                       <button
                         className="btn btn-sm btn-primary"
-                        onClick={() => setShowDecompSyncModal(true)}
+                        onClick={openDecompSyncModal}
                       >
                         <GitBranch size={12} /> 打开「源码合体」一键载入最新成品与源码
                       </button>
@@ -2690,7 +2829,7 @@ export function App() {
           map={activeMap}
           npcIndex={scriptEditorNpcIdx}
           speciesList={speciesList}
-          itemsList={manifest.constants.items || []}
+          itemsList={effectiveItemsList}
           onSaveScript={({ newScriptsInc, npcIndex, newScriptSymbol }) => {
             applyAtomicMutation(
               npcIndex !== null ? `修改 NPC #${npcIndex + 1} 脚本源码` : `修改 ${activeMap.name} 整图脚本`,
@@ -2715,7 +2854,7 @@ export function App() {
           manifest={manifest}
           map={activeMap}
           speciesList={speciesList}
-          itemsList={manifest.constants.items || []}
+          itemsList={effectiveItemsList}
           onCreateNpc={({ newEvent, appendedScriptSnippet, description, uploadedCustomSheet }) => {
             if (uploadedCustomSheet) {
               engine.applyNpcSpriteSheet(uploadedCustomSheet);
@@ -2757,6 +2896,37 @@ export function App() {
         />
       )}
 
+      {showItemWorkshopModal && (
+        <ItemWorkshopModal
+          engine={engine}
+          manifest={manifest}
+          itemsCatalog={itemsCatalog}
+          speciesList={speciesList}
+          itemConfigFlags={itemConfigFlags}
+          onChangeItemConfigFlags={setItemConfigFlags}
+          onItemsUpdated={() => {
+            setItemRevision((r) => r + 1);
+            void saveWorkingRomToCache(engine.rom, romSourceLabel || 'pokeemerald-rhh.gba');
+          }}
+          onOpenSourceIde={(filePath, searchQuery) => {
+            setShowItemWorkshopModal(false);
+            setSourceIdeLaunch({ filePath, searchQuery });
+          }}
+          onNotify={notify}
+          onClose={() => setShowItemWorkshopModal(false)}
+        />
+      )}
+
+      {sourceIdeLaunch && (
+        <SourceCodeIdeModal
+          initialFilePath={sourceIdeLaunch.filePath}
+          initialSearchQuery={sourceIdeLaunch.searchQuery}
+          onOpenDecompSync={openDecompSyncModal}
+          onNotify={notify}
+          onClose={() => setSourceIdeLaunch(null)}
+        />
+      )}
+
       {showDecompSyncModal && (
         <DecompSyncModal
           configFlags={configFlags}
@@ -2764,6 +2934,7 @@ export function App() {
           customFiles={customFiles}
           onChangeCustomFiles={setCustomFiles}
           summary={decompSummary}
+          onOpenSourceIde={() => setSourceIdeLaunch({})}
           buildPatch={() => {
             const touched: EditableMapState[] = [];
             for (const key of sessionTouchedMapKeysRef.current) {
@@ -2776,9 +2947,11 @@ export function App() {
               speciesList,
               builtInScripts: builtInScriptsRef.current,
               configFlags,
+              itemConfigFlags,
               customFiles,
               editedNpcSprites: Array.from(engine.editedNpcSprites.values()),
               editedPokemonSprites: Array.from(engine.editedPokemonSprites.values()),
+              editedItems: Array.from(engine.editedItems.values()),
               monIconPalettes: engine.readMonIconPalettes(),
             });
           }}

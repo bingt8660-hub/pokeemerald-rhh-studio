@@ -45,6 +45,14 @@ export interface SpeciesEntry {
   en: string;
 }
 
+export interface ItemCatalogEntry {
+  id: number;
+  macro: string;
+  cn: string;
+  en: string;
+  pocket: number; // 0=ITEMS, 1=POKE_BALLS, 2=TM_HM, 3=BERRIES, 4=KEY_ITEMS
+}
+
 export interface StudioConfigFlags {
   OW_FOLLOWERS_ENABLED: boolean;
   OW_FOLLOWERS_BOBBING: boolean;
@@ -56,6 +64,18 @@ export interface StudioConfigFlags {
   FNPC_ENABLE_NPC_FOLLOWERS: boolean;
 }
 
+export interface StudioItemConfigFlags {
+  I_REUSABLE_TMS: boolean;
+  I_EXP_SHARE_GEN6: boolean;
+  I_USE_EVO_HELD_ITEMS_FROM_BAG: boolean;
+  I_SHINY_CHARM_ADDITIONAL_ROLLS: number;
+  I_KEY_ESCAPE_ROPE_GEN8: boolean;
+  I_VITAMIN_NO_CAP: boolean;
+  I_REPEL_LURE_MENU: boolean;
+  I_PREMIER_BALL_ANY_BALL: boolean;
+  I_SELL_HALF_PRICE: boolean;
+}
+
 export interface RhhManifest {
   engine: string;
   builtAt?: string;
@@ -64,6 +84,8 @@ export interface RhhManifest {
   romSize: number;
   freeSpaceStart: number;
   activeConfigFlags?: StudioConfigFlags;
+  activeItemConfigFlags?: Partial<StudioItemConfigFlags>;
+  studioCustomItemScripts?: Record<string, string>;
   tables: {
     gMapGroupsOffset: number;
     gMapLayoutsOffset: number;
@@ -80,6 +102,11 @@ export interface RhhManifest {
     gMonIconPalettesOffset?: number;
     studioCustomGfxStartId?: number;
     studioCustomGfxCount?: number;
+    gItemsInfoOffset?: number;
+    itemInfoSize?: number;
+    itemsCount?: number;
+    studioCustomItemStartId?: number;
+    studioCustomItemCount?: number;
   };
   tilesets: RhhTilesetManifestItem[];
   groups: RhhMapGroupManifest[];
@@ -382,6 +409,50 @@ export interface StudioDecompPatch {
     overworldNormalPal?: RgbColor[];
     overworldShinyPal?: RgbColor[];
   }[];
+  itemConfigFlags?: Partial<StudioItemConfigFlags>;
+  items?: StudioItemPatchEntry[];
+}
+
+export interface StudioItemPatchEntry {
+  itemMacro: string;
+  name?: string;
+  description?: string;
+  price?: number;
+  pocket?: number;
+  importance?: number;
+  notConsumed?: boolean;
+  holdEffectName?: string;
+  holdEffectParam?: number;
+  iconPixelsBase64?: string;
+  iconPalette?: RgbColor[];
+  customScript?: string;
+}
+
+export interface EditableItemData {
+  itemId: number;
+  itemMacro: string;
+  name: string;
+  description: string;
+  price: number;
+  pocket: number; // 0..4
+  importance: number; // 0..3
+  notConsumed: boolean;
+  holdEffect: number;
+  holdEffectParam: number;
+  iconPixels: Uint8Array; // 24x24 indexed 0..15
+  iconPalette: RgbColor[]; // 16 RGB colors
+  customSlotNumber?: number; // 1..16 if ITEM_STUDIO_CUSTOM_N
+  customScript?: string;
+  // Granular dirty flags so partial edits never clobber unrelated fields in src/data/items.h
+  nameDirty: boolean;
+  descriptionDirty: boolean;
+  priceDirty: boolean;
+  pocketDirty: boolean;
+  importanceDirty: boolean;
+  notConsumedDirty: boolean;
+  holdEffectDirty: boolean;
+  iconDirty: boolean;
+  scriptDirty: boolean;
 }
 
 export interface NpcSpriteSheetData {

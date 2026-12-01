@@ -399,3 +399,300 @@ export async function downloadCompiledRunArtifact(
   const zipBuf = await dlResp.arrayBuffer();
   return parseCompiledBuildZip(zipBuf, onProgress);
 }
+
+// ==================== IN-BROWSER DECOMP SOURCE CODE IDE API ====================
+
+export interface RepoCodeFileEntry {
+  path: string;
+  size: number;
+  sha: string;
+}
+
+export interface RepoFileSnapshot {
+  path: string;
+  sha: string;
+  size: number;
+  content: string;
+}
+
+export interface RepoFileCommitEntry {
+  sha: string;
+  message: string;
+  date: string;
+  author: string;
+}
+
+const EDITABLE_TEXT_EXT_RE =
+  /(?:^|\/)(?:Makefile|makefile|.*\.(?:c|h|inc|s|pory|json|txt|md|mk|yml|yaml|ld|cfg|mjs|js|ts|py|sh|pal|in))$/i;
+
+function encodeGitHubRepoPath(filePath: string): string {
+  const clean = filePath.replace(/^\/+/, '').replace(/\/+$/, '').trim();
+  if (!clean || clean.includes('..') || clean.includes('\\')) {
+    throw new Error(`无效的仓库文件路径：${filePath}`);
+  }
+  return clean
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+export function sanitizeRepoFilePath(filePath: string): string {
+  const clean = filePath.replace(/^\/+/, '').replace(/\/+/g, '/').trim();
+  if (!clean || clean.includes('..') || clean.includes('\\') || clean.endsWith('/')) {
+    throw new Error(`无效的文件路径「${filePath}」（不能包含 .. 或以斜杠结尾）`);
+  }
+  return clean;
+}
+
+/**
+ * Fetches the full recursive list of editable source/script/config files from the connected GitHub repo.
+ */
+export async function fetchRepoCodeFileTree(cfg: GitHubSyncConfig): Promise<RepoCodeFileEntry[]> {
+  if (!cfg.token.trim()) throw new Error('请先在「源码合体」中连接 GitHub 私有仓库令牌');
+  const bust = `_t=${Date.now()}`;
+  const resp = await fetch(
+    `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/trees/${encodeURIComponent(cfg.branch)}?recursive=1&${bust}`,
+    { headers: ghHeaders(cfg.token), cache: 'no-store' }
+  );
+  if (!resp.ok) {
+    throw new Error(`拉取仓库文件目录失败 (HTTP ${resp.status})，请检查令牌权限 (Contents: Read & Write)`);
+  }
+  const data = await resp.json();
+  const entries: RepoCodeFileEntry[] = [];
+  for (const item of data.tree || []) {
+    if (item.type !== 'blob' || typeof item.path !== 'string') continue;
+    if (!EDITABLE_TEXT_EXT_RE.test(item.path)) continue;
+    entries.push({
+      path: item.path,
+      size: Number(item.size || 0),
+      sha: String(item.sha || ''),
+    });
+  }
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+  return entries;
+}
+
+/**
+ * Reads any UTF-8 source file from the repository (automatically using Git Blob API for files >1MB!).
+ */
+export async function fetchRepoFileContent(
+  cfg: GitHubSyncConfig,
+  filePath: string,
+  ref?: string
+): Promise<RepoFileSnapshot> {
+  if (!cfg.token.trim()) throw new Error('请先配置 GitHub 仓库访问令牌');
+  const cleanPath = sanitizeRepoFilePath(filePath);
+  const encodedPath = encodeGitHubRepoPath(cleanPath);
+  const targetRef = ref || cfg.branch;
+  const bust = `_t=${Date.now()}`;
+
+  const resp = await fetch(
+    `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/${encodedPath}?ref=${encodeURIComponent(targetRef)}&${bust}`,
+    { headers: ghHeaders(cfg.token), cache: 'no-store' }
+  );
+  if (!resp.ok) {
+    if (resp.status === 404) {
+      throw new Error(`仓库中未找到文件：${cleanPath}`);
+    }
+    throw new Error(`读取源码文件失败 (HTTP ${resp.status})：${cleanPath}`);
+  }
+  const data = await resp.json();
+  if (Array.isArray(data)) {
+    throw new Error(`${cleanPath} 是一个目录而非文件`);
+  }
+  const sha = String(data.sha || '');
+  const size = Number(data.size || 0);
+
+  let rawB64: string | undefined;
+  if (typeof data.content === 'string' && data.encoding === 'base64' && data.content.length > 0) {
+    rawB64 = data.content;
+  } else if (sha) {
+    // Files > 1MB omit `content` in Contents API -> fetch directly via Git Blob API (supports up to 100MB!)
+    const blobResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/blobs/${encodeURIComponent(sha)}?${bust}`,
+      { headers: ghHeaders(cfg.token), cache: 'no-store' }
+    );
+    if (!blobResp.ok) {
+      throw new Error(`拉取大文件 Blob 失败 (HTTP ${blobResp.status})：${cleanPath}`);
+    }
+    const blobData = await blobResp.json();
+    if (typeof blobData.content === 'string' && blobData.encoding === 'base64') {
+      rawB64 = blobData.content;
+    }
+  }
+
+  return {
+    path: cleanPath,
+    sha,
+    size,
+    content: rawB64 ? base64ToUtf8(rawB64) : '',
+  };
+}
+
+/**
+ * Fetches recent commit history for a specific file so the user can inspect or 1-click revert any edit!
+ */
+export async function fetchRepoFileHistory(
+  cfg: GitHubSyncConfig,
+  filePath: string,
+  perPage = 8
+): Promise<RepoFileCommitEntry[]> {
+  if (!cfg.token.trim()) return [];
+  const cleanPath = sanitizeRepoFilePath(filePath);
+  const bust = `_t=${Date.now()}`;
+  const resp = await fetch(
+    `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/commits?path=${encodeURIComponent(cleanPath)}&sha=${encodeURIComponent(cfg.branch)}&per_page=${perPage}&${bust}`,
+    { headers: ghHeaders(cfg.token), cache: 'no-store' }
+  );
+  if (!resp.ok) return [];
+  const list = await resp.json();
+  if (!Array.isArray(list)) return [];
+  return list.map((c: any) => ({
+    sha: String(c.sha || ''),
+    message: String(c.commit?.message || '').split('\n')[0],
+    date: String(c.commit?.author?.date || c.commit?.committer?.date || ''),
+    author: String(c.commit?.author?.name || ''),
+  }));
+}
+
+/**
+ * Atomically commits 1 or more modified/created/deleted source files in a SINGLE Git commit
+ * using the GitHub Git Data API (Blobs -> Tree -> Commit -> Ref), triggering only ONE cloud ROM build!
+ */
+export async function commitMultipleRepoFiles(
+  cfg: GitHubSyncConfig,
+  files: { path: string; content: string | null }[],
+  commitMessage: string
+): Promise<{ commitSha: string; fileCount: number }> {
+  if (!cfg.token.trim()) throw new Error('请先配置 GitHub 仓库访问令牌');
+  if (files.length === 0) throw new Error('没有需要提交的源码文件改动');
+
+  const normalized = files.map((f) => ({
+    path: sanitizeRepoFilePath(f.path),
+    content: f.content,
+  }));
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const bust = `_t=${Date.now()}`;
+    const refUrl = `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/ref/heads/${encodeURIComponent(cfg.branch)}`;
+    const refResp = await fetch(`${refUrl}?${bust}`, {
+      headers: ghHeaders(cfg.token),
+      cache: 'no-store',
+    });
+    if (!refResp.ok) {
+      throw new Error(`读取分支 HEAD 失败 (HTTP ${refResp.status})`);
+    }
+    const refData = await refResp.json();
+    const baseCommitSha = String(refData.object?.sha || '');
+
+    const commitResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/commits/${encodeURIComponent(baseCommitSha)}?${bust}`,
+      { headers: ghHeaders(cfg.token), cache: 'no-store' }
+    );
+    if (!commitResp.ok) {
+      throw new Error(`读取提交树失败 (HTTP ${commitResp.status})`);
+    }
+    const commitData = await commitResp.json();
+    const baseTreeSha = String(commitData.tree?.sha || '');
+    if (!baseCommitSha || !baseTreeSha) {
+      throw new Error('无法解析分支 HEAD 提交或源码树 (返回数据异常)，请稍后重试');
+    }
+
+    // Upload all modified/new blobs in parallel
+    const treeEntries = await Promise.all(
+      normalized.map(async (f) => {
+        if (f.content === null) {
+          return {
+            path: f.path,
+            mode: '100644',
+            type: 'blob',
+            sha: null,
+          };
+        }
+        const blobResp = await fetch(
+          `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/blobs`,
+          {
+            method: 'POST',
+            headers: { ...ghHeaders(cfg.token), 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              content: utf8ToBase64(f.content),
+              encoding: 'base64',
+            }),
+            cache: 'no-store',
+          }
+        );
+        if (!blobResp.ok) {
+          const errText = await blobResp.text();
+          throw new Error(`上传源码文件 ${f.path} 失败 (HTTP ${blobResp.status}): ${errText.slice(0, 140)}`);
+        }
+        const blobData = await blobResp.json();
+        return {
+          path: f.path,
+          mode: '100644',
+          type: 'blob',
+          sha: String(blobData.sha),
+        };
+      })
+    );
+
+    const treeResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/trees`,
+      {
+        method: 'POST',
+        headers: { ...ghHeaders(cfg.token), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base_tree: baseTreeSha,
+          tree: treeEntries,
+        }),
+        cache: 'no-store',
+      }
+    );
+    if (!treeResp.ok) {
+      const errText = await treeResp.text();
+      throw new Error(`构建 Git 源码树失败 (HTTP ${treeResp.status}): ${errText.slice(0, 140)}`);
+    }
+    const newTreeData = await treeResp.json();
+
+    const newCommitResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/commits`,
+      {
+        method: 'POST',
+        headers: { ...ghHeaders(cfg.token), 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: commitMessage,
+          tree: String(newTreeData.sha),
+          parents: [baseCommitSha],
+        }),
+        cache: 'no-store',
+      }
+    );
+    if (!newCommitResp.ok) {
+      const errText = await newCommitResp.text();
+      throw new Error(`创建 Git 提交失败 (HTTP ${newCommitResp.status}): ${errText.slice(0, 140)}`);
+    }
+    const newCommitData = await newCommitResp.json();
+    const newCommitSha = String(newCommitData.sha);
+
+    const patchRefResp = await fetch(
+      `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/git/refs/heads/${encodeURIComponent(cfg.branch)}`,
+      {
+        method: 'PATCH',
+        headers: { ...ghHeaders(cfg.token), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sha: newCommitSha, force: false }),
+        cache: 'no-store',
+      }
+    );
+    if (patchRefResp.ok) {
+      return { commitSha: newCommitSha, fileCount: normalized.length };
+    }
+    if ((patchRefResp.status === 422 || patchRefResp.status === 409) && attempt === 0) {
+      await new Promise((r) => setTimeout(r, 600));
+      continue;
+    }
+    const errText = await patchRefResp.text();
+    throw new Error(`更新分支指向失败 (HTTP ${patchRefResp.status}): ${errText.slice(0, 140)}`);
+  }
+
+  throw new Error('多文件原子提交发生并发冲突，请稍后重试');
+}
+

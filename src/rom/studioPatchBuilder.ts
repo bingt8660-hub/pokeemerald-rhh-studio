@@ -1,7 +1,9 @@
 import JSZip from 'jszip';
+import { getHoldEffectMacroById } from './itemPresets';
 import type {
   CustomSourceFile,
   DecompScriptsBundle,
+  EditableItemData,
   EditableMapState,
   NpcSpriteSheetData,
   PokemonSpriteSetData,
@@ -10,6 +12,8 @@ import type {
   SpeciesEntry,
   StudioConfigFlags,
   StudioDecompPatch,
+  StudioItemConfigFlags,
+  StudioItemPatchEntry,
   WildEncounterAreaData,
 } from './types';
 
@@ -49,7 +53,7 @@ function uint32AttrsToLittleEndianBytes(
 /**
  * Serializes ALL edited maps, imported/custom secondary tilesets, edited NPCs/events/scripts.inc,
  * edited wild Pokémon encounters, edited NPC 4-direction sprite sheets, edited Pokémon sprites/palettes,
- * config header toggles, and custom C files into ONE unified `studio-patch.json`!
+ * edited global items & custom item scripts, config header toggles, and custom C files into ONE unified `studio-patch.json`!
  */
 export function buildUnifiedStudioPatch(params: {
   mapsToExport: EditableMapState[];
@@ -57,9 +61,11 @@ export function buildUnifiedStudioPatch(params: {
   speciesList: SpeciesEntry[];
   builtInScripts?: DecompScriptsBundle | null;
   configFlags?: Partial<StudioConfigFlags>;
+  itemConfigFlags?: Partial<StudioItemConfigFlags>;
   customFiles?: CustomSourceFile[];
   editedNpcSprites?: NpcSpriteSheetData[];
   editedPokemonSprites?: PokemonSpriteSetData[];
+  editedItems?: EditableItemData[];
   monIconPalettes?: RgbColor[][];
 }): StudioDecompPatch {
   const {
@@ -68,9 +74,11 @@ export function buildUnifiedStudioPatch(params: {
     speciesList,
     builtInScripts,
     configFlags,
+    itemConfigFlags,
     customFiles,
     editedNpcSprites,
     editedPokemonSprites,
+    editedItems,
     monIconPalettes,
   } = params;
 
@@ -293,16 +301,51 @@ export function buildUnifiedStudioPatch(params: {
     });
   }
 
+  // 6. Serialize edited global items & custom global item slots (only emitting fields actually modified!)
+  const itemEntries: StudioItemPatchEntry[] = [];
+  for (const it of editedItems || []) {
+    const hasAny =
+      it.nameDirty ||
+      it.descriptionDirty ||
+      it.priceDirty ||
+      it.pocketDirty ||
+      it.importanceDirty ||
+      it.notConsumedDirty ||
+      it.holdEffectDirty ||
+      it.iconDirty ||
+      it.scriptDirty;
+    if (!hasAny) continue;
+    const holdMacro = it.holdEffectDirty ? getHoldEffectMacroById(it.holdEffect) : undefined;
+    itemEntries.push({
+      itemMacro: it.itemMacro,
+      name: it.nameDirty ? it.name : undefined,
+      description: it.descriptionDirty ? it.description : undefined,
+      price: it.priceDirty ? it.price : undefined,
+      pocket: it.pocketDirty ? it.pocket : undefined,
+      importance: it.importanceDirty ? it.importance : undefined,
+      notConsumed: it.notConsumedDirty ? it.notConsumed : undefined,
+      holdEffectName: holdMacro,
+      holdEffectParam: it.holdEffectDirty ? it.holdEffectParam : undefined,
+      iconPixelsBase64: it.iconDirty ? uint8ToBase64(it.iconPixels) : undefined,
+      iconPalette: it.iconDirty
+        ? it.iconPalette.map((c) => [c[0], c[1], c[2]] as RgbColor)
+        : undefined,
+      customScript: it.scriptDirty && it.customScript ? it.customScript : undefined,
+    });
+  }
+
   return {
-    version: 3,
+    version: 4,
     generatedAt: new Date().toISOString(),
     configFlags,
+    itemConfigFlags,
     tilesets: tilesetsByName.size > 0 ? Array.from(tilesetsByName.values()) : undefined,
     maps: mapEntries.length > 0 ? mapEntries : undefined,
     wildEncounters: wildEntries.length > 0 ? wildEntries : undefined,
     customFiles: customFiles && customFiles.length > 0 ? customFiles : undefined,
     npcSprites: npcSpriteEntries.length > 0 ? npcSpriteEntries : undefined,
     pokemonSprites: pkmnSpriteEntries.length > 0 ? pkmnSpriteEntries : undefined,
+    items: itemEntries.length > 0 ? itemEntries : undefined,
   };
 }
 
@@ -437,16 +480,53 @@ export function mergeStudioPatches(
     );
   }
 
+  // 7. Field-level merge edited global items & custom item slots by itemMacro
+  const itemsMap = new Map<string, StudioItemPatchEntry>();
+  for (const it of prev.items || []) {
+    if (it?.itemMacro) itemsMap.set(it.itemMacro, it);
+  }
+  for (const it of incoming.items || []) {
+    if (!it?.itemMacro) continue;
+    const oldIt = itemsMap.get(it.itemMacro);
+    itemsMap.set(
+      it.itemMacro,
+      oldIt
+        ? {
+            ...oldIt,
+            ...it,
+            name: it.name !== undefined ? it.name : oldIt.name,
+            description: it.description !== undefined ? it.description : oldIt.description,
+            price: it.price !== undefined ? it.price : oldIt.price,
+            pocket: it.pocket !== undefined ? it.pocket : oldIt.pocket,
+            importance: it.importance !== undefined ? it.importance : oldIt.importance,
+            notConsumed: it.notConsumed !== undefined ? it.notConsumed : oldIt.notConsumed,
+            holdEffectName: it.holdEffectName !== undefined ? it.holdEffectName : oldIt.holdEffectName,
+            holdEffectParam: it.holdEffectParam !== undefined ? it.holdEffectParam : oldIt.holdEffectParam,
+            iconPixelsBase64: it.iconPixelsBase64 !== undefined ? it.iconPixelsBase64 : oldIt.iconPixelsBase64,
+            iconPalette: it.iconPalette !== undefined ? it.iconPalette : oldIt.iconPalette,
+            customScript: it.customScript !== undefined ? it.customScript : oldIt.customScript,
+          }
+        : it
+    );
+  }
+
+  const itemConfigFlags =
+    prev.itemConfigFlags || incoming.itemConfigFlags
+      ? { ...(prev.itemConfigFlags || {}), ...(incoming.itemConfigFlags || {}) }
+      : undefined;
+
   return {
-    version: Math.max(prev.version || 1, incoming.version || 1, 3),
+    version: Math.max(prev.version || 1, incoming.version || 1, 4),
     generatedAt: incoming.generatedAt || new Date().toISOString(),
     configFlags,
+    itemConfigFlags,
     tilesets: tilesetsMap.size > 0 ? Array.from(tilesetsMap.values()) : undefined,
     maps: mapsMap.size > 0 ? Array.from(mapsMap.values()) : undefined,
     wildEncounters: wildMap.size > 0 ? Array.from(wildMap.values()) : undefined,
     customFiles: filesMap.size > 0 ? Array.from(filesMap.values()) : undefined,
     npcSprites: npcMap.size > 0 ? Array.from(npcMap.values()) : undefined,
     pokemonSprites: pkmnMap.size > 0 ? Array.from(pkmnMap.values()) : undefined,
+    items: itemsMap.size > 0 ? Array.from(itemsMap.values()) : undefined,
   };
 }
 

@@ -433,7 +433,11 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
         : gfxId;
 
     const newEvent: ObjectEventData = {
-      localId: map.objectEvents.length + 1,
+      // Unique localId even if earlier NPCs were deleted (avoids two NPCs sharing one LOCALID in ROM)
+      localId: Math.min(
+        255,
+        Math.max(map.objectEvents.length, ...map.objectEvents.map((e) => e.localId || 0)) + 1
+      ),
       graphicsId: finalGfxId,
       kind: 0,
       x: Math.max(0, Math.min(map.width - 1, posX)),
@@ -620,18 +624,30 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
                       />
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', maxHeight: 68, overflowY: 'auto' }}>
-                    {filteredItems.slice(0, 16).map((it) => (
-                      <button
-                        key={it.name}
-                        type="button"
-                        className={`btn btn-sm ${itemMacro === it.name ? 'active' : ''}`}
-                        style={{ height: 24, fontSize: 11.5 }}
-                        onClick={() => setItemMacro(it.name)}
-                      >
-                        {it.cn || it.name}
-                      </button>
-                    ))}
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', maxHeight: 96, overflowY: 'auto' }}>
+                    {filteredItems.slice(0, 32).map((it) => {
+                      const isCustom = it.name.startsWith('ITEM_STUDIO_CUSTOM_');
+                      return (
+                        <button
+                          key={it.name}
+                          type="button"
+                          className={`btn btn-sm ${itemMacro === it.name ? 'active' : ''}`}
+                          style={{
+                            height: 24,
+                            fontSize: 11.5,
+                            color: isCustom && itemMacro !== it.name ? 'var(--accent-amber)' : undefined,
+                            borderColor: isCustom && itemMacro !== it.name ? 'hsla(38, 92%, 56%, 0.45)' : undefined,
+                          }}
+                          onClick={() => {
+                            setItemMacro(it.name);
+                            // Custom global tools are usually one-of-a-kind key items
+                            if (isCustom) setItemQty(1);
+                          }}
+                        >
+                          {it.cn || it.name}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -907,7 +923,13 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
             <div style={{ fontWeight: 600, fontSize: 13 }}>
               第 3 步：初始站位与朝向（放置后也可在地图画布上直接拖动位置）
             </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '90px 90px 1fr', gap: 8 }}>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'minmax(64px, 80px) minmax(64px, 80px) minmax(0, 1fr)',
+                gap: 8,
+              }}
+            >
               <div>
                 <label className="field-lbl">X 坐标</label>
                 <input

@@ -52,8 +52,11 @@ interface DecompSyncModalProps {
     modifiedWilds: string[];
     modifiedNpcSprites?: number;
     modifiedPokemonSprites?: number;
+    modifiedItems?: number;
+    changedItemConfigCount?: number;
     changedConfigCount: number;
   };
+  onOpenSourceIde?: () => void;
   buildPatch: () => StudioDecompPatch;
   onHotLoadCompiledBuild: (payload: {
     romBytes: Uint8Array;
@@ -122,6 +125,7 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
   customFiles,
   onChangeCustomFiles,
   summary,
+  onOpenSourceIde,
   buildPatch,
   onHotLoadCompiledBuild,
   onTokenConfiguredChange,
@@ -130,7 +134,7 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
 }) => {
   const [tab, setTab] = useState<'cloud' | 'config' | 'custom'>('cloud');
   const [ghCfg, setGhCfg] = useState<GitHubSyncConfig>(() => loadSavedGitHubConfig());
-  const [commitMsg, setCommitMsg] = useState<string>('更新地图、图块、NPC脚本、人物四向图与宝可梦贴图');
+  const [commitMsg, setCommitMsg] = useState<string>('更新地图、NPC脚本、全局道具、人物四向图与宝可梦贴图');
   const [busyMsg, setBusyMsg] = useState<string>('');
   const [errMsg, setErrMsg] = useState<string>('');
   const [runs, setRuns] = useState<WorkflowRunStatus[]>([]);
@@ -329,7 +333,7 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
         style={{ width: 'min(860px, 100%)', maxHeight: '92vh' }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="panel-head" style={{ height: 44, padding: '0 14px' }}>
+        <div className="panel-head" style={{ minHeight: 44, padding: '6px 14px', flexShrink: 0, flexWrap: 'wrap' }}>
           <span style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-primary)', fontSize: 13.5 }}>
             <GitBranch size={16} color="var(--accent-jade-bright)" />
             反编译合体工程中心 · 地图 + 图块 + 脚本 + 野生精灵 + C系统 一体化编译
@@ -384,6 +388,9 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
               </span>
               <span className="badge" style={(summary.modifiedPokemonSprites || 0) > 0 ? { color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' } : undefined}>
                 宝可梦贴图: {summary.modifiedPokemonSprites || 0} 只
+              </span>
+              <span className="badge" style={(summary.modifiedItems || 0) > 0 || (summary.changedItemConfigCount || 0) > 0 ? { color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' } : undefined}>
+                全局道具/规则: {summary.modifiedItems || 0} 项 / {summary.changedItemConfigCount || 0} 开关
               </span>
               <span className="badge">
                 精灵跟随: {configFlags.OW_FOLLOWERS_ENABLED ? '已开启 🐾' : '关闭'}
@@ -660,7 +667,7 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
                             <span style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 5 }}>
                               {isRunning ? (
-                                <Loader2 size={13} />
+                                <Loader2 size={13} className="spin" />
                               ) : isOk ? (
                                 <CheckCircle2 size={13} color="var(--accent-jade-bright)" />
                               ) : (
@@ -723,6 +730,34 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
 
           {tab === 'custom' && (
             <div className="card-box">
+              {onOpenSourceIde && (
+                <div
+                  className="card-box"
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    background: 'var(--accent-jade-soft)',
+                    borderColor: 'hsla(156, 68%, 48%, 0.4)',
+                  }}
+                >
+                  <span style={{ fontSize: 12, color: 'var(--accent-jade-bright)' }}>
+                    💻 想直接浏览并修改仓库里现有的 <code>src/data/items.h</code>、<code>src/item_use.c</code>、<code>src/start_menu.c</code> 等任意文件？
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => {
+                      onClose();
+                      onOpenSourceIde();
+                    }}
+                  >
+                    <Code2 size={13} /> 打开「自由源码工坊」
+                  </button>
+                </div>
+              )}
               <div style={{ fontWeight: 600, fontSize: 13.5 }}>
                 自定义 C 新系统 / `.pory` 扩展源码管理（同步落盘到你的私有反编译仓）
               </div>
@@ -805,7 +840,7 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
                 gap: 8,
               }}
             >
-              <Loader2 size={15} /> {busyMsg}
+              <Loader2 size={15} className="spin" /> {busyMsg}
             </div>
           )}
 

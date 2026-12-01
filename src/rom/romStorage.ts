@@ -1,4 +1,4 @@
-import type { DecompScriptsBundle, RhhManifest, SpeciesEntry } from './types';
+import type { DecompScriptsBundle, ItemCatalogEntry, RhhManifest, SpeciesEntry } from './types';
 
 const DB_NAME = 'rhh_emerald_studio_db_v1';
 const STORE_NAME = 'rom_blobs';
@@ -225,6 +225,14 @@ export async function fetchSpeciesList(): Promise<SpeciesEntry[]> {
   const resp = await fetch(resolvePublicUrl('rom/rhh-species.json'));
   if (!resp.ok) {
     throw new Error(`加载宝可梦全世代图鉴词库失败 (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function fetchItemsList(): Promise<ItemCatalogEntry[]> {
+  const resp = await fetch(resolvePublicUrl('rom/rhh-items.json'));
+  if (!resp.ok) {
+    throw new Error(`加载全局道具词库失败 (HTTP ${resp.status})`);
   }
   return resp.json();
 }
