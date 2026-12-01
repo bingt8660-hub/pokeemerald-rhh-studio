@@ -5,6 +5,7 @@ import type {
   DecompScriptsBundle,
   EditableItemData,
   EditableMapState,
+  EditableTrainerData,
   NpcSpriteSheetData,
   PokemonSpriteSetData,
   RgbColor,
@@ -14,8 +15,58 @@ import type {
   StudioDecompPatch,
   StudioItemConfigFlags,
   StudioItemPatchEntry,
+  StudioUiThemePatch,
   WildEncounterAreaData,
 } from './types';
+
+function cloneTrainerForPatch(tr: EditableTrainerData): EditableTrainerData {
+  return {
+    ...tr,
+    items: Array.isArray(tr.items) ? [...tr.items] : [],
+    ai: Array.isArray(tr.ai) ? [...tr.ai] : [],
+    party: Array.isArray(tr.party)
+      ? tr.party.map((mon) => ({
+          ...mon,
+          ivs: mon.ivs ? { ...mon.ivs } : undefined,
+          evs: mon.evs ? { ...mon.evs } : undefined,
+          moves: Array.isArray(mon.moves) ? [...mon.moves] : [],
+        }))
+      : [],
+  };
+}
+
+function cloneUiThemeForPatch(theme: StudioUiThemePatch): StudioUiThemePatch {
+  const cloned: StudioUiThemePatch = {
+    swshIconMenu: Boolean(theme.swshIconMenu),
+    dialogueStyle: theme.dialogueStyle,
+    defaultFrame: theme.defaultFrame,
+  };
+  if (theme.dialogueMessageBox) {
+    cloned.dialogueMessageBox = {
+      pixelsBase64: theme.dialogueMessageBox.pixelsBase64,
+      palette: theme.dialogueMessageBox.palette.map((c) => [c[0], c[1], c[2]] as RgbColor),
+    };
+  }
+  if (theme.dialogueFrame1) {
+    cloned.dialogueFrame1 = {
+      pixelsBase64: theme.dialogueFrame1.pixelsBase64,
+      palette: theme.dialogueFrame1.palette.map((c) => [c[0], c[1], c[2]] as RgbColor),
+    };
+  }
+  if (theme.menuIconsPalette) {
+    cloned.menuIconsPalette = theme.menuIconsPalette.map((c) => [c[0], c[1], c[2]] as RgbColor);
+  }
+  if (theme.menuIcons) {
+    const icons: Record<string, string> = {};
+    for (const [k, v] of Object.entries(theme.menuIcons)) {
+      if (typeof v === 'string') icons[k] = v;
+    }
+    if (Object.keys(icons).length > 0) {
+      cloned.menuIcons = icons;
+    }
+  }
+  return cloned;
+}
 
 function uint8ToBase64(bytes: Uint8Array): string {
   let bin = '';
@@ -53,7 +104,8 @@ function uint32AttrsToLittleEndianBytes(
 /**
  * Serializes ALL edited maps, imported/custom secondary tilesets, edited NPCs/events/scripts.inc,
  * edited wild Pokémon encounters, edited NPC 4-direction sprite sheets, edited Pokémon sprites/palettes,
- * edited global items & custom item scripts, config header toggles, and custom C files into ONE unified `studio-patch.json`!
+ * edited global items & custom item scripts, edited trainers, custom UI theme/dialogue boxes/menu icons,
+ * config header toggles, and custom C files into ONE unified `studio-patch.json` (version 5)!
  */
 export function buildUnifiedStudioPatch(params: {
   mapsToExport: EditableMapState[];
@@ -67,6 +119,8 @@ export function buildUnifiedStudioPatch(params: {
   editedPokemonSprites?: PokemonSpriteSetData[];
   editedItems?: EditableItemData[];
   monIconPalettes?: RgbColor[][];
+  editedTrainers?: EditableTrainerData[];
+  uiTheme?: StudioUiThemePatch | null;
 }): StudioDecompPatch {
   const {
     mapsToExport,
@@ -80,6 +134,8 @@ export function buildUnifiedStudioPatch(params: {
     editedPokemonSprites,
     editedItems,
     monIconPalettes,
+    editedTrainers,
+    uiTheme,
   } = params;
 
   const speciesMacroById = new Map<number, string>();
@@ -334,8 +390,14 @@ export function buildUnifiedStudioPatch(params: {
     });
   }
 
+  const trainerEntries =
+    editedTrainers && editedTrainers.length > 0
+      ? editedTrainers.filter((tr) => Boolean(tr?.macro)).map(cloneTrainerForPatch)
+      : undefined;
+  const uiThemeEntry = uiTheme ? cloneUiThemeForPatch(uiTheme) : undefined;
+
   return {
-    version: 4,
+    version: 5,
     generatedAt: new Date().toISOString(),
     configFlags,
     itemConfigFlags,
@@ -346,6 +408,8 @@ export function buildUnifiedStudioPatch(params: {
     npcSprites: npcSpriteEntries.length > 0 ? npcSpriteEntries : undefined,
     pokemonSprites: pkmnSpriteEntries.length > 0 ? pkmnSpriteEntries : undefined,
     items: itemEntries.length > 0 ? itemEntries : undefined,
+    trainers: trainerEntries && trainerEntries.length > 0 ? trainerEntries : undefined,
+    uiTheme: uiThemeEntry,
   };
 }
 
@@ -515,8 +579,60 @@ export function mergeStudioPatches(
       ? { ...(prev.itemConfigFlags || {}), ...(incoming.itemConfigFlags || {}) }
       : undefined;
 
+  // 8. Merge edited trainers by macro (preserve earlier edited trainers; incoming wins on same macro)
+  const trainersMap = new Map<string, EditableTrainerData>();
+  for (const tr of prev.trainers || []) {
+    if (tr?.macro) trainersMap.set(tr.macro, cloneTrainerForPatch(tr));
+  }
+  for (const tr of incoming.trainers || []) {
+    if (tr?.macro) trainersMap.set(tr.macro, cloneTrainerForPatch(tr));
+  }
+
+  // 9. Field-level merge UI theme patch (preserve prior custom artwork/icons unless overwritten by incoming)
+  let uiTheme: StudioUiThemePatch | undefined;
+  if (incoming.uiTheme && prev.uiTheme) {
+    const mergedMenuIcons: Record<string, string> = {};
+    for (const [k, v] of Object.entries(prev.uiTheme.menuIcons || {})) {
+      if (typeof v === 'string') mergedMenuIcons[k] = v;
+    }
+    for (const [k, v] of Object.entries(incoming.uiTheme.menuIcons || {})) {
+      if (typeof v === 'string') mergedMenuIcons[k] = v;
+    }
+    uiTheme = cloneUiThemeForPatch({
+      swshIconMenu:
+        incoming.uiTheme.swshIconMenu !== undefined
+          ? incoming.uiTheme.swshIconMenu
+          : prev.uiTheme.swshIconMenu,
+      dialogueStyle:
+        incoming.uiTheme.dialogueStyle !== undefined
+          ? incoming.uiTheme.dialogueStyle
+          : prev.uiTheme.dialogueStyle,
+      defaultFrame:
+        incoming.uiTheme.defaultFrame !== undefined
+          ? incoming.uiTheme.defaultFrame
+          : prev.uiTheme.defaultFrame,
+      dialogueMessageBox:
+        incoming.uiTheme.dialogueMessageBox !== undefined
+          ? incoming.uiTheme.dialogueMessageBox
+          : prev.uiTheme.dialogueMessageBox,
+      dialogueFrame1:
+        incoming.uiTheme.dialogueFrame1 !== undefined
+          ? incoming.uiTheme.dialogueFrame1
+          : prev.uiTheme.dialogueFrame1,
+      menuIconsPalette:
+        incoming.uiTheme.menuIconsPalette !== undefined
+          ? incoming.uiTheme.menuIconsPalette
+          : prev.uiTheme.menuIconsPalette,
+      menuIcons: Object.keys(mergedMenuIcons).length > 0 ? mergedMenuIcons : undefined,
+    });
+  } else if (incoming.uiTheme) {
+    uiTheme = cloneUiThemeForPatch(incoming.uiTheme);
+  } else if (prev.uiTheme) {
+    uiTheme = cloneUiThemeForPatch(prev.uiTheme);
+  }
+
   return {
-    version: Math.max(prev.version || 1, incoming.version || 1, 4),
+    version: Math.max(prev.version || 1, incoming.version || 5),
     generatedAt: incoming.generatedAt || new Date().toISOString(),
     configFlags,
     itemConfigFlags,
@@ -527,6 +643,8 @@ export function mergeStudioPatches(
     npcSprites: npcMap.size > 0 ? Array.from(npcMap.values()) : undefined,
     pokemonSprites: pkmnMap.size > 0 ? Array.from(pkmnMap.values()) : undefined,
     items: itemsMap.size > 0 ? Array.from(itemsMap.values()) : undefined,
+    trainers: trainersMap.size > 0 ? Array.from(trainersMap.values()) : undefined,
+    uiTheme,
   };
 }
 

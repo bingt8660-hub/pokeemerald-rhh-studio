@@ -13,6 +13,7 @@ import type {
   DecompScriptsBundle,
   EditableItemData,
   EditableMapState,
+  EditableTrainerData,
   MapConnectionData,
   MapWildEncounters,
   NpcSpriteSheetData,
@@ -22,6 +23,10 @@ import type {
   RhhManifest,
   StudioConfigFlags,
   StudioItemConfigFlags,
+  StudioUiThemePatch,
+  TrainerCategory,
+  TrainerPartyMon,
+  TrainerStatSpread,
   WarpEventData,
   WildEncounterAreaData,
   WildMonSlot,
@@ -40,6 +45,8 @@ export interface GlobalBackupSummary {
   customFilesCount: number;
   changedConfigCount: number;
   changedItemConfigCount: number;
+  trainersCount?: number;
+  hasUiThemeChanges?: boolean;
   hasAnyChanges: boolean;
   mapNames: string[];
 }
@@ -175,6 +182,8 @@ export interface GlobalBackupPayload {
   configFlags: StudioConfigFlags;
   itemConfigFlags: StudioItemConfigFlags;
   customFiles: CustomSourceFile[];
+  trainers?: EditableTrainerData[];
+  uiTheme?: StudioUiThemePatch | null;
 }
 
 export interface GlobalBackupSnapshot {
@@ -205,6 +214,8 @@ export interface CreateGlobalBackupArgs {
   configFlags: StudioConfigFlags;
   itemConfigFlags: StudioItemConfigFlags;
   customFiles: CustomSourceFile[];
+  editedTrainers?: Record<string, EditableTrainerData>;
+  uiTheme?: StudioUiThemePatch | null;
 }
 
 export interface RestoreGlobalBackupArgs {
@@ -225,6 +236,8 @@ export interface RestoreGlobalBackupResult {
   configFlags: StudioConfigFlags;
   itemConfigFlags: StudioItemConfigFlags;
   customFiles: CustomSourceFile[];
+  restoredTrainers: Record<string, EditableTrainerData>;
+  restoredUiTheme: StudioUiThemePatch | null;
   activeMapKey: string | null;
   warnings: string[];
 }
@@ -239,6 +252,25 @@ const MAX_ITEMS_COUNT = 1200;
 const MAX_NPC_SPRITES_COUNT = 600;
 const MAX_POKEMON_SPRITES_COUNT = 1600;
 const MAX_CUSTOM_FILES_COUNT = 200;
+const MAX_TRAINERS_COUNT = 900;
+const MAX_TRAINER_PARTY_COUNT = 6;
+const MAX_TRAINER_MOVES_COUNT = 4;
+const MAX_TRAINER_ITEMS_COUNT = 8;
+const MAX_TRAINER_AI_COUNT = 64;
+const TRAINER_MACRO_RE = /^TRAINER_[A-Z0-9_]+$/;
+const VALID_TRAINER_CATEGORIES = new Set<TrainerCategory>([
+  'custom',
+  'gym',
+  'elite4',
+  'rival',
+  'boss',
+  'other',
+]);
+const UI_MESSAGE_BOX_PIXELS_LEN = 56 * 16;
+const UI_FRAME1_PIXELS_LEN = 24 * 24;
+const UI_MENU_ICON_PIXELS_LEN = 16 * 16;
+const MAX_UI_MENU_ICONS_COUNT = 32;
+const UI_MENU_ICON_KEY_RE = /^[A-Za-z0-9_]{1,32}$/;
 const MAX_MAP_EVENTS_COUNT = 255;
 const MAX_MAP_CONNECTIONS_COUNT = 16;
 const MAX_TILESET_TILES = 640;
@@ -640,6 +672,89 @@ function countChangedItemConfigFlags(
   return changed;
 }
 
+function cloneStatSpread(spread?: TrainerStatSpread): TrainerStatSpread | undefined {
+  if (!spread) return undefined;
+  const out: TrainerStatSpread = {};
+  if (spread.hp !== undefined) out.hp = spread.hp;
+  if (spread.atk !== undefined) out.atk = spread.atk;
+  if (spread.def !== undefined) out.def = spread.def;
+  if (spread.spa !== undefined) out.spa = spread.spa;
+  if (spread.spd !== undefined) out.spd = spread.spd;
+  if (spread.spe !== undefined) out.spe = spread.spe;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function cloneTrainerPartyMon(mon: TrainerPartyMon): TrainerPartyMon {
+  const cloned: TrainerPartyMon = {
+    species: mon.species,
+    level: mon.level,
+    moves: Array.isArray(mon.moves) ? [...mon.moves] : [],
+  };
+  if (mon.item !== undefined) cloned.item = mon.item;
+  if (mon.ability !== undefined) cloned.ability = mon.ability;
+  if (mon.nature !== undefined) cloned.nature = mon.nature;
+  if (mon.shiny !== undefined) cloned.shiny = mon.shiny;
+  if (mon.teraType !== undefined) cloned.teraType = mon.teraType;
+  const ivs = cloneStatSpread(mon.ivs);
+  if (ivs) cloned.ivs = ivs;
+  const evs = cloneStatSpread(mon.evs);
+  if (evs) cloned.evs = evs;
+  return cloned;
+}
+
+function cloneEditableTrainer(tr: EditableTrainerData): EditableTrainerData {
+  const cloned: EditableTrainerData = {
+    id: tr.id,
+    macro: tr.macro,
+    name: tr.name,
+    trainerClass: tr.trainerClass,
+    pic: tr.pic,
+    gender: tr.gender === 'Female' ? 'Female' : 'Male',
+    music: tr.music,
+    items: Array.isArray(tr.items) ? [...tr.items] : [],
+    doubleBattle: Boolean(tr.doubleBattle),
+    ai: Array.isArray(tr.ai) ? [...tr.ai] : [],
+    party: Array.isArray(tr.party) ? tr.party.map(cloneTrainerPartyMon) : [],
+  };
+  if (tr.cnLabel !== undefined) cloned.cnLabel = tr.cnLabel;
+  if (tr.mugshot !== undefined) cloned.mugshot = tr.mugshot;
+  if (tr.category !== undefined) cloned.category = tr.category;
+  return cloned;
+}
+
+function cloneUiThemePatch(theme: StudioUiThemePatch): StudioUiThemePatch {
+  const cloned: StudioUiThemePatch = {
+    swshIconMenu: Boolean(theme.swshIconMenu),
+    dialogueStyle: theme.dialogueStyle,
+    defaultFrame: theme.defaultFrame,
+  };
+  if (theme.dialogueMessageBox) {
+    cloned.dialogueMessageBox = {
+      pixelsBase64: theme.dialogueMessageBox.pixelsBase64,
+      palette: cloneRgbPalette(theme.dialogueMessageBox.palette),
+    };
+  }
+  if (theme.dialogueFrame1) {
+    cloned.dialogueFrame1 = {
+      pixelsBase64: theme.dialogueFrame1.pixelsBase64,
+      palette: cloneRgbPalette(theme.dialogueFrame1.palette),
+    };
+  }
+  if (theme.menuIconsPalette) {
+    cloned.menuIconsPalette = cloneRgbPalette(theme.menuIconsPalette);
+  }
+  if (theme.menuIcons) {
+    const iconsCopy: Record<string, string> = {};
+    for (const [k, v] of Object.entries(theme.menuIcons)) {
+      if (typeof v === 'string') iconsCopy[k] = v;
+    }
+    if (Object.keys(iconsCopy).length > 0) {
+      cloned.menuIcons = iconsCopy;
+    }
+  }
+  return cloned;
+}
+
 function computeSummaryFromPayload(
   payload: GlobalBackupPayload,
   changedConfigCount: number,
@@ -665,6 +780,8 @@ function computeSummaryFromPayload(
   const npcSpritesCount = payload.npcSprites.length;
   const pokemonSpritesCount = payload.pokemonSprites.length;
   const customFilesCount = payload.customFiles.length;
+  const trainersCount = Array.isArray(payload.trainers) ? payload.trainers.length : 0;
+  const hasUiThemeChanges = Boolean(payload.uiTheme);
 
   const hasAnyChanges =
     mapsCount > 0 ||
@@ -676,7 +793,9 @@ function computeSummaryFromPayload(
     pokemonSpritesCount > 0 ||
     customFilesCount > 0 ||
     changedConfigCount > 0 ||
-    changedItemConfigCount > 0;
+    changedItemConfigCount > 0 ||
+    trainersCount > 0 ||
+    hasUiThemeChanges;
 
   return {
     mapsCount,
@@ -689,6 +808,8 @@ function computeSummaryFromPayload(
     customFilesCount,
     changedConfigCount,
     changedItemConfigCount,
+    trainersCount,
+    hasUiThemeChanges,
     hasAnyChanges,
     mapNames,
   };
@@ -717,6 +838,8 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
     configFlags,
     itemConfigFlags,
     customFiles,
+    editedTrainers,
+    uiTheme,
   } = args;
 
   const createdAt = Date.now();
@@ -805,6 +928,17 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
     content: cf.content,
   }));
 
+  const serializedTrainers: EditableTrainerData[] = editedTrainers
+    ? Object.values(editedTrainers)
+        .filter((tr): tr is EditableTrainerData => Boolean(tr && tr.macro))
+        .sort((a, b) => a.id - b.id || a.macro.localeCompare(b.macro))
+        .map(cloneEditableTrainer)
+    : [];
+
+  const serializedUiTheme: StudioUiThemePatch | null = uiTheme
+    ? cloneUiThemePatch(uiTheme)
+    : null;
+
   const payload: GlobalBackupPayload = {
     maps: serializedMaps,
     items: serializedItems,
@@ -813,6 +947,8 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
     configFlags: clonedConfigFlags,
     itemConfigFlags: clonedItemConfigFlags,
     customFiles: clonedCustomFiles,
+    ...(serializedTrainers.length > 0 ? { trainers: serializedTrainers } : {}),
+    ...(serializedUiTheme ? { uiTheme: serializedUiTheme } : {}),
   };
 
   const changedConfigCount = countChangedConfigFlags(
@@ -1579,6 +1715,270 @@ function validateCustomFiles(raw: unknown): CustomSourceFile[] {
   });
 }
 
+function validateStatSpread(
+  raw: unknown,
+  label: string,
+  min: number,
+  max: number
+): TrainerStatSpread | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!isPlainObject(raw)) {
+    throw new Error(`${label} 数值面板格式损坏（应为对象）`);
+  }
+  const out: TrainerStatSpread = {};
+  const keys: (keyof TrainerStatSpread)[] = ['hp', 'atk', 'def', 'spa', 'spd', 'spe'];
+  for (const k of keys) {
+    if (raw[k] !== undefined) {
+      out[k] = asFiniteInt(raw[k], `${label}.${k}`, min, max);
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function validateTrainerPartyMon(
+  raw: unknown,
+  trainerLabel: string,
+  idx: number
+): TrainerPartyMon {
+  if (!isPlainObject(raw)) {
+    throw new Error(`训练家「${trainerLabel}」第 ${idx + 1} 只宝可梦数据格式损坏`);
+  }
+  const species = asString(raw.species, `训练家「${trainerLabel}」party[${idx}].species`).trim();
+  if (!species) {
+    throw new Error(`训练家「${trainerLabel}」第 ${idx + 1} 只宝可梦 species 不能为空`);
+  }
+  const level = asFiniteInt(raw.level, `训练家「${trainerLabel}」party[${idx}].level`, 1, 100);
+
+  let moves: string[] = [];
+  if (raw.moves !== undefined && raw.moves !== null) {
+    if (!Array.isArray(raw.moves)) {
+      throw new Error(`训练家「${trainerLabel}」第 ${idx + 1} 只宝可梦招式列表损坏（应为数组）`);
+    }
+    if (raw.moves.length > MAX_TRAINER_MOVES_COUNT) {
+      throw new Error(
+        `训练家「${trainerLabel}」第 ${idx + 1} 只宝可梦招式数量超限（${raw.moves.length} > ${MAX_TRAINER_MOVES_COUNT}）`
+      );
+    }
+    moves = raw.moves.map((mv, mIdx) =>
+      asString(mv, `训练家「${trainerLabel}」party[${idx}].moves[${mIdx}]`)
+    );
+  }
+
+  const mon: TrainerPartyMon = { species, level, moves };
+  if (raw.item !== undefined && raw.item !== null) {
+    const val = asString(raw.item, `训练家「${trainerLabel}」party[${idx}].item`);
+    if (val) mon.item = val;
+  }
+  if (raw.ability !== undefined && raw.ability !== null) {
+    const val = asString(raw.ability, `训练家「${trainerLabel}」party[${idx}].ability`);
+    if (val) mon.ability = val;
+  }
+  if (raw.nature !== undefined && raw.nature !== null) {
+    const val = asString(raw.nature, `训练家「${trainerLabel}」party[${idx}].nature`);
+    if (val) mon.nature = val;
+  }
+  if (raw.teraType !== undefined && raw.teraType !== null) {
+    const val = asString(raw.teraType, `训练家「${trainerLabel}」party[${idx}].teraType`);
+    if (val) mon.teraType = val;
+  }
+  if (raw.shiny !== undefined && raw.shiny !== null) {
+    mon.shiny = asBoolean(raw.shiny, false);
+  }
+  const ivs = validateStatSpread(raw.ivs, `训练家「${trainerLabel}」party[${idx}].ivs`, 0, 31);
+  if (ivs) mon.ivs = ivs;
+  const evs = validateStatSpread(raw.evs, `训练家「${trainerLabel}」party[${idx}].evs`, 0, 255);
+  if (evs) mon.evs = evs;
+  return mon;
+}
+
+function validateEditableTrainer(raw: unknown, idx: number): EditableTrainerData {
+  if (!isPlainObject(raw)) {
+    throw new Error(`payload.trainers[${idx}] 格式无效，期望为训练家对象`);
+  }
+  const id = asFiniteInt(raw.id, `trainers[${idx}].id`, 0, 0xffff);
+  const macro = asString(raw.macro, `trainers[${idx}].macro`).trim();
+  if (!TRAINER_MACRO_RE.test(macro)) {
+    throw new Error(
+      `payload.trainers[${idx}].macro 非法训练家宏名：「${macro}」（必须以 TRAINER_ 开头且仅含大写字母/数字/下划线）`
+    );
+  }
+  const name = asString(raw.name, `训练家「${macro}」name`);
+  const trainerClass = asString(raw.trainerClass, `训练家「${macro}」trainerClass`);
+  const pic = asString(raw.pic, `训练家「${macro}」pic`);
+  if (raw.gender !== 'Male' && raw.gender !== 'Female') {
+    throw new Error(`训练家「${macro}」gender 字段无效（期望 Male 或 Female）`);
+  }
+  const gender: 'Male' | 'Female' = raw.gender;
+  const music = asString(raw.music, `训练家「${macro}」music`);
+
+  let items: string[] = [];
+  if (raw.items !== undefined && raw.items !== null) {
+    if (!Array.isArray(raw.items)) {
+      throw new Error(`训练家「${macro}」items 字段格式损坏（应为数组）`);
+    }
+    if (raw.items.length > MAX_TRAINER_ITEMS_COUNT) {
+      throw new Error(
+        `训练家「${macro}」携带道具数量超限（${raw.items.length} > ${MAX_TRAINER_ITEMS_COUNT}）`
+      );
+    }
+    items = raw.items.map((it, itIdx) => asString(it, `训练家「${macro}」items[${itIdx}]`));
+  }
+
+  let ai: string[] = [];
+  if (raw.ai !== undefined && raw.ai !== null) {
+    if (!Array.isArray(raw.ai)) {
+      throw new Error(`训练家「${macro}」ai 标志列表格式损坏（应为数组）`);
+    }
+    if (raw.ai.length > MAX_TRAINER_AI_COUNT) {
+      throw new Error(
+        `训练家「${macro}」ai 标志数量超限（${raw.ai.length} > ${MAX_TRAINER_AI_COUNT}）`
+      );
+    }
+    ai = raw.ai.map((flag, fIdx) => asString(flag, `训练家「${macro}」ai[${fIdx}]`));
+  }
+
+  if (!Array.isArray(raw.party)) {
+    throw new Error(`训练家「${macro}」缺少 party 宝可梦队伍数组`);
+  }
+  if (raw.party.length > MAX_TRAINER_PARTY_COUNT) {
+    throw new Error(
+      `训练家「${macro}」队伍宝可梦数量超限（${raw.party.length} > ${MAX_TRAINER_PARTY_COUNT}）`
+    );
+  }
+  const party = raw.party.map((mon, mIdx) => validateTrainerPartyMon(mon, macro, mIdx));
+
+  const trainer: EditableTrainerData = {
+    id,
+    macro,
+    name,
+    trainerClass,
+    pic,
+    gender,
+    music,
+    items,
+    doubleBattle: asBoolean(raw.doubleBattle, false),
+    ai,
+    party,
+  };
+  if (typeof raw.cnLabel === 'string') trainer.cnLabel = raw.cnLabel;
+  if (typeof raw.mugshot === 'string') trainer.mugshot = raw.mugshot;
+  if (
+    typeof raw.category === 'string' &&
+    VALID_TRAINER_CATEGORIES.has(raw.category as TrainerCategory)
+  ) {
+    trainer.category = raw.category as TrainerCategory;
+  }
+  return trainer;
+}
+
+function validateTrainersArray(raw: unknown): EditableTrainerData[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error('备份文件 payload.trainers 格式损坏（应为数组）');
+  }
+  if (raw.length > MAX_TRAINERS_COUNT) {
+    throw new Error(`备份文件训练家数量超过上限（${raw.length} > ${MAX_TRAINERS_COUNT}）`);
+  }
+  const seenMacros = new Set<string>();
+  const out: EditableTrainerData[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const tr = validateEditableTrainer(raw[i], i);
+    if (seenMacros.has(tr.macro)) {
+      throw new Error(`备份文件包含重复的训练家条目 (${tr.macro})，文件可能已被篡改或损坏`);
+    }
+    seenMacros.add(tr.macro);
+    out.push(tr);
+  }
+  return out;
+}
+
+function validateUiThemePatch(raw: unknown): StudioUiThemePatch | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw)) {
+    throw new Error('备份文件 payload.uiTheme 格式损坏（应为对象或 null）');
+  }
+  const patch: StudioUiThemePatch = {
+    swshIconMenu: asBoolean(raw.swshIconMenu, false),
+    dialogueStyle: asFiniteInt(raw.dialogueStyle ?? 0, 'uiTheme.dialogueStyle', 0, 15),
+    defaultFrame: asFiniteInt(raw.defaultFrame ?? 0, 'uiTheme.defaultFrame', 0, 19),
+  };
+
+  if (raw.dialogueMessageBox !== undefined && raw.dialogueMessageBox !== null) {
+    if (!isPlainObject(raw.dialogueMessageBox)) {
+      throw new Error('备份文件 uiTheme.dialogueMessageBox 格式损坏');
+    }
+    const pixelsBase64 = asString(
+      raw.dialogueMessageBox.pixelsBase64,
+      'uiTheme.dialogueMessageBox.pixelsBase64'
+    );
+    const decoded = b64ToUint8(pixelsBase64);
+    if (decoded.length !== UI_MESSAGE_BOX_PIXELS_LEN) {
+      throw new Error(
+        `UI 对话框底图像素尺寸损坏（期望 56×16 = ${UI_MESSAGE_BOX_PIXELS_LEN} 字节，实际 ${decoded.length} 字节）`
+      );
+    }
+    patch.dialogueMessageBox = {
+      pixelsBase64,
+      palette: validatePalette16(raw.dialogueMessageBox.palette, 'UI 对话框底图'),
+    };
+  }
+
+  if (raw.dialogueFrame1 !== undefined && raw.dialogueFrame1 !== null) {
+    if (!isPlainObject(raw.dialogueFrame1)) {
+      throw new Error('备份文件 uiTheme.dialogueFrame1 格式损坏');
+    }
+    const pixelsBase64 = asString(
+      raw.dialogueFrame1.pixelsBase64,
+      'uiTheme.dialogueFrame1.pixelsBase64'
+    );
+    const decoded = b64ToUint8(pixelsBase64);
+    if (decoded.length !== UI_FRAME1_PIXELS_LEN) {
+      throw new Error(
+        `UI 对话框边框像素尺寸损坏（期望 24×24 = ${UI_FRAME1_PIXELS_LEN} 字节，实际 ${decoded.length} 字节）`
+      );
+    }
+    patch.dialogueFrame1 = {
+      pixelsBase64,
+      palette: validatePalette16(raw.dialogueFrame1.palette, 'UI 对话框边框'),
+    };
+  }
+
+  if (raw.menuIconsPalette !== undefined && raw.menuIconsPalette !== null) {
+    patch.menuIconsPalette = validatePalette16(raw.menuIconsPalette, 'UI 开始菜单图标');
+  }
+
+  if (raw.menuIcons !== undefined && raw.menuIcons !== null) {
+    if (!isPlainObject(raw.menuIcons)) {
+      throw new Error('备份文件 uiTheme.menuIcons 格式损坏（应为键值对对象）');
+    }
+    const entries = Object.entries(raw.menuIcons);
+    if (entries.length > MAX_UI_MENU_ICONS_COUNT) {
+      throw new Error(
+        `UI 开始菜单自定义图标数量超限（${entries.length} > ${MAX_UI_MENU_ICONS_COUNT}）`
+      );
+    }
+    const menuIcons: Record<string, string> = {};
+    for (const [key, val] of entries) {
+      if (!UI_MENU_ICON_KEY_RE.test(key)) {
+        throw new Error(`UI 菜单图标键名非法：「${key}」`);
+      }
+      const b64 = asString(val, `uiTheme.menuIcons.${key}`);
+      const decoded = b64ToUint8(b64);
+      if (decoded.length !== UI_MENU_ICON_PIXELS_LEN) {
+        throw new Error(
+          `UI 菜单图标「${key}」像素尺寸损坏（期望 16×16 = ${UI_MENU_ICON_PIXELS_LEN} 字节，实际 ${decoded.length} 字节）`
+        );
+      }
+      menuIcons[key] = b64;
+    }
+    if (Object.keys(menuIcons).length > 0) {
+      patch.menuIcons = menuIcons;
+    }
+  }
+
+  return patch;
+}
+
 export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapshot {
   if (typeof jsonText !== 'string' || jsonText.trim().length === 0) {
     throw new Error('备份文件内容为空，请选择有效的 RHH Studio 备份 JSON 文件');
@@ -1661,6 +2061,9 @@ export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapsh
     validatedMaps.push(sm);
   }
 
+  const validatedTrainers = validateTrainersArray(rawPayload.trainers);
+  const validatedUiTheme = validateUiThemePatch(rawPayload.uiTheme);
+
   const payload: GlobalBackupPayload = {
     maps: validatedMaps,
     items: rawPayload.items.map((it, i) => validateSerializedItem(it, i)),
@@ -1671,6 +2074,8 @@ export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapsh
     configFlags: validateConfigFlags(rawPayload.configFlags),
     itemConfigFlags: validateItemConfigFlags(rawPayload.itemConfigFlags),
     customFiles: validateCustomFiles(rawPayload.customFiles),
+    ...(validatedTrainers && validatedTrainers.length > 0 ? { trainers: validatedTrainers } : {}),
+    ...(validatedUiTheme ? { uiTheme: validatedUiTheme } : {}),
   };
 
   let createdAt = Date.now();
@@ -2160,6 +2565,38 @@ export function restoreGlobalBackupOntoBase(
     }
   }
 
+  // 6. Restore edited trainers & UI theme (deep-cloned; legacy v1 backups without these fields default cleanly)
+  const restoredTrainers: Record<string, EditableTrainerData> = {};
+  const rawTrainers = snapshot.payload.trainers;
+  if (Array.isArray(rawTrainers)) {
+    const limit = Math.min(rawTrainers.length, MAX_TRAINERS_COUNT);
+    if (rawTrainers.length > MAX_TRAINERS_COUNT) {
+      warnings.push(
+        `备份训练家条目超过安全上限 (${rawTrainers.length} > ${MAX_TRAINERS_COUNT})，仅恢复前 ${MAX_TRAINERS_COUNT} 项`
+      );
+    }
+    for (let i = 0; i < limit; i++) {
+      try {
+        const validated = validateEditableTrainer(rawTrainers[i], i);
+        restoredTrainers[validated.macro] = cloneEditableTrainer(validated);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`跳过损坏的训练家备份条目 #${i + 1}：${msg}`);
+      }
+    }
+  }
+
+  let restoredUiTheme: StudioUiThemePatch | null = null;
+  if (snapshot.payload.uiTheme !== undefined && snapshot.payload.uiTheme !== null) {
+    try {
+      const validated = validateUiThemePatch(snapshot.payload.uiTheme);
+      restoredUiTheme = validated ? cloneUiThemePatch(validated) : null;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`跳过损坏的 UI 主题备份数据：${msg}`);
+    }
+  }
+
   const activeMapKey =
     snapshot.activeMapKey ?? (restoredMaps.size > 0 ? Array.from(restoredMaps.keys())[0] : null);
 
@@ -2170,6 +2607,8 @@ export function restoreGlobalBackupOntoBase(
     configFlags,
     itemConfigFlags,
     customFiles,
+    restoredTrainers,
+    restoredUiTheme,
     activeMapKey,
     warnings,
   };

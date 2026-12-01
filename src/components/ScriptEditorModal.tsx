@@ -13,6 +13,7 @@ import {
   Swords,
   X,
 } from 'lucide-react';
+import { findUnsupportedGbaChars, sanitizeGbaDialogueLines } from '../rom/chineseCharmap';
 import type { EditableMapState, RhhItemOption, SpeciesEntry } from '../rom/types';
 
 interface ScriptEditorModalProps {
@@ -166,10 +167,10 @@ export const ScriptEditorModal: React.FC<ScriptEditorModalProps> = ({
     let extraTextDef = '';
 
     if (kind === 'msg') {
-      const safeMsg = msgText.replace(/"/g, "'").replace(/\r?\n/g, '\\n');
+      const formattedLines = sanitizeGbaDialogueLines(msgText, '你好！欢迎来到未白镇！', 32, 8);
       const lbl = `${sym}_Msg_${uniq}`;
       bodyCmd = `\tmsgbox ${lbl}, MSGBOX_DEFAULT`;
-      extraTextDef = `\n${lbl}:\n\t.string "${safeMsg}$"\n`;
+      extraTextDef = `\n${lbl}:\n${formattedLines}\n`;
     } else if (kind === 'givemon') {
       const lv = Math.max(1, Math.min(100, giftLevel || 5));
       bodyCmd = `\tgivemon ${effectiveGiftSpecies}, ${lv}\n\tplayfanfare MUS_OBTAIN_ITEM\n\twaitfanfare`;
@@ -185,7 +186,7 @@ export const ScriptEditorModal: React.FC<ScriptEditorModalProps> = ({
       extraTextDef = `\n${introLbl}:\n\t.string "Let us battle!$"\n\n${defeatLbl}:\n\t.string "Whoa, you are strong!$"\n`;
     } else if (kind === 'flag') {
       const doneLbl = `${sym}_Done_${uniq}`;
-      bodyCmd = `\tgoto_if_set FLAG_UNUSED_0x264, ${doneLbl}\n\tsetflag FLAG_UNUSED_0x264`;
+      bodyCmd = `\tgoto_if_set FLAG_UNUSED_0x265, ${doneLbl}\n\tsetflag FLAG_UNUSED_0x265`;
       extraTextDef = `\n${doneLbl}:\n\trelease\n\tend\n`;
     }
 
@@ -359,18 +360,23 @@ export const ScriptEditorModal: React.FC<ScriptEditorModalProps> = ({
 
               {/* 1. Dialogue */}
               <div>
-                <label className="field-lbl">💬 对话文本 (英文/数字，原版 GBA 字库默认支持 ASCII)</label>
+                <label className="field-lbl">💬 对话文本（🈶 支持简体中文与英文，自动换行翻页）</label>
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     className="input mono"
                     value={msgText}
                     onChange={(e) => setMsgText(e.target.value)}
-                    placeholder="Hello from RHH!"
+                    placeholder="你好！欢迎来到未白镇！"
                   />
                   <button className="btn btn-sm" onClick={() => insertSnippet('msg')}>
                     <MessageSquarePlus size={13} /> 插入对话
                   </button>
                 </div>
+                {findUnsupportedGbaChars(msgText).length > 0 && (
+                  <div style={{ fontSize: 10.5, color: 'var(--accent-amber)', marginTop: 2 }}>
+                    ⚠️ 以下字符暂不在 4006 字库中：{findUnsupportedGbaChars(msgText).slice(0, 8).join(' ')}
+                  </div>
+                )}
               </div>
 
               {/* 2. Give Pokemon */}

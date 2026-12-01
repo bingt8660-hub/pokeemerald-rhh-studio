@@ -25,8 +25,10 @@ import {
   Search,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Sprout,
   Square,
+  Swords,
   Trash2,
   Undo2,
   X,
@@ -43,6 +45,8 @@ import { ScriptEditorModal } from './components/ScriptEditorModal';
 import { SelectedNpcInspector } from './components/SelectedNpcInspector';
 import { SourceCodeIdeModal } from './components/SourceCodeIdeModal';
 import { TileImportModal } from './components/TileImportModal';
+import { TrainerWorkshopModal } from './components/TrainerWorkshopModal';
+import { UiThemeWorkshopModal } from './components/UiThemeWorkshopModal';
 import { WildEncounterPanel } from './components/WildEncounterPanel';
 import {
   exportDecompMapZip,
@@ -63,10 +67,14 @@ import {
 import {
   clearWorkingRomOnly,
   countBackupSnapshotsInDb,
+  fetchChineseCharmap,
   fetchDecompScriptsBundle,
   fetchItemsList,
   fetchManifest,
+  fetchMovesAbilitiesCatalog,
   fetchSpeciesList,
+  fetchTrainersCatalog,
+  fetchUiDefaults,
   getOrFetchCleanBaseRom,
   loadCleanBaseRomFromCache,
   loadWorkingBaseRomFromCache,
@@ -94,6 +102,7 @@ import {
   getObjGfxCnLabel,
   getWeatherCnLabel,
 } from './rom/i18nCn';
+import { setStudioChineseCharmap } from './rom/chineseCharmap';
 import { DEFAULT_ITEM_CONFIG_FLAGS } from './rom/itemPresets';
 import { buildUnifiedStudioPatch } from './rom/studioPatchBuilder';
 import type { MultiTileStamp } from './rom/tileImporter';
@@ -101,13 +110,18 @@ import type {
   CustomSourceFile,
   DecompScriptsBundle,
   EditableMapState,
+  EditableTrainerData,
   ItemCatalogEntry,
   MapHistorySnapshot,
+  MovesAbilitiesCatalog,
   RhhItemOption,
   RhhManifest,
   SpeciesEntry,
   StudioConfigFlags,
   StudioItemConfigFlags,
+  StudioUiDefaultsCatalog,
+  StudioUiThemePatch,
+  TrainersCatalogData,
 } from './rom/types';
 
 type EditLayer = 'metatile' | 'collision' | 'events' | 'wild' | 'header';
@@ -135,6 +149,9 @@ export function App() {
   const [manifest, setManifest] = useState<RhhManifest | null>(null);
   const [speciesList, setSpeciesList] = useState<SpeciesEntry[]>([]);
   const [itemsCatalog, setItemsCatalog] = useState<ItemCatalogEntry[]>([]);
+  const [trainersCatalog, setTrainersCatalog] = useState<TrainersCatalogData | null>(null);
+  const [movesAbilities, setMovesAbilities] = useState<MovesAbilitiesCatalog | null>(null);
+  const [uiDefaults, setUiDefaults] = useState<StudioUiDefaultsCatalog | null>(null);
   const builtInManifestRef = useRef<RhhManifest | null>(null);
   const builtInScriptsRef = useRef<DecompScriptsBundle | null>(null);
   const decompScriptsRef = useRef<DecompScriptsBundle | null>(null);
@@ -154,6 +171,13 @@ export function App() {
   const [configFlags, setConfigFlags] = useState<StudioConfigFlags>(DEFAULT_CONFIG_FLAGS);
   const [itemConfigFlags, setItemConfigFlags] = useState<StudioItemConfigFlags>(DEFAULT_ITEM_CONFIG_FLAGS);
   const [customFiles, setCustomFiles] = useState<CustomSourceFile[]>([]);
+  const [editedTrainers, setEditedTrainers] = useState<Record<string, EditableTrainerData>>({});
+  const [uiTheme, setUiTheme] = useState<StudioUiThemePatch>({
+    swshIconMenu: false,
+    dialogueStyle: 0,
+    defaultFrame: 0,
+  });
+  const [uiThemeDirty, setUiThemeDirty] = useState<boolean>(false);
 
   // Map Working States & Per-Map Undo/Redo History
   const [activeMap, setActiveMap] = useState<EditableMapState | null>(null);
@@ -206,6 +230,8 @@ export function App() {
   const [showDecompSyncModal, setShowDecompSyncModal] = useState<boolean>(false);
   const [showAddNpcWizard, setShowAddNpcWizard] = useState<boolean>(false);
   const [showItemWorkshopModal, setShowItemWorkshopModal] = useState<boolean>(false);
+  const [showTrainerWorkshopModal, setShowTrainerWorkshopModal] = useState<boolean>(false);
+  const [showUiThemeWorkshopModal, setShowUiThemeWorkshopModal] = useState<boolean>(false);
   const [showGlobalBackupModal, setShowGlobalBackupModal] = useState<boolean>(false);
   const [backupCount, setBackupCount] = useState<number>(0);
   const [currentBackupSummary, setCurrentBackupSummary] = useState<GlobalBackupSummary>({
@@ -243,6 +269,9 @@ export function App() {
     modifiedPokemonSprites: number;
     modifiedItems: number;
     changedItemConfigCount: number;
+    modifiedTrainers: number;
+    uiThemeChanged: boolean;
+    swshIconMenuEnabled: boolean;
     changedConfigCount: number;
   }>({
     modifiedMaps: [],
@@ -253,6 +282,9 @@ export function App() {
     modifiedPokemonSprites: 0,
     modifiedItems: 0,
     changedItemConfigCount: 0,
+    modifiedTrainers: 0,
+    uiThemeChanged: false,
+    swshIconMenuEnabled: false,
     changedConfigCount: 0,
   });
   const [scriptEditorNpcIdx, setScriptEditorNpcIdx] = useState<number | null | undefined>(undefined);
@@ -325,17 +357,25 @@ export function App() {
             notify('✅ 已从专属书签自动导入并永久保存你的私有仓库访问令牌！');
           }
         }
-        const [mf, spList, itList, scrBundle] = await Promise.all([
+        const [mf, spList, itList, scrBundle, cnMap, trCat, maCat, uiDef] = await Promise.all([
           fetchManifest(),
           fetchSpeciesList().catch(() => [] as SpeciesEntry[]),
           fetchItemsList().catch(() => [] as ItemCatalogEntry[]),
           fetchDecompScriptsBundle().catch(() => ({}) as DecompScriptsBundle),
+          fetchChineseCharmap().catch(() => null),
+          fetchTrainersCatalog().catch(() => null),
+          fetchMovesAbilitiesCatalog().catch(() => null),
+          fetchUiDefaults().catch(() => null),
         ]);
         if (!mounted) return;
+        if (cnMap) setStudioChineseCharmap(cnMap);
         builtInManifestRef.current = mf;
         builtInScriptsRef.current = scrBundle;
         setSpeciesList(spList);
         setItemsCatalog(itList);
+        if (trCat) setTrainersCatalog(trCat);
+        if (maCat) setMovesAbilities(maCat);
+        if (uiDef) setUiDefaults(uiDef);
 
         const [cached, savedBackupCount, savedDelta] = await Promise.all([
           loadWorkingRomFromCache(),
@@ -396,6 +436,18 @@ export function App() {
                 setConfigFlags(replayed.configFlags);
                 setItemConfigFlags(replayed.itemConfigFlags);
                 setCustomFiles(replayed.customFiles);
+                setEditedTrainers(replayed.restoredTrainers || {});
+                if (replayed.restoredUiTheme) {
+                  setUiTheme(replayed.restoredUiTheme);
+                  setUiThemeDirty(true);
+                } else {
+                  setUiTheme({
+                    swshIconMenu: Boolean(eng.manifest.activeUiTheme?.swshIconMenu),
+                    dialogueStyle: eng.manifest.activeUiTheme?.dialogueStyle ?? 0,
+                    defaultFrame: eng.manifest.activeUiTheme?.defaultFrame ?? 0,
+                  });
+                  setUiThemeDirty(false);
+                }
                 modifiedMapsRef.current = replayed.restoredMaps;
                 sessionTouchedMapKeysRef.current = replayed.touchedKeys;
                 dirtyMapKeysRef.current = new Set();
@@ -442,6 +494,12 @@ export function App() {
                 ...DEFAULT_ITEM_CONFIG_FLAGS,
                 ...(activeMf.activeItemConfigFlags || {}),
               });
+              setUiTheme({
+                swshIconMenu: Boolean(activeMf.activeUiTheme?.swshIconMenu),
+                dialogueStyle: activeMf.activeUiTheme?.dialogueStyle ?? 0,
+                defaultFrame: activeMf.activeUiTheme?.defaultFrame ?? 0,
+              });
+              setUiThemeDirty(false);
               eng = new RhhRomEngine(cached.bytes, activeMf);
               setManifest(eng.manifest);
               const rawMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
@@ -475,6 +533,13 @@ export function App() {
           if (mf.activeItemConfigFlags) {
             setItemConfigFlags({ ...DEFAULT_ITEM_CONFIG_FLAGS, ...mf.activeItemConfigFlags });
           }
+          if (mf.activeUiTheme) {
+            setUiTheme({
+              swshIconMenu: Boolean(mf.activeUiTheme.swshIconMenu),
+              dialogueStyle: mf.activeUiTheme.dialogueStyle ?? 0,
+              defaultFrame: mf.activeUiTheme.defaultFrame ?? 0,
+            });
+          }
           setBootPhase('准备就绪');
         }
       } catch (err: any) {
@@ -501,9 +566,22 @@ export function App() {
         configFlags,
         itemConfigFlags,
         customFiles,
+        editedTrainers,
+        uiTheme: uiThemeDirty ? uiTheme : null,
       });
     },
-    [activeMap, configFlags, customFiles, engine, itemConfigFlags, manifest, romSourceLabel]
+    [
+      activeMap,
+      configFlags,
+      customFiles,
+      editedTrainers,
+      engine,
+      itemConfigFlags,
+      manifest,
+      romSourceLabel,
+      uiTheme,
+      uiThemeDirty,
+    ]
   );
 
   const createAutoProtectBackup = useCallback(
@@ -545,6 +623,7 @@ export function App() {
     buildCurrentBackupSnapshot,
     configFlags,
     customFiles,
+    editedTrainers,
     engine,
     historyUi.touchedCount,
     historyUi.undoCount,
@@ -552,6 +631,8 @@ export function App() {
     itemRevision,
     manifest,
     spriteRevision,
+    uiTheme,
+    uiThemeDirty,
   ]);
 
   const mountRomBuffer = useCallback(
@@ -592,6 +673,13 @@ export function App() {
         ...(eng.manifest.activeItemConfigFlags || {}),
       });
       setCustomFiles([]);
+      setEditedTrainers({});
+      setUiTheme({
+        swshIconMenu: Boolean(eng.manifest.activeUiTheme?.swshIconMenu),
+        dialogueStyle: eng.manifest.activeUiTheme?.dialogueStyle ?? 0,
+        defaultFrame: eng.manifest.activeUiTheme?.defaultFrame ?? 0,
+      });
+      setUiThemeDirty(false);
       decompScriptsRef.current = targetScr;
 
       modifiedMapsRef.current.clear();
@@ -883,6 +971,8 @@ export function App() {
         showDecompSyncModal ||
         showAddNpcWizard ||
         showItemWorkshopModal ||
+        showTrainerWorkshopModal ||
+        showUiThemeWorkshopModal ||
         showGlobalBackupModal ||
         sourceIdeLaunch !== null ||
         artStudioLaunch !== null ||
@@ -914,6 +1004,8 @@ export function App() {
     showDecompSyncModal,
     showAddNpcWizard,
     showItemWorkshopModal,
+    showTrainerWorkshopModal,
+    showUiThemeWorkshopModal,
     showGlobalBackupModal,
     sourceIdeLaunch,
     artStudioLaunch,
@@ -1026,6 +1118,18 @@ export function App() {
       setConfigFlags(restored.configFlags);
       setItemConfigFlags(restored.itemConfigFlags);
       setCustomFiles(restored.customFiles);
+      setEditedTrainers(restored.restoredTrainers || {});
+      if (restored.restoredUiTheme) {
+        setUiTheme(restored.restoredUiTheme);
+        setUiThemeDirty(true);
+      } else {
+        setUiTheme({
+          swshIconMenu: Boolean(restored.engine.manifest.activeUiTheme?.swshIconMenu),
+          dialogueStyle: restored.engine.manifest.activeUiTheme?.dialogueStyle ?? 0,
+          defaultFrame: restored.engine.manifest.activeUiTheme?.defaultFrame ?? 0,
+        });
+        setUiThemeDirty(false);
+      }
       setActiveMap(nextActiveMap);
       setResizeW(nextActiveMap.width);
       setResizeH(nextActiveMap.height);
@@ -1048,6 +1152,8 @@ export function App() {
         configFlags: restored.configFlags,
         itemConfigFlags: restored.itemConfigFlags,
         customFiles: restored.customFiles,
+        editedTrainers: restored.restoredTrainers,
+        uiTheme: restored.restoredUiTheme,
       });
       setCurrentBackupSummary(restoredSessionSnap.summary);
 
@@ -1103,6 +1209,7 @@ export function App() {
     const npcSpritesCount = engine.editedNpcSprites.size;
     const pokemonSpritesCount = engine.editedPokemonSprites.size;
     const customFilesCount = customFiles.length;
+    const trainersCount = Object.keys(editedTrainers).length;
     setCurrentBackupSummary({
       mapsCount: mapNames.length,
       tilesetsCount: tiles.size,
@@ -1114,6 +1221,8 @@ export function App() {
       customFilesCount,
       changedConfigCount,
       changedItemConfigCount,
+      trainersCount,
+      hasUiThemeChanges: uiThemeDirty,
       hasAnyChanges:
         mapNames.length > 0 ||
         itemsCount > 0 ||
@@ -1121,11 +1230,13 @@ export function App() {
         pokemonSpritesCount > 0 ||
         customFilesCount > 0 ||
         changedConfigCount > 0 ||
-        changedItemConfigCount > 0,
+        changedItemConfigCount > 0 ||
+        trainersCount > 0 ||
+        uiThemeDirty,
       mapNames,
     });
     setShowGlobalBackupModal(true);
-  }, [configFlags, customFiles.length, engine, itemConfigFlags, manifest]);
+  }, [configFlags, customFiles.length, editedTrainers, engine, itemConfigFlags, manifest, uiThemeDirty]);
 
   // Unified helper so every entry point computes live summary counts before opening DecompSyncModal
   const openDecompSyncModal = useCallback(() => {
@@ -1169,10 +1280,19 @@ export function App() {
       modifiedPokemonSprites: engine.editedPokemonSprites.size,
       modifiedItems: engine.editedItems.size,
       changedItemConfigCount: changedItemCfg,
+      modifiedTrainers: Object.keys(editedTrainers).length,
+      uiThemeChanged: uiThemeDirty,
+      swshIconMenuEnabled: Boolean(uiTheme.swshIconMenu),
       changedConfigCount: changedCfg,
     });
     setShowDecompSyncModal(true);
-  }, [configFlags, engine, itemConfigFlags, manifest]);
+  }, [configFlags, editedTrainers, engine, itemConfigFlags, manifest, uiTheme.swshIconMenu, uiThemeDirty]);
+
+  // Unified trainers list for AddNpcWizardModal (live edited custom BOSS names + all 862 trainers!)
+  const effectiveTrainersList = useMemo<EditableTrainerData[]>(() => {
+    if (!trainersCatalog) return Object.values(editedTrainers);
+    return trainersCatalog.trainers.map((t) => editedTrainers[t.macro] || t);
+  }, [editedTrainers, trainersCatalog]);
 
   // Unified items list for AddNpcWizard & ScriptEditor: 16 custom global items first (with live custom names!), then featured staples, then all 870+ items!
   const effectiveItemsList = useMemo<RhhItemOption[]>(() => {
@@ -2147,6 +2267,44 @@ export function App() {
           >
             <Backpack size={14} /> 道具工坊
             {engine.editedItems.size > 0 ? ` (${engine.editedItems.size})` : ''}
+          </button>
+
+          {/* Trainer & Gym Leader / Boss Party Workshop */}
+          <button
+            className="btn btn-sm btn-amber"
+            id="btn-open-trainer-workshop"
+            onClick={() => {
+              if (!trainersCatalog || !movesAbilities) {
+                notify('训练家与招式词库仍在加载中，请稍候 1 秒再点哦~');
+                return;
+              }
+              setShowTrainerWorkshopModal(true);
+            }}
+            title="训练家与馆主配队工坊：8个原创BOSS槽 + 854名原版道馆馆主/四天王/冠军/劲敌1~6只宝可梦配队、招式、特性、太晶与AI难度定制"
+          >
+            <Swords size={14} /> 训练家
+            {Object.keys(editedTrainers).length > 0 ? ` (${Object.keys(editedTrainers).length})` : ''}
+          </button>
+
+          {/* SwSh Icon Start Menu & Dialogue Box UI Theme Workshop */}
+          <button
+            className="btn btn-sm"
+            id="btn-open-ui-theme-workshop"
+            onClick={() => {
+              if (!uiDefaults) {
+                notify('界面主题素材仍在加载中，请稍候 1 秒再点哦~');
+                return;
+              }
+              setShowUiThemeWorkshopModal(true);
+            }}
+            title="界面与主题工坊：一键开启剑盾风彩色图标开始菜单（10枚16×16图标可自定义）+ 4套对话框皮肤主题 + 实时GBA画面预览"
+            style={{
+              borderColor: uiThemeDirty || uiTheme.swshIconMenu ? 'var(--accent-jade-bright)' : undefined,
+              color: uiThemeDirty || uiTheme.swshIconMenu ? 'var(--accent-jade-bright)' : undefined,
+            }}
+          >
+            <Sparkles size={14} /> 界面主题
+            {uiTheme.swshIconMenu ? ' · 剑盾' : ''}
           </button>
 
           {/* Free In-Browser Decomp Source Code IDE (Browse & Edit ANY C/H/Script in Repo!) */}
@@ -3298,6 +3456,7 @@ export function App() {
           map={activeMap}
           speciesList={speciesList}
           itemsList={effectiveItemsList}
+          trainersList={effectiveTrainersList}
           onCreateNpc={({ newEvent, appendedScriptSnippet, description, uploadedCustomSheet }) => {
             if (uploadedCustomSheet) {
               engine.applyNpcSpriteSheet(uploadedCustomSheet);
@@ -3357,6 +3516,59 @@ export function App() {
           }}
           onNotify={notify}
           onClose={() => setShowItemWorkshopModal(false)}
+        />
+      )}
+
+      {showTrainerWorkshopModal && trainersCatalog && movesAbilities && (
+        <TrainerWorkshopModal
+          trainersCatalog={trainersCatalog}
+          movesAbilities={movesAbilities}
+          speciesList={speciesList}
+          itemsList={effectiveItemsList}
+          editedTrainers={editedTrainers}
+          onSaveTrainer={(tr) => {
+            setEditedTrainers((prev) => ({ ...prev, [tr.macro]: tr }));
+          }}
+          onResetTrainer={(macro) => {
+            setEditedTrainers((prev) => {
+              const next = { ...prev };
+              delete next[macro];
+              return next;
+            });
+          }}
+          onOpenSourceIde={(filePath, searchQuery) => {
+            setShowTrainerWorkshopModal(false);
+            setSourceIdeLaunch({ filePath, searchQuery });
+          }}
+          onNotify={notify}
+          onClose={() => setShowTrainerWorkshopModal(false)}
+        />
+      )}
+
+      {showUiThemeWorkshopModal && uiDefaults && (
+        <UiThemeWorkshopModal
+          uiDefaults={uiDefaults}
+          uiTheme={uiTheme}
+          uiThemeDirty={uiThemeDirty}
+          chineseFontEnabled={Boolean(manifest.chineseFontEnabled ?? true)}
+          onSaveUiTheme={(next) => {
+            setUiTheme(next);
+            setUiThemeDirty(true);
+          }}
+          onResetUiTheme={() => {
+            setUiTheme({
+              swshIconMenu: false,
+              dialogueStyle: 0,
+              defaultFrame: 0,
+            });
+            setUiThemeDirty(true);
+          }}
+          onOpenSourceIde={(filePath, searchQuery) => {
+            setShowUiThemeWorkshopModal(false);
+            setSourceIdeLaunch({ filePath, searchQuery });
+          }}
+          onNotify={notify}
+          onClose={() => setShowUiThemeWorkshopModal(false)}
         />
       )}
 
@@ -3420,6 +3632,8 @@ export function App() {
               editedNpcSprites: Array.from(engine.editedNpcSprites.values()),
               editedPokemonSprites: Array.from(engine.editedPokemonSprites.values()),
               editedItems: Array.from(engine.editedItems.values()),
+              editedTrainers: Object.values(editedTrainers),
+              uiTheme: uiThemeDirty ? uiTheme : undefined,
               monIconPalettes: engine.readMonIconPalettes(),
             });
           }}

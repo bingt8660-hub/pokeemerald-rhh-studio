@@ -13,12 +13,14 @@ import {
   X,
 } from 'lucide-react';
 import { npcBitmapToCanvas } from '../rom/canvasRenderer';
+import {
+  findUnsupportedGbaChars,
+  isStudioChineseLoaded,
+  sanitizeGbaDialogueLines,
+} from '../rom/chineseCharmap';
 import { getMovementCnLabel, getObjGfxCnLabel } from '../rom/i18nCn';
 import type { RhhRomEngine } from '../rom/rhhRomEngine';
-import {
-  generateNpcTemplateScript,
-  type NpcTemplateKind,
-} from '../rom/scriptDialogue';
+import type { NpcTemplateKind } from '../rom/scriptDialogue';
 import {
   decodeImageFileToRgba,
   extractStripFrame,
@@ -28,6 +30,7 @@ import {
 } from '../rom/spriteCodec';
 import type {
   EditableMapState,
+  EditableTrainerData,
   NpcSpriteSheetData,
   ObjectEventData,
   RhhItemOption,
@@ -41,6 +44,7 @@ export interface AddNpcWizardModalProps {
   map: EditableMapState;
   speciesList: SpeciesEntry[];
   itemsList: RhhItemOption[];
+  trainersList?: EditableTrainerData[];
   onCreateNpc: (payload: {
     newEvent: ObjectEventData;
     appendedScriptSnippet: string;
@@ -48,6 +52,324 @@ export interface AddNpcWizardModalProps {
     uploadedCustomSheet?: NpcSpriteSheetData;
   }) => void;
   onClose: () => void;
+}
+
+const SAFE_UNUSED_FLAGS = [
+  'FLAG_UNUSED_0x020',
+  'FLAG_UNUSED_0x021',
+  'FLAG_UNUSED_0x022',
+  'FLAG_UNUSED_0x023',
+  'FLAG_UNUSED_0x024',
+  'FLAG_UNUSED_0x025',
+  'FLAG_UNUSED_0x026',
+  'FLAG_UNUSED_0x027',
+  'FLAG_UNUSED_0x028',
+  'FLAG_UNUSED_0x029',
+  'FLAG_UNUSED_0x02A',
+  'FLAG_UNUSED_0x02B',
+  'FLAG_UNUSED_0x02C',
+  'FLAG_UNUSED_0x02D',
+  'FLAG_UNUSED_0x02E',
+  'FLAG_UNUSED_0x02F',
+];
+
+function pickUnusedFlagForSymbol(sym: string): string {
+  let h = 0;
+  for (let i = 0; i < sym.length; i++) {
+    h = (h * 31 + sym.charCodeAt(i)) >>> 0;
+  }
+  return SAFE_UNUSED_FLAGS[h % SAFE_UNUSED_FLAGS.length];
+}
+
+function getCustomTrainerSlotNumber(macro: string): number | null {
+  const m = /^TRAINER_STUDIO_CUSTOM_(\d+)$/.exec(macro);
+  if (!m) return null;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isFinite(n) && n >= 1 && n <= 8 ? n : null;
+}
+
+const FALLBACK_TRAINER_PRESETS: EditableTrainerData[] = [
+  {
+    id: 318,
+    macro: 'TRAINER_CALVIN_1',
+    name: 'CALVIN',
+    cnLabel: '短裤小子 卡尔文 (102号路默认训练家)',
+    trainerClass: 'Youngster',
+    pic: 'Youngster',
+    gender: 'Male',
+    music: 'Male',
+    items: [],
+    doubleBattle: false,
+    ai: ['Check Bad Move'],
+    category: 'other',
+    party: [{ species: 'Poochyena', level: 5, moves: [] }],
+  },
+  ...Array.from({ length: 8 }, (_, idx): EditableTrainerData => ({
+    id: 855 + idx,
+    macro: `TRAINER_STUDIO_CUSTOM_${idx + 1}`,
+    name: `Boss ${idx + 1}`,
+    cnLabel: `原创训练家槽 #${idx + 1} (Boss ${idx + 1})`,
+    trainerClass: 'Pkmn Trainer 1',
+    pic: 'Red',
+    gender: 'Male',
+    music: 'Intense',
+    items: [],
+    doubleBattle: false,
+    ai: ['Basic Trainer'],
+    category: 'custom',
+    party: [{ species: 'Pikachu', level: 15 + idx * 5, moves: [] }],
+  })),
+  {
+    id: 265,
+    macro: 'TRAINER_ROXANNE_1',
+    name: 'ROXANNE',
+    cnLabel: '道馆馆主 杜鹃 (卡那兹道馆 · 岩石)',
+    trainerClass: 'Leader',
+    pic: 'Leader Roxanne',
+    gender: 'Female',
+    music: 'Female',
+    items: ['Potion', 'Potion'],
+    doubleBattle: false,
+    ai: ['Basic Trainer'],
+    category: 'gym',
+    party: [
+      { species: 'Geodude', level: 12, moves: [] },
+      { species: 'Nosepass', level: 15, moves: [] },
+    ],
+  },
+  {
+    id: 804,
+    macro: 'TRAINER_STEVEN',
+    name: 'STEVEN',
+    cnLabel: '冠军 大吾 (钢系大师)',
+    trainerClass: 'Pkmn Trainer 1',
+    pic: 'Steven',
+    gender: 'Male',
+    music: 'Intense',
+    items: ['Full Restore', 'Full Restore'],
+    doubleBattle: false,
+    ai: ['Basic Trainer'],
+    category: 'boss',
+    party: [{ species: 'Metagross', level: 78, moves: [] }],
+  },
+];
+
+function buildNpcWizardScript(input: {
+  scriptSymbol: string;
+  kind: NpcTemplateKind;
+  dialogueText: string;
+  speciesMacro?: string;
+  level?: number;
+  itemMacro?: string;
+  itemQty?: number;
+  trainerMacro?: string;
+  trainerDoubleBattle?: boolean;
+  trainerIntro?: string;
+  trainerDefeat?: string;
+}): {
+  scriptSnippet: string;
+  recommendedFlagSymbol: string;
+} {
+  const sym = input.scriptSymbol;
+  const msgLbl = `${sym}_Text`;
+  const uniqueFlag = pickUnusedFlagForSymbol(sym);
+  const cnReady = isStudioChineseLoaded();
+
+  if (input.kind === 'talk') {
+    return {
+      recommendedFlagSymbol: '0',
+      scriptSnippet: [
+        `${sym}::`,
+        `\tlock`,
+        `\tfaceplayer`,
+        `\tmsgbox ${msgLbl}, MSGBOX_DEFAULT`,
+        `\trelease`,
+        `\tend`,
+        ``,
+        `${msgLbl}:`,
+        sanitizeGbaDialogueLines(input.dialogueText, 'Hello! Welcome to my custom Hoenn!', 32, 8),
+      ].join('\n'),
+    };
+  }
+
+  if (input.kind === 'givemon') {
+    const sp = input.speciesMacro || 'SPECIES_PIKACHU';
+    const lv = Math.max(1, Math.min(100, input.level || 10));
+    const doneLbl = `${sym}_AlreadyGiven`;
+    const doneTxt = `${sym}_DoneText`;
+    return {
+      recommendedFlagSymbol: '0',
+      scriptSnippet: [
+        `${sym}::`,
+        `\tlock`,
+        `\tfaceplayer`,
+        `\tgoto_if_set ${uniqueFlag}, ${doneLbl}`,
+        `\tmsgbox ${msgLbl}, MSGBOX_DEFAULT`,
+        `\tgivemon ${sp}, ${lv}`,
+        `\tplayfanfare MUS_OBTAIN_ITEM`,
+        `\twaitfanfare`,
+        `\tsetflag ${uniqueFlag}`,
+        `\trelease`,
+        `\tend`,
+        ``,
+        `${doneLbl}:`,
+        `\tmsgbox ${doneTxt}, MSGBOX_DEFAULT`,
+        `\trelease`,
+        `\tend`,
+        ``,
+        `${msgLbl}:`,
+        sanitizeGbaDialogueLines(input.dialogueText, 'Take good care of this partner!', 32, 8),
+        ``,
+        `${doneTxt}:`,
+        sanitizeGbaDialogueLines(
+          cnReady ? '好好照顾你的新伙伴哦！' : 'Take good care of your new friend!',
+          'Take good care of your new friend!',
+          32,
+          8
+        ),
+      ].join('\n'),
+    };
+  }
+
+  if (input.kind === 'giveitem') {
+    const item = input.itemMacro || 'ITEM_MASTER_BALL';
+    const qty = Math.max(1, Math.min(99, input.itemQty || 5));
+    const doneLbl = `${sym}_AlreadyGiven`;
+    const doneTxt = `${sym}_DoneText`;
+    return {
+      recommendedFlagSymbol: '0',
+      scriptSnippet: [
+        `${sym}::`,
+        `\tlock`,
+        `\tfaceplayer`,
+        `\tgoto_if_set ${uniqueFlag}, ${doneLbl}`,
+        `\tmsgbox ${msgLbl}, MSGBOX_DEFAULT`,
+        `\tgiveitem ${item}, ${qty}`,
+        `\tsetflag ${uniqueFlag}`,
+        `\trelease`,
+        `\tend`,
+        ``,
+        `${doneLbl}:`,
+        `\tmsgbox ${doneTxt}, MSGBOX_DEFAULT`,
+        `\trelease`,
+        `\tend`,
+        ``,
+        `${msgLbl}:`,
+        sanitizeGbaDialogueLines(input.dialogueText, 'Here is a special gift for you!', 32, 8),
+        ``,
+        `${doneTxt}:`,
+        sanitizeGbaDialogueLines(
+          cnReady ? '希望这些道具能帮到你的冒险！' : 'Hope those items help your journey!',
+          'Hope those items help your journey!',
+          32,
+          8
+        ),
+      ].join('\n'),
+    };
+  }
+
+  if (input.kind === 'heal') {
+    return {
+      recommendedFlagSymbol: '0',
+      scriptSnippet: [
+        `${sym}::`,
+        `\tlock`,
+        `\tfaceplayer`,
+        `\tmsgbox ${msgLbl}, MSGBOX_DEFAULT`,
+        `\tspecial HealPlayerParty`,
+        `\tplayfanfare MUS_HEAL`,
+        `\twaitfanfare`,
+        `\trelease`,
+        `\tend`,
+        ``,
+        `${msgLbl}:`,
+        sanitizeGbaDialogueLines(input.dialogueText, 'Let me heal your Pokemon right away!', 32, 8),
+      ].join('\n'),
+    };
+  }
+
+  if (input.kind === 'trainer') {
+    const safeTrainerMacro =
+      input.trainerMacro && /^TRAINER_[A-Z0-9_]+$/.test(input.trainerMacro)
+        ? input.trainerMacro
+        : 'TRAINER_CALVIN_1';
+    const introLbl = `${sym}_Intro`;
+    const defeatLbl = `${sym}_Defeat`;
+    const postLbl = `${sym}_PostBattle`;
+    const notEnoughLbl = `${sym}_NotEnoughMons`;
+    const battleCmd = input.trainerDoubleBattle
+      ? `\ttrainerbattle_double ${safeTrainerMacro}, ${introLbl}, ${defeatLbl}, ${notEnoughLbl}`
+      : `\ttrainerbattle_single ${safeTrainerMacro}, ${introLbl}, ${defeatLbl}`;
+    const blocks = [
+      `${sym}::`,
+      battleCmd,
+      `\tmsgbox ${postLbl}, MSGBOX_AUTOCLOSE`,
+      `\tend`,
+      ``,
+      `${introLbl}:`,
+      sanitizeGbaDialogueLines(input.trainerIntro || '', 'Hey! Show me how strong you are!', 32, 8),
+      ``,
+      `${defeatLbl}:`,
+      sanitizeGbaDialogueLines(input.trainerDefeat || '', 'Whoa! You really are amazing!', 32, 8),
+    ];
+    if (input.trainerDoubleBattle) {
+      blocks.push(
+        ``,
+        `${notEnoughLbl}:`,
+        sanitizeGbaDialogueLines(
+          cnReady ? '双打对战需要至少两只宝可梦哦！' : 'You need at least two Pokemon!',
+          'You need at least two Pokemon!',
+          32,
+          8
+        )
+      );
+    }
+    blocks.push(
+      ``,
+      `${postLbl}:`,
+      sanitizeGbaDialogueLines(input.dialogueText, 'That was an unforgettable battle!', 32, 8)
+    );
+    return {
+      recommendedFlagSymbol: '0',
+      scriptSnippet: blocks.join('\n'),
+    };
+  }
+
+  if (input.kind === 'wildmon') {
+    const sp = input.speciesMacro || 'SPECIES_RAYQUAZA';
+    const lv = Math.max(1, Math.min(100, input.level || 50));
+    return {
+      recommendedFlagSymbol: '0',
+      scriptSnippet: [
+        `${sym}::`,
+        `\tlock`,
+        `\tfaceplayer`,
+        `\tplaymoncry ${sp}, CRY_MODE_ENCOUNTER`,
+        `\twaitmoncry`,
+        `\tmsgbox ${msgLbl}, MSGBOX_DEFAULT`,
+        `\tclosemessage`,
+        `\tsetwildbattle ${sp}, ${lv}`,
+        `\tdowildbattle`,
+        `\trelease`,
+        `\tend`,
+        ``,
+        `${msgLbl}:`,
+        sanitizeGbaDialogueLines(input.dialogueText, 'Gyaoooh!! A powerful Pokemon appeared!', 32, 8),
+      ].join('\n'),
+    };
+  }
+
+  // itemball
+  const item = input.itemMacro || 'ITEM_MASTER_BALL';
+  const qty = Math.max(1, Math.min(99, input.itemQty || 1));
+  return {
+    recommendedFlagSymbol: uniqueFlag,
+    scriptSnippet: [
+      `${sym}::`,
+      `\tfinditem ${item}, ${qty}`,
+      `\tend`,
+    ].join('\n'),
+  };
 }
 
 const TEMPLATE_CARDS: {
@@ -161,6 +483,7 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
   map,
   speciesList,
   itemsList,
+  trainersList,
   onCreateNpc,
   onClose,
 }) => {
@@ -168,12 +491,32 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
     manifest.constants.objectGfx.find((g) => g.name === name)?.id ?? fallback;
 
   const defaultPos = useMemo(() => findSmartOpenTile(map), [map]);
+  const cnFontReady = isStudioChineseLoaded();
 
   // Step 1: Template & Script Params
   const [kind, setKind] = useState<NpcTemplateKind>('talk');
-  const [dialogueText, setDialogueText] = useState<string>('Hello! Welcome to my custom Hoenn!');
-  const [trainerIntro, setTrainerIntro] = useState<string>('Hey! Show me how strong your team is!');
-  const [trainerDefeat, setTrainerDefeat] = useState<string>('Whoa! You really are amazing!');
+  const [dialogueText, setDialogueText] = useState<string>(() =>
+    isStudioChineseLoaded()
+      ? '你好！欢迎来到我的原创丰缘地区！'
+      : 'Hello! Welcome to my custom Hoenn!'
+  );
+  const [trainerIntro, setTrainerIntro] = useState<string>(() =>
+    isStudioChineseLoaded()
+      ? '喂！让我看看你的队伍有多强吧！'
+      : 'Hey! Show me how strong your team is!'
+  );
+  const [trainerDefeat, setTrainerDefeat] = useState<string>(() =>
+    isStudioChineseLoaded()
+      ? '哇！你真的太厉害了！'
+      : 'Whoa! You really are amazing!'
+  );
+  const [trainerMacro, setTrainerMacro] = useState<string>(() =>
+    trainersList && trainersList.some((t) => t.macro === 'TRAINER_STUDIO_CUSTOM_1')
+      ? 'TRAINER_STUDIO_CUSTOM_1'
+      : 'TRAINER_CALVIN_1'
+  );
+  const [trainerQuery, setTrainerQuery] = useState<string>('');
+  const [visibleTrainerLimit, setVisibleTrainerLimit] = useState<number>(48);
 
   // Species & Item fields
   const [speciesId, setSpeciesId] = useState<number>(25); // Pikachu
@@ -220,6 +563,83 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
     for (const s of speciesList) m.set(s.id, s);
     return m;
   }, [speciesList]);
+
+  const speciesCnByKey = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const s of speciesList) {
+      if (s.en) m.set(s.en.toLowerCase(), s.cn);
+      if (s.macro) m.set(s.macro.toLowerCase(), s.cn);
+    }
+    return m;
+  }, [speciesList]);
+
+  const hasLiveTrainersCatalog = Boolean(trainersList && trainersList.length > 0);
+
+  const effectiveTrainers = useMemo(() => {
+    const src =
+      trainersList && trainersList.length > 0 ? trainersList : FALLBACK_TRAINER_PRESETS;
+    const categoryRank = (tr: EditableTrainerData): number => {
+      if (getCustomTrainerSlotNumber(tr.macro) !== null || tr.category === 'custom') return 0;
+      if (!hasLiveTrainersCatalog && tr.macro === 'TRAINER_CALVIN_1') return 0;
+      if (tr.category === 'gym') return 1;
+      if (tr.category === 'elite4') return 2;
+      if (tr.category === 'boss') return 3;
+      if (tr.category === 'rival') return 4;
+      return 5;
+    };
+    return [...src].sort((a, b) => {
+      const aSlot = getCustomTrainerSlotNumber(a.macro);
+      const bSlot = getCustomTrainerSlotNumber(b.macro);
+      if (aSlot !== null && bSlot !== null) return aSlot - bSlot;
+      if (aSlot !== null && hasLiveTrainersCatalog) return -1;
+      if (bSlot !== null && hasLiveTrainersCatalog) return 1;
+      const ra = categoryRank(a);
+      const rb = categoryRank(b);
+      if (ra !== rb) return ra - rb;
+      return a.id - b.id;
+    });
+  }, [trainersList, hasLiveTrainersCatalog]);
+
+  const filteredTrainers = useMemo(() => {
+    const q = trainerQuery.trim().toLowerCase();
+    if (!q) return effectiveTrainers;
+    const qNoHash = q.replace(/^#/, '');
+    return effectiveTrainers.filter((tr) => {
+      if (
+        tr.macro.toLowerCase().includes(q) ||
+        tr.name.toLowerCase().includes(q) ||
+        (tr.cnLabel && tr.cnLabel.toLowerCase().includes(q)) ||
+        tr.trainerClass.toLowerCase().includes(q) ||
+        tr.pic.toLowerCase().includes(q) ||
+        String(tr.id) === qNoHash
+      ) {
+        return true;
+      }
+      return tr.party.some((mon) => {
+        const spLower = mon.species.toLowerCase();
+        const cn = speciesCnByKey.get(spLower) || '';
+        return spLower.includes(q) || cn.toLowerCase().includes(q);
+      });
+    });
+  }, [effectiveTrainers, trainerQuery, speciesCnByKey]);
+
+  const selectedTrainer = useMemo(
+    () => effectiveTrainers.find((t) => t.macro === trainerMacro) ?? effectiveTrainers[0],
+    [effectiveTrainers, trainerMacro]
+  );
+
+  const unsupportedIntroChars = useMemo(
+    () => findUnsupportedGbaChars(trainerIntro),
+    [trainerIntro]
+  );
+  const unsupportedDefeatChars = useMemo(
+    () => findUnsupportedGbaChars(trainerDefeat),
+    [trainerDefeat]
+  );
+  const unsupportedDialogueChars = useMemo(
+    () => findUnsupportedGbaChars(dialogueText),
+    [dialogueText]
+  );
 
   const filteredSpecies = useMemo(() => {
     const q = speciesQuery.trim().toLowerCase();
@@ -329,30 +749,31 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
   const handleTemplateSelect = (nextKind: NpcTemplateKind) => {
     setKind(nextKind);
     const card = TEMPLATE_CARDS.find((c) => c.kind === nextKind);
+    const cn = isStudioChineseLoaded();
     if (nextKind === 'wildmon') {
       setSpeciesId(384); // Rayquaza default
       setLevel(50);
-      setDialogueText('Gyaoooh!! A powerful Pokemon appeared!');
+      setDialogueText(cn ? '嘎嗷！！强大的宝可梦出现了！' : 'Gyaoooh!! A powerful Pokemon appeared!');
       setUsePokemonOverworldGfx(true);
     } else if (nextKind === 'givemon') {
       setSpeciesId(25);
       setLevel(10);
-      setDialogueText('Take good care of this special partner!');
+      setDialogueText(cn ? '请好好照顾这位特别的伙伴吧！' : 'Take good care of this special partner!');
       if (!uploadedSheet && card) setGfxId(lookupGfxIdByName(card.defaultGfxName, 7));
     } else if (nextKind === 'giveitem') {
-      setDialogueText('Here is a helpful gift for your adventure!');
+      setDialogueText(cn ? '这是送给你冒险路上的特别礼物！' : 'Here is a helpful gift for your adventure!');
       if (!uploadedSheet && card) setGfxId(lookupGfxIdByName(card.defaultGfxName, 7));
     } else if (nextKind === 'heal') {
-      setDialogueText('Let me heal your tired Pokemon right away!');
+      setDialogueText(cn ? '我马上帮你的宝可梦恢复体力！' : 'Let me heal your tired Pokemon right away!');
       if (!uploadedSheet && card) setGfxId(lookupGfxIdByName(card.defaultGfxName, 7));
     } else if (nextKind === 'trainer') {
-      setDialogueText('That was an unforgettable battle!');
+      setDialogueText(cn ? '真是一场难忘的对战！' : 'That was an unforgettable battle!');
       if (!uploadedSheet && card) setGfxId(lookupGfxIdByName(card.defaultGfxName, 7));
     } else if (nextKind === 'itemball') {
       setMovementType(1);
       if (!uploadedSheet && card) setGfxId(lookupGfxIdByName(card.defaultGfxName, 59));
     } else {
-      setDialogueText('Hello! Welcome to my custom Hoenn!');
+      setDialogueText(cn ? '你好！欢迎来到我的原创丰缘地区！' : 'Hello! Welcome to my custom Hoenn!');
       if (!uploadedSheet && card) setGfxId(lookupGfxIdByName(card.defaultGfxName, 7));
     }
   };
@@ -414,8 +835,7 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
     const sp = speciesById.get(speciesId);
     const spMacro = sp?.macro || 'SPECIES_PIKACHU';
 
-    const generated = generateNpcTemplateScript({
-      mapName: map.name,
+    const generated = buildNpcWizardScript({
       scriptSymbol: scriptSym,
       kind,
       dialogueText,
@@ -423,6 +843,8 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
       level,
       itemMacro,
       itemQty,
+      trainerMacro: selectedTrainer?.macro || trainerMacro,
+      trainerDoubleBattle: Boolean(selectedTrainer?.doubleBattle),
       trainerIntro,
       trainerDefeat,
     });
@@ -460,7 +882,10 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
     onCreateNpc({
       newEvent,
       appendedScriptSnippet: generated.scriptSnippet,
-      description: `向导新增「${card?.title || 'NPC'}」`,
+      description:
+        kind === 'trainer' && selectedTrainer
+          ? `向导新增「${card?.title || '训练家'}」(${selectedTrainer.name})`
+          : `向导新增「${card?.title || 'NPC'}」`,
       uploadedCustomSheet: uploadedSheet || undefined,
     });
     onClose();
@@ -653,22 +1078,226 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
               )}
 
               {kind === 'trainer' && (
-                <div className="field-grid-2">
-                  <div>
-                    <label className="field-lbl">开战前挑战台词</label>
-                    <input
-                      className="input"
-                      value={trainerIntro}
-                      onChange={(e) => setTrainerIntro(e.target.value)}
-                    />
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                      }}
+                    >
+                      <label className="field-lbl" style={{ marginBottom: 0 }}>
+                        绑定对战训练家（
+                        {hasLiveTrainersCatalog
+                          ? `8 个原创 BOSS 槽置顶 · 支持搜索全部 ${effectiveTrainers.length} 名`
+                          : '原版预设列表'}
+                        ）
+                      </label>
+                      <span className="badge mono" style={{ fontSize: 10.5, color: 'var(--accent-jade-bright)' }}>
+                        {trainerQuery.trim()
+                          ? `匹配 ${filteredTrainers.length} / ${effectiveTrainers.length}`
+                          : `共 ${effectiveTrainers.length} 名`}
+                      </span>
+                    </div>
+
+                    <div style={{ position: 'relative' }}>
+                      <Search
+                        size={13}
+                        style={{ position: 'absolute', left: 8, top: 9, color: 'var(--text-muted)' }}
+                      />
+                      <input
+                        className="input"
+                        style={{ paddingLeft: 26, paddingRight: trainerQuery ? 28 : 8 }}
+                        placeholder={`搜索全部 ${effectiveTrainers.length} 名训练家（原创 / 杜鹃 / 大吾 / TRAINER_ / 宝可梦名）`}
+                        value={trainerQuery}
+                        onChange={(e) => {
+                          setTrainerQuery(e.target.value);
+                          setVisibleTrainerLimit(48);
+                        }}
+                      />
+                      {trainerQuery && (
+                        <button
+                          type="button"
+                          aria-label="清空训练家搜索"
+                          onClick={() => {
+                            setTrainerQuery('');
+                            setVisibleTrainerLimit(48);
+                          }}
+                          style={{
+                            position: 'absolute',
+                            right: 4,
+                            top: 4,
+                            width: 22,
+                            height: 22,
+                            border: 'none',
+                            borderRadius: 4,
+                            background: 'var(--bg-elevated)',
+                            color: 'var(--text-secondary)',
+                            cursor: 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: 4,
+                        flexWrap: 'wrap',
+                        maxHeight: 112,
+                        overflowY: 'auto',
+                        padding: 4,
+                        borderRadius: 6,
+                        background: 'var(--bg-app)',
+                        border: '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      {filteredTrainers.slice(0, visibleTrainerLimit).map((tr) => {
+                        const customSlot = getCustomTrainerSlotNumber(tr.macro);
+                        const isSelected = (selectedTrainer?.macro || trainerMacro) === tr.macro;
+                        const labelText =
+                          customSlot !== null
+                            ? `★ 原创#${customSlot} · ${tr.name}`
+                            : tr.cnLabel
+                              ? `${tr.cnLabel}`
+                              : `#${tr.id} ${tr.name} (${tr.trainerClass})`;
+                        return (
+                          <button
+                            key={tr.macro}
+                            type="button"
+                            className={`btn btn-sm ${isSelected ? 'active' : ''}`}
+                            title={`${tr.macro} · ${tr.name} (${tr.trainerClass}) · ${tr.party.length}只精灵`}
+                            style={{
+                              height: 25,
+                              fontSize: 11.5,
+                              maxWidth: 260,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              color:
+                                customSlot !== null && !isSelected
+                                  ? 'var(--accent-amber)'
+                                  : undefined,
+                              borderColor:
+                                customSlot !== null && !isSelected
+                                  ? 'hsla(38, 92%, 56%, 0.55)'
+                                  : undefined,
+                              background:
+                                customSlot !== null && !isSelected
+                                  ? 'hsla(38, 92%, 56%, 0.10)'
+                                  : undefined,
+                            }}
+                            onClick={() => setTrainerMacro(tr.macro)}
+                          >
+                            {labelText}
+                            {customSlot !== null && tr.party.length > 0 && (
+                              <span style={{ opacity: 0.8, marginLeft: 4, fontSize: 10.5 }}>
+                                ({tr.party.length}只)
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                      {filteredTrainers.length === 0 && (
+                        <div style={{ padding: 8, fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          未找到「{trainerQuery}」，换个训练家名、宏名或宝可梦名试试~
+                        </div>
+                      )}
+                      {filteredTrainers.length > visibleTrainerLimit && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ height: 25, fontSize: 11 }}
+                          onClick={() => setVisibleTrainerLimit((n) => n + 96)}
+                        >
+                          展开更多（已显示 {visibleTrainerLimit} / {filteredTrainers.length}）
+                        </button>
+                      )}
+                    </div>
+
+                    {selectedTrainer && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          gap: 6,
+                          fontSize: 11.5,
+                          padding: '5px 8px',
+                          borderRadius: 6,
+                          background: 'var(--bg-elevated)',
+                          border: '1px solid var(--border-subtle)',
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontWeight: 600,
+                            color:
+                              getCustomTrainerSlotNumber(selectedTrainer.macro) !== null
+                                ? 'var(--accent-amber)'
+                                : 'var(--accent-jade-bright)',
+                          }}
+                        >
+                          当前绑定：{selectedTrainer.name}
+                        </span>
+                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                          {selectedTrainer.macro}
+                        </span>
+                        {selectedTrainer.doubleBattle && (
+                          <span className="badge" style={{ color: 'var(--accent-amber)', fontSize: 10.5 }}>
+                            双打对战
+                          </span>
+                        )}
+                        <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>
+                          队伍：
+                          {selectedTrainer.party.length > 0
+                            ? selectedTrainer.party
+                                .map((m) => {
+                                  const cn = speciesCnByKey.get(m.species.toLowerCase());
+                                  return `${cn || m.species} Lv.${m.level}`;
+                                })
+                                .join(' / ')
+                            : '暂无精灵'}
+                        </span>
+                      </div>
+                    )}
                   </div>
-                  <div>
-                    <label className="field-lbl">战败台词</label>
-                    <input
-                      className="input"
-                      value={trainerDefeat}
-                      onChange={(e) => setTrainerDefeat(e.target.value)}
-                    />
+
+                  <div className="field-grid-2">
+                    <div>
+                      <label className="field-lbl">开战前挑战台词（支持中文/英文）</label>
+                      <input
+                        className="input"
+                        value={trainerIntro}
+                        onChange={(e) => setTrainerIntro(e.target.value)}
+                      />
+                      {cnFontReady && unsupportedIntroChars.length > 0 && (
+                        <div style={{ fontSize: 10.5, color: 'var(--accent-amber)', marginTop: 2 }}>
+                          ⚠️ 以下字符暂不在4006字库中：{unsupportedIntroChars.join(' ')}
+                        </div>
+                      )}
+                    </div>
+                    <div>
+                      <label className="field-lbl">战败台词（支持中文/英文）</label>
+                      <input
+                        className="input"
+                        value={trainerDefeat}
+                        onChange={(e) => setTrainerDefeat(e.target.value)}
+                      />
+                      {cnFontReady && unsupportedDefeatChars.length > 0 && (
+                        <div style={{ fontSize: 10.5, color: 'var(--accent-amber)', marginTop: 2 }}>
+                          ⚠️ 以下字符暂不在4006字库中：{unsupportedDefeatChars.join(' ')}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </div>
               )}
@@ -676,14 +1305,25 @@ export const AddNpcWizardModal: React.FC<AddNpcWizardModalProps> = ({
               {kind !== 'itemball' && (
                 <div>
                   <label className="field-lbl">
-                    {kind === 'trainer' ? '战后对话内容' : 'NPC 对话内容 (多行自动转为 GBA \\n 换行)'}
+                    {kind === 'trainer'
+                      ? '战后对话内容（支持简体中文/英文，自动换行翻页）'
+                      : 'NPC 对话内容（支持简体中文/英文，自动按宽度换行与 \\n/\\p 翻页）'}
                   </label>
                   <textarea
                     className="input"
                     style={{ height: 54, padding: 8, resize: 'vertical' }}
+                    placeholder="支持直接输入简体中文与英文，自动按对话框宽度换行并翻页"
                     value={dialogueText}
                     onChange={(e) => setDialogueText(e.target.value)}
                   />
+                  {cnFontReady && unsupportedDialogueChars.length > 0 && (
+                    <div style={{ fontSize: 11, color: 'var(--accent-amber)', marginTop: 3 }}>
+                      ⚠️ 以下字符暂不在4006字库中：{unsupportedDialogueChars.join(' ')}（生成脚本时会自动跳过）
+                    </div>
+                  )}
+                  <div style={{ fontSize: 11, color: 'var(--accent-jade-bright)', marginTop: 3 }}>
+                    🈶 支持直接输入简体中文与英文（编译后游戏内直接显示高清中文！）
+                  </div>
                 </div>
               )}
             </div>

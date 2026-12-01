@@ -1,5 +1,14 @@
 import type { GlobalBackupSnapshot } from './globalBackup';
-import type { DecompScriptsBundle, ItemCatalogEntry, RhhManifest, SpeciesEntry } from './types';
+import type {
+  DecompScriptsBundle,
+  ItemCatalogEntry,
+  MovesAbilitiesCatalog,
+  RhhManifest,
+  SpeciesEntry,
+  StudioChineseCharmapData,
+  StudioUiDefaultsCatalog,
+  TrainersCatalogData,
+} from './types';
 
 const DB_NAME = 'rhh_emerald_studio_db_v1';
 const DB_VERSION = 2;
@@ -819,6 +828,38 @@ export async function fetchItemsList(): Promise<ItemCatalogEntry[]> {
   const resp = await fetch(resolvePublicUrl('rom/rhh-items.json'));
   if (!resp.ok) {
     throw new Error(`加载全局道具词库失败 (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function fetchChineseCharmap(): Promise<StudioChineseCharmapData> {
+  const resp = await fetch(resolvePublicUrl('rom/studio-cn-charmap.json'));
+  if (!resp.ok) {
+    throw new Error(`加载中文字库映射失败 (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function fetchUiDefaults(): Promise<StudioUiDefaultsCatalog> {
+  const resp = await fetch(resolvePublicUrl('rom/studio-ui-defaults.json'));
+  if (!resp.ok) {
+    throw new Error(`加载 UI 主题默认素材失败 (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function fetchTrainersCatalog(): Promise<TrainersCatalogData> {
+  const resp = await fetch(resolvePublicUrl('rom/rhh-trainers.json'));
+  if (!resp.ok) {
+    throw new Error(`加载训练家词库失败 (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function fetchMovesAbilitiesCatalog(): Promise<MovesAbilitiesCatalog> {
+  const resp = await fetch(resolvePublicUrl('rom/rhh-moves-abilities.json'));
+  if (!resp.ok) {
+    throw new Error(`加载招式与特性词库失败 (HTTP ${resp.status})`);
   }
   return resp.json();
 }

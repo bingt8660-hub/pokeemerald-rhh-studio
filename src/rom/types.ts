@@ -85,6 +85,8 @@ export interface RhhManifest {
   freeSpaceStart: number;
   activeConfigFlags?: StudioConfigFlags;
   activeItemConfigFlags?: Partial<StudioItemConfigFlags>;
+  activeUiTheme?: Partial<StudioUiThemeConfig>;
+  chineseFontEnabled?: boolean;
   studioCustomItemScripts?: Record<string, string>;
   tables: {
     gMapGroupsOffset: number;
@@ -107,6 +109,8 @@ export interface RhhManifest {
     itemsCount?: number;
     studioCustomItemStartId?: number;
     studioCustomItemCount?: number;
+    studioCustomTrainerStartId?: number;
+    studioCustomTrainerCount?: number;
   };
   tilesets: RhhTilesetManifestItem[];
   groups: RhhMapGroupManifest[];
@@ -411,6 +415,8 @@ export interface StudioDecompPatch {
   }[];
   itemConfigFlags?: Partial<StudioItemConfigFlags>;
   items?: StudioItemPatchEntry[];
+  trainers?: EditableTrainerData[];
+  uiTheme?: StudioUiThemePatch;
 }
 
 export interface StudioItemPatchEntry {
@@ -495,3 +501,178 @@ export interface PokemonSpriteSetData {
   } | null;
 }
 
+// ==================== v5.0: CHINESE FONT, TRAINERS & UI THEME TYPES ====================
+
+export interface StudioChineseCharmapData {
+  version: number;
+  prefix: number;
+  hiStart: number;
+  hiEnd: number;
+  loStart: number;
+  loCount: number;
+  count: number;
+  chars: string;
+}
+
+export interface TrainerStatSpread {
+  hp?: number;
+  atk?: number;
+  def?: number;
+  spa?: number;
+  spd?: number;
+  spe?: number;
+}
+
+export interface TrainerPartyMon {
+  species: string;
+  level: number;
+  item?: string;
+  ability?: string;
+  nature?: string;
+  shiny?: boolean;
+  teraType?: string;
+  ivs?: TrainerStatSpread;
+  evs?: TrainerStatSpread;
+  moves: string[];
+}
+
+export type TrainerCategory = 'custom' | 'gym' | 'elite4' | 'rival' | 'boss' | 'other';
+
+export interface EditableTrainerData {
+  id: number;
+  macro: string;
+  name: string;
+  cnLabel?: string;
+  trainerClass: string;
+  pic: string;
+  gender: 'Male' | 'Female';
+  music: string;
+  items: string[];
+  doubleBattle: boolean;
+  ai: string[];
+  mugshot?: string;
+  category?: TrainerCategory;
+  party: TrainerPartyMon[];
+}
+
+export interface TrainersCatalogOptions {
+  pics: string[];
+  classes: string[];
+  music: string[];
+  aiFlags: string[];
+  mugshots: string[];
+}
+
+export interface TrainersCatalogData {
+  trainers: EditableTrainerData[];
+  options: TrainersCatalogOptions;
+}
+
+export interface MoveCatalogEntry {
+  macro: string;
+  enName: string;
+  cn?: string;
+  type: string;
+  power: number;
+  category: string;
+  pp: number;
+}
+
+export interface AbilityCatalogEntry {
+  macro: string;
+  enName: string;
+  cn?: string;
+}
+
+export interface NatureCatalogEntry {
+  en: string;
+  cn: string;
+  up: string | null;
+  down: string | null;
+}
+
+export interface TypeCatalogEntry {
+  en: string;
+  cn: string;
+}
+
+export interface MovesAbilitiesCatalog {
+  moves: MoveCatalogEntry[];
+  abilities: AbilityCatalogEntry[];
+  natures: NatureCatalogEntry[];
+  types: TypeCatalogEntry[];
+}
+
+export interface StudioUiThemeConfig {
+  swshIconMenu: boolean;
+  dialogueStyle: number; // 0=Classic, 1=SwSh Dark Gold, 2=Emerald Neon, 3=Sky Modern
+  defaultFrame: number; // 0..19
+}
+
+export interface StudioUiThemePatch extends StudioUiThemeConfig {
+  dialogueMessageBox?: {
+    pixelsBase64: string; // 56*16 indexed 0..15
+    palette: RgbColor[]; // 16 RGB
+  };
+  dialogueFrame1?: {
+    pixelsBase64: string; // 24*24 indexed 0..15
+    palette: RgbColor[]; // 16 RGB
+  };
+  menuIconsPalette?: RgbColor[]; // 16 RGB shared across all 10 Start Menu icons
+  menuIcons?: Record<string, string>; // key -> 16*16 indexed base64
+}
+
+export interface StudioUiDefaultIcon {
+  key: string;
+  label: string;
+  labelZh: string;
+  actionId: number;
+  path: string;
+  width: number;
+  height: number;
+  pixels: number[];
+}
+
+export interface StudioUiTextWindowMeta {
+  path: string;
+  width: number;
+  height: number;
+  tileWidth: number;
+  tileHeight: number;
+  tileCount: number;
+  usedPaletteIndices: number[];
+  defaultPalette: RgbColor[];
+  pixels: number[];
+}
+
+export interface StudioUiDialoguePreset {
+  id: number;
+  key: string;
+  name: string;
+  nameZh: string;
+  description: string;
+  defaultFrame: number;
+  previewColors: {
+    bg: string;
+    borderOuter: string;
+    borderInner: string;
+    innerTrim: string;
+    text: string;
+    shadow: string;
+    accent: string;
+  };
+  messageBoxPalette: RgbColor[];
+  windowFramePalette: RgbColor[];
+}
+
+export interface StudioUiDefaultsCatalog {
+  version: number;
+  palettePath: string;
+  palette: RgbColor[];
+  icons: StudioUiDefaultIcon[];
+  textWindowMeta: {
+    messageBox: StudioUiTextWindowMeta;
+    windowFrame1: StudioUiTextWindowMeta;
+  };
+  dialoguePresets: StudioUiDialoguePreset[];
+}

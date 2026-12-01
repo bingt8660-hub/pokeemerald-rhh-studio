@@ -13,6 +13,11 @@ import {
   X,
 } from 'lucide-react';
 import {
+  findUnsupportedGbaChars,
+  isStudioChineseLoaded,
+  measureGbaByteLength,
+} from '../rom/chineseCharmap';
+import {
   generateCustomItemScript,
   HOLD_EFFECT_OPTIONS,
   POCKET_OPTIONS,
@@ -491,8 +496,12 @@ export const ItemWorkshopModal: React.FC<ItemWorkshopModalProps> = ({
     onNotify(`已为原创道具槽 #${slot} 生成大招脚本！点下方「保存」后即可在「添加NPC向导」里送给玩家~`);
   };
 
-  const hasNonAsciiName = /[^\x20-\x7e]/.test(draft.name);
-  const hasNonAsciiDesc = /[^\x20-\x7e\n]/.test(draft.description);
+  const cnFontReady = isStudioChineseLoaded();
+  const nameByteLen = measureGbaByteLength(draft.name);
+  const nameOverLimit = nameByteLen > 19;
+  const unsupportedNameChars = findUnsupportedGbaChars(draft.name);
+  const unsupportedDescChars = findUnsupportedGbaChars(draft.description);
+  const unsupportedPresetMsgChars = findUnsupportedGbaChars(presetMsg);
 
   const renderItemEditorPane = (isCustomTab: boolean) => (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
@@ -570,22 +579,58 @@ export const ItemWorkshopModal: React.FC<ItemWorkshopModalProps> = ({
           }}
         >
           <div>
-            <label style={{ display: 'block', fontSize: 11, color: 'var(--text-secondary)', marginBottom: 3 }}>
-              游戏内名称（英文/数字 ≤19字符）
-            </label>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+                marginBottom: 3,
+              }}
+            >
+              <label style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                游戏内名称（支持中文/英文 · ≤19字节，约6汉字）
+              </label>
+              <span
+                className="badge mono"
+                style={{
+                  fontSize: 10.5,
+                  color: nameOverLimit ? 'var(--accent-amber)' : 'var(--accent-jade-bright)',
+                  flexShrink: 0,
+                }}
+              >
+                {nameByteLen}/19 字节
+              </span>
+            </div>
             <input
               className="input mono"
-              maxLength={19}
               value={draft.name}
               onChange={(e) => {
                 setDraft((p) => ({ ...p, name: e.target.value, nameDirty: true }));
                 setUnsaved(true);
               }}
             />
-            {hasNonAsciiName && (
+            {nameOverLimit && (
               <div style={{ fontSize: 10.5, color: 'var(--accent-amber)', marginTop: 2 }}>
-                ⚠️ 当前英文原版字库不支持中文，游戏内名称请填英文/数字哦~
+                ⚠️ 当前已占 {nameByteLen}/19 字节，超出部分编译时会自动安全截断
               </div>
+            )}
+            {cnFontReady ? (
+              unsupportedNameChars.length > 0 ? (
+                <div style={{ fontSize: 10.5, color: 'var(--accent-amber)', marginTop: 2 }}>
+                  ⚠️ 以下字符暂不在4006字库中：{unsupportedNameChars.join(' ')}
+                </div>
+              ) : (
+                <div style={{ fontSize: 10.5, color: 'var(--accent-jade-bright)', marginTop: 2 }}>
+                  🈶 原生中文字库已就绪，支持直接输入简体中文！
+                </div>
+              )
+            ) : (
+              unsupportedNameChars.length > 0 && (
+                <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                  ⏳ 原生中文字库加载中，加载完成后自动校验 4,006 简体中文字符
+                </div>
+              )
             )}
           </div>
 
@@ -644,7 +689,7 @@ export const ItemWorkshopModal: React.FC<ItemWorkshopModalProps> = ({
         >
           <div>
             <label style={{ display: 'block', fontSize: 11, color: 'var(--text-secondary)', marginBottom: 3 }}>
-              背包简介（最多 3 行英文，每行 ≤18 字符）
+              背包简介（支持中文/英文 · 最多 3 行，每行约 6 汉字 / 18 英文）
             </label>
             <textarea
               className="input mono"
@@ -656,10 +701,22 @@ export const ItemWorkshopModal: React.FC<ItemWorkshopModalProps> = ({
                 setUnsaved(true);
               }}
             />
-            {hasNonAsciiDesc && (
-              <div style={{ fontSize: 10.5, color: 'var(--accent-amber)', marginTop: 2 }}>
-                ⚠️ 游戏内简介建议用英文，编译时会自动过滤非 ASCII 字符防报错。
-              </div>
+            {cnFontReady ? (
+              unsupportedDescChars.length > 0 ? (
+                <div style={{ fontSize: 10.5, color: 'var(--accent-amber)', marginTop: 2 }}>
+                  ⚠️ 以下字符暂不在4006字库中：{unsupportedDescChars.join(' ')}
+                </div>
+              ) : (
+                <div style={{ fontSize: 10.5, color: 'var(--accent-jade-bright)', marginTop: 2 }}>
+                  🈶 原生中文字库已就绪，支持直接输入简体中文！
+                </div>
+              )
+            ) : (
+              unsupportedDescChars.length > 0 && (
+                <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                  ⏳ 原生中文字库加载中，加载完成后自动校验 4,006 简体中文字符
+                </div>
+              )
             )}
           </div>
 
@@ -905,16 +962,21 @@ export const ItemWorkshopModal: React.FC<ItemWorkshopModalProps> = ({
             {presetKind !== 'pocket_pc' && (
               <div style={{ flex: '1 1 200px' }}>
                 <label style={{ display: 'block', fontSize: 11, color: 'var(--text-secondary)', marginBottom: 2 }}>
-                  使用提示语（英文）
+                  使用提示语（支持中文/英文，自动换行翻页）
                 </label>
                 <textarea
                   className="input mono"
                   rows={2}
                   style={{ width: '100%', minHeight: 52, fontSize: 11.5 }}
-                  placeholder="英文提示语，每行最多 34 字符，超长会自动换行/翻页"
+                  placeholder="支持直接输入简体中文或英文，超长会自动按宽度换行/翻页"
                   value={presetMsg}
                   onChange={(e) => setPresetMsg(e.target.value)}
                 />
+                {cnFontReady && unsupportedPresetMsgChars.length > 0 && (
+                  <div style={{ fontSize: 10.5, color: 'var(--accent-amber)', marginTop: 2 }}>
+                    ⚠️ 以下字符暂不在4006字库中：{unsupportedPresetMsgChars.join(' ')}
+                  </div>
+                )}
               </div>
             )}
 

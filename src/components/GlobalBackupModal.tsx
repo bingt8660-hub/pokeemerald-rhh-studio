@@ -113,6 +113,8 @@ function renderSummaryPills(s: GlobalBackupSummary): React.ReactNode {
   if (s.itemsCount > 0) pills.push({ text: `🎒 ${s.itemsCount} 道具`, accent: 'var(--accent-amber)' });
   if (s.npcSpritesCount > 0) pills.push({ text: `🧑 ${s.npcSpritesCount} 人物图` });
   if (s.pokemonSpritesCount > 0) pills.push({ text: `👾 ${s.pokemonSpritesCount} 宝可梦图` });
+  if ((s.trainersCount || 0) > 0) pills.push({ text: `⚔️ ${s.trainersCount} 训练家`, accent: 'var(--accent-amber)' });
+  if (s.hasUiThemeChanges) pills.push({ text: '🎨 界面主题', accent: 'var(--accent-jade-bright)' });
   if (s.changedConfigCount + s.changedItemConfigCount > 0) {
     pills.push({ text: `⚙️ ${s.changedConfigCount + s.changedItemConfigCount} 开关` });
   }

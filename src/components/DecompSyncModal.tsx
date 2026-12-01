@@ -54,6 +54,9 @@ interface DecompSyncModalProps {
     modifiedPokemonSprites?: number;
     modifiedItems?: number;
     changedItemConfigCount?: number;
+    modifiedTrainers?: number;
+    uiThemeChanged?: boolean;
+    swshIconMenuEnabled?: boolean;
     changedConfigCount: number;
   };
   onOpenSourceIde?: () => void;
@@ -453,6 +456,12 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
               </span>
               <span className="badge" style={(summary.modifiedItems || 0) > 0 || (summary.changedItemConfigCount || 0) > 0 ? { color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' } : undefined}>
                 全局道具/规则: {summary.modifiedItems || 0} 项 / {summary.changedItemConfigCount || 0} 开关
+              </span>
+              <span className="badge" style={(summary.modifiedTrainers || 0) > 0 ? { color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' } : undefined}>
+                ⚔️ 训练家/BOSS: {summary.modifiedTrainers || 0} 名
+              </span>
+              <span className="badge" style={summary.uiThemeChanged || summary.swshIconMenuEnabled ? { color: 'var(--accent-jade-bright)', borderColor: 'var(--accent-jade-bright)' } : undefined}>
+                🎨 界面主题: {summary.swshIconMenuEnabled ? '剑盾图标菜单 ✨' : summary.uiThemeChanged ? '已自定义皮肤' : '经典原版'}
               </span>
               <span className="badge">
                 精灵跟随: {configFlags.OW_FOLLOWERS_ENABLED ? '已开启 🐾' : '关闭'}

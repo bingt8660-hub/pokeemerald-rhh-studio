@@ -1,3 +1,4 @@
+import { decodeStudioChineseChar, sanitizeGbaDialogueLines } from './chineseCharmap';
 import type { StudioItemConfigFlags } from './types';
 
 export const DEFAULT_ITEM_CONFIG_FLAGS: StudioItemConfigFlags = {
@@ -95,59 +96,12 @@ export interface CustomItemScriptPresetParams {
   weatherMacro?: string; // e.g. WEATHER_RAIN
 }
 
-/** Max visible characters per line inside the standard Emerald 2-line message box. */
-const MSG_LINE_MAX = 34;
-
-function wrapLine(line: string, max = MSG_LINE_MAX): string[] {
-  const out: string[] = [];
-  let cur = '';
-  for (const word of line.split(/\s+/).filter(Boolean)) {
-    if (word.length > max) {
-      if (cur) {
-        out.push(cur);
-        cur = '';
-      }
-      for (let i = 0; i < word.length; i += max) out.push(word.slice(i, i + max));
-      continue;
-    }
-    if (!cur) cur = word;
-    else if (cur.length + 1 + word.length <= max) cur += ` ${word}`;
-    else {
-      out.push(cur);
-      cur = word;
-    }
-  }
-  if (cur) out.push(cur);
-  return out;
-}
-
 /**
- * Converts free user text into safe `.string` lines:
- * - Removes characters that do NOT exist in charmap.txt (`"#*@[\]^`{|}`) plus `$` (EOS terminator).
- * - Auto-wraps at 34 chars; every 2 lines start a new page with `\p` so text never overflows the box.
+ * Converts free Chinese / English mixed text into safe `.string` assembly lines
+ * using the 4,006-glyph Studio Chinese charmap + auto-wrapping & `\n`/`\p` pagination.
  */
 export function sanitizeScriptText(raw: string, fallback: string): string {
-  const scrub = (s: string) =>
-    (s || '')
-      .replace(/\r/g, '')
-      .replace(/"/g, "'")
-      .replace(/[^\x20-\x7e\n]/g, '')
-      .replace(/[#*@[\]\\^`{|}$]/g, '')
-      .trim();
-  const clean = scrub(raw) || scrub(fallback) || '...';
-  const lines = clean
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .flatMap((l) => wrapLine(l))
-    .slice(0, 8);
-  return lines
-    .map((l, idx) => {
-      const isLast = idx === lines.length - 1;
-      const sep = isLast ? '$' : idx % 2 === 0 ? '\\n' : '\\p';
-      return `\t.string "${l}${sep}"`;
-    })
-    .join('\n');
+  return sanitizeGbaDialogueLines(raw, fallback, 32, 8);
 }
 
 /**
@@ -331,6 +285,16 @@ export function decodeGbaString(rom: Uint8Array, offset: number, maxLen = 128): 
     }
     if (b === 0xfd) {
       i += 1; // Skip placeholder var
+      continue;
+    }
+    if (b === 0xf9) {
+      if (i + 2 < limit && rom[i + 1] >= 0x20 && rom[i + 1] <= 0x6f) {
+        const cn = decodeStudioChineseChar(rom[i + 1], rom[i + 2]);
+        if (cn) out += cn;
+        i += 2;
+        continue;
+      }
+      i += 1;
       continue;
     }
     out += GBA_CHARMAP[b] ?? '';
