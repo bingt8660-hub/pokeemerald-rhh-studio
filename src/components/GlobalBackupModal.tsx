@@ -115,6 +115,10 @@ function renderSummaryPills(s: GlobalBackupSummary): React.ReactNode {
   if (s.pokemonSpritesCount > 0) pills.push({ text: `👾 ${s.pokemonSpritesCount} 宝可梦图` });
   if ((s.trainersCount || 0) > 0) pills.push({ text: `⚔️ ${s.trainersCount} 训练家`, accent: 'var(--accent-amber)' });
   if (s.hasUiThemeChanges) pills.push({ text: '🎨 界面主题', accent: 'var(--accent-jade-bright)' });
+  if (s.startersChanged) pills.push({ text: '🌱 自定义御三家', accent: 'var(--accent-jade-bright)' });
+  if ((s.speciesEditsCount || 0) > 0) pills.push({ text: `🧬 ${s.speciesEditsCount} 宝可梦`, accent: 'var(--accent-amber)' });
+  if ((s.moveEditsCount || 0) > 0) pills.push({ text: `💥 ${s.moveEditsCount} 招式`, accent: 'var(--accent-amber)' });
+  if ((s.martsCount || 0) > 0) pills.push({ text: `🏪 ${s.martsCount} 商店`, accent: 'var(--accent-amber)' });
   if (s.changedConfigCount + s.changedItemConfigCount > 0) {
     pills.push({ text: `⚙️ ${s.changedConfigCount + s.changedItemConfigCount} 开关` });
   }

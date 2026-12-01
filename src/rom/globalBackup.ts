@@ -13,14 +13,19 @@ import type {
   DecompScriptsBundle,
   EditableItemData,
   EditableMapState,
+  EditableMovePatch,
+  EditableSpeciesPatch,
   EditableTrainerData,
+  EvolutionMethodKind,
   MapConnectionData,
   MapWildEncounters,
   NpcSpriteSheetData,
   ObjectEventData,
+  PokemartPatchEntry,
   PokemonSpriteSetData,
   RgbColor,
   RhhManifest,
+  SpeciesEvolutionEntry,
   StudioConfigFlags,
   StudioItemConfigFlags,
   StudioUiThemePatch,
@@ -47,6 +52,10 @@ export interface GlobalBackupSummary {
   changedItemConfigCount: number;
   trainersCount?: number;
   hasUiThemeChanges?: boolean;
+  startersChanged?: boolean;
+  speciesEditsCount?: number;
+  moveEditsCount?: number;
+  martsCount?: number;
   hasAnyChanges: boolean;
   mapNames: string[];
 }
@@ -184,6 +193,10 @@ export interface GlobalBackupPayload {
   customFiles: CustomSourceFile[];
   trainers?: EditableTrainerData[];
   uiTheme?: StudioUiThemePatch | null;
+  starters?: [string, string, string] | null;
+  speciesEdits?: EditableSpeciesPatch[];
+  moveEdits?: EditableMovePatch[];
+  marts?: PokemartPatchEntry[];
 }
 
 export interface GlobalBackupSnapshot {
@@ -216,6 +229,10 @@ export interface CreateGlobalBackupArgs {
   customFiles: CustomSourceFile[];
   editedTrainers?: Record<string, EditableTrainerData>;
   uiTheme?: StudioUiThemePatch | null;
+  starters?: [string, string, string] | null;
+  editedSpecies?: Record<string, EditableSpeciesPatch>;
+  editedMoves?: Record<string, EditableMovePatch>;
+  editedMarts?: Record<string, PokemartPatchEntry>;
 }
 
 export interface RestoreGlobalBackupArgs {
@@ -238,6 +255,10 @@ export interface RestoreGlobalBackupResult {
   customFiles: CustomSourceFile[];
   restoredTrainers: Record<string, EditableTrainerData>;
   restoredUiTheme: StudioUiThemePatch | null;
+  restoredStarters: [string, string, string] | null;
+  restoredSpeciesEdits: Record<string, EditableSpeciesPatch>;
+  restoredMoveEdits: Record<string, EditableMovePatch>;
+  restoredMarts: Record<string, PokemartPatchEntry>;
   activeMapKey: string | null;
   warnings: string[];
 }
@@ -271,6 +292,33 @@ const UI_FRAME1_PIXELS_LEN = 24 * 24;
 const UI_MENU_ICON_PIXELS_LEN = 16 * 16;
 const MAX_UI_MENU_ICONS_COUNT = 32;
 const UI_MENU_ICON_KEY_RE = /^[A-Za-z0-9_]{1,32}$/;
+const MAX_SPECIES_EDITS_COUNT = 1600;
+const MAX_SPECIES_EVOLUTIONS_COUNT = 20;
+const MAX_SPECIES_LEARNSET_COUNT = 120;
+const MAX_MOVE_EDITS_COUNT = 900;
+const MAX_MARTS_COUNT = 100;
+const MAX_MART_ITEMS_COUNT = 32;
+const SPECIES_MACRO_RE = /^SPECIES_[A-Z0-9_]+$/;
+const MOVE_MACRO_RE = /^MOVE_[A-Z0-9_]+$/;
+const TYPE_MACRO_RE = /^TYPE_[A-Z0-9_]+$/;
+const ABILITY_MACRO_RE = /^ABILITY_[A-Z0-9_]+$/;
+const ITEM_MACRO_RE = /^ITEM_[A-Z0-9_]+$/;
+const C_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+const MART_IDENT_RE = /^[A-Za-z0-9_]{1,128}$/;
+const SPECIES_FILE_RE = /^gen_\d+_families\.h$/;
+const LEARNSET_FILE_RE = /^gen_[1-9]\.h$/;
+const VALID_EVO_METHODS = new Set<EvolutionMethodKind>([
+  'level',
+  'item',
+  'friendship',
+  'trade',
+  'other',
+]);
+const VALID_MOVE_CATEGORIES = new Set<'Physical' | 'Special' | 'Status'>([
+  'Physical',
+  'Special',
+  'Status',
+]);
 const MAX_MAP_EVENTS_COUNT = 255;
 const MAX_MAP_CONNECTIONS_COUNT = 16;
 const MAX_TILESET_TILES = 640;
@@ -755,6 +803,90 @@ function cloneUiThemePatch(theme: StudioUiThemePatch): StudioUiThemePatch {
   return cloned;
 }
 
+function cloneStarters(
+  starters?: [string, string, string] | null
+): [string, string, string] | null {
+  if (
+    Array.isArray(starters) &&
+    starters.length === 3 &&
+    typeof starters[0] === 'string' &&
+    typeof starters[1] === 'string' &&
+    typeof starters[2] === 'string'
+  ) {
+    const s0 = starters[0].trim();
+    const s1 = starters[1].trim();
+    const s2 = starters[2].trim();
+    if (s0 && s1 && s2) {
+      return [s0, s1, s2];
+    }
+  }
+  return null;
+}
+
+function cloneSpeciesEvolutionEntry(ev: SpeciesEvolutionEntry): SpeciesEvolutionEntry {
+  const cloned: SpeciesEvolutionEntry = {
+    method: ev.method,
+    param: ev.param,
+    target: ev.target,
+  };
+  if (ev.raw !== undefined) cloned.raw = ev.raw;
+  return cloned;
+}
+
+function cloneEditableSpeciesPatch(ed: EditableSpeciesPatch): EditableSpeciesPatch {
+  const cloned: EditableSpeciesPatch = {
+    speciesMacro: ed.speciesMacro,
+  };
+  if (ed.file !== undefined) cloned.file = ed.file;
+  if (Array.isArray(ed.stats) && ed.stats.length === 6) {
+    cloned.stats = [
+      ed.stats[0],
+      ed.stats[1],
+      ed.stats[2],
+      ed.stats[3],
+      ed.stats[4],
+      ed.stats[5],
+    ];
+  }
+  if (Array.isArray(ed.types) && ed.types.length === 2) {
+    cloned.types = [ed.types[0], ed.types[1]];
+  }
+  if (Array.isArray(ed.abilities) && ed.abilities.length === 3) {
+    cloned.abilities = [ed.abilities[0], ed.abilities[1], ed.abilities[2]];
+  }
+  if (ed.catchRate !== undefined) cloned.catchRate = ed.catchRate;
+  if (ed.expYield !== undefined) cloned.expYield = ed.expYield;
+  if (Array.isArray(ed.evolutions)) {
+    cloned.evolutions = ed.evolutions.map(cloneSpeciesEvolutionEntry);
+  }
+  if (ed.learnsetSymbol !== undefined) cloned.learnsetSymbol = ed.learnsetSymbol;
+  if (ed.learnsetFile !== undefined) cloned.learnsetFile = ed.learnsetFile;
+  if (Array.isArray(ed.learnset)) {
+    cloned.learnset = ed.learnset.map(([level, move]) => [level, move] as [number, string]);
+  }
+  return cloned;
+}
+
+function cloneEditableMovePatch(me: EditableMovePatch): EditableMovePatch {
+  const cloned: EditableMovePatch = {
+    moveMacro: me.moveMacro,
+  };
+  if (me.power !== undefined) cloned.power = me.power;
+  if (me.accuracy !== undefined) cloned.accuracy = me.accuracy;
+  if (me.pp !== undefined) cloned.pp = me.pp;
+  if (me.type !== undefined) cloned.type = me.type;
+  if (me.category !== undefined) cloned.category = me.category;
+  return cloned;
+}
+
+function clonePokemartPatchEntry(mart: PokemartPatchEntry): PokemartPatchEntry {
+  return {
+    mapName: mart.mapName,
+    label: mart.label,
+    items: Array.isArray(mart.items) ? [...mart.items] : [],
+  };
+}
+
 function computeSummaryFromPayload(
   payload: GlobalBackupPayload,
   changedConfigCount: number,
@@ -782,6 +914,10 @@ function computeSummaryFromPayload(
   const customFilesCount = payload.customFiles.length;
   const trainersCount = Array.isArray(payload.trainers) ? payload.trainers.length : 0;
   const hasUiThemeChanges = Boolean(payload.uiTheme);
+  const startersChanged = Boolean(Array.isArray(payload.starters) && payload.starters.length === 3);
+  const speciesEditsCount = Array.isArray(payload.speciesEdits) ? payload.speciesEdits.length : 0;
+  const moveEditsCount = Array.isArray(payload.moveEdits) ? payload.moveEdits.length : 0;
+  const martsCount = Array.isArray(payload.marts) ? payload.marts.length : 0;
 
   const hasAnyChanges =
     mapsCount > 0 ||
@@ -795,7 +931,11 @@ function computeSummaryFromPayload(
     changedConfigCount > 0 ||
     changedItemConfigCount > 0 ||
     trainersCount > 0 ||
-    hasUiThemeChanges;
+    hasUiThemeChanges ||
+    startersChanged ||
+    speciesEditsCount > 0 ||
+    moveEditsCount > 0 ||
+    martsCount > 0;
 
   return {
     mapsCount,
@@ -810,6 +950,10 @@ function computeSummaryFromPayload(
     changedItemConfigCount,
     trainersCount,
     hasUiThemeChanges,
+    startersChanged,
+    speciesEditsCount,
+    moveEditsCount,
+    martsCount,
     hasAnyChanges,
     mapNames,
   };
@@ -840,6 +984,10 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
     customFiles,
     editedTrainers,
     uiTheme,
+    starters,
+    editedSpecies,
+    editedMoves,
+    editedMarts,
   } = args;
 
   const createdAt = Date.now();
@@ -939,6 +1087,29 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
     ? cloneUiThemePatch(uiTheme)
     : null;
 
+  const serializedStarters: [string, string, string] | null = cloneStarters(starters);
+
+  const serializedSpeciesEdits: EditableSpeciesPatch[] = editedSpecies
+    ? Object.values(editedSpecies)
+        .filter((ed): ed is EditableSpeciesPatch => Boolean(ed && ed.speciesMacro))
+        .sort((a, b) => a.speciesMacro.localeCompare(b.speciesMacro))
+        .map(cloneEditableSpeciesPatch)
+    : [];
+
+  const serializedMoveEdits: EditableMovePatch[] = editedMoves
+    ? Object.values(editedMoves)
+        .filter((me): me is EditableMovePatch => Boolean(me && me.moveMacro))
+        .sort((a, b) => a.moveMacro.localeCompare(b.moveMacro))
+        .map(cloneEditableMovePatch)
+    : [];
+
+  const serializedMarts: PokemartPatchEntry[] = editedMarts
+    ? Object.values(editedMarts)
+        .filter((mart): mart is PokemartPatchEntry => Boolean(mart && mart.mapName && mart.label))
+        .sort((a, b) => a.mapName.localeCompare(b.mapName) || a.label.localeCompare(b.label))
+        .map(clonePokemartPatchEntry)
+    : [];
+
   const payload: GlobalBackupPayload = {
     maps: serializedMaps,
     items: serializedItems,
@@ -949,6 +1120,10 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
     customFiles: clonedCustomFiles,
     ...(serializedTrainers.length > 0 ? { trainers: serializedTrainers } : {}),
     ...(serializedUiTheme ? { uiTheme: serializedUiTheme } : {}),
+    ...(serializedStarters ? { starters: serializedStarters } : {}),
+    ...(serializedSpeciesEdits.length > 0 ? { speciesEdits: serializedSpeciesEdits } : {}),
+    ...(serializedMoveEdits.length > 0 ? { moveEdits: serializedMoveEdits } : {}),
+    ...(serializedMarts.length > 0 ? { marts: serializedMarts } : {}),
   };
 
   const changedConfigCount = countChangedConfigFlags(
@@ -1979,6 +2154,380 @@ function validateUiThemePatch(raw: unknown): StudioUiThemePatch | null {
   return patch;
 }
 
+function validateStarters(raw: unknown): [string, string, string] | null {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw) || raw.length !== 3) {
+    throw new Error('备份文件 payload.starters 格式损坏（期望为长度 3 的御三家宝可梦数组）');
+  }
+  const out: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const sp = asString(raw[i], `starters[${i}]`).trim();
+    if (!SPECIES_MACRO_RE.test(sp) || sp === 'SPECIES_NONE') {
+      throw new Error(
+        `payload.starters[${i}] 非法宝可梦宏名：「${sp}」（必须为 SPECIES_* 且非 SPECIES_NONE）`
+      );
+    }
+    out.push(sp);
+  }
+  return [out[0], out[1], out[2]];
+}
+
+function validateSpeciesEvolutionEntry(
+  raw: unknown,
+  speciesMacro: string,
+  idx: number
+): SpeciesEvolutionEntry {
+  if (!isPlainObject(raw)) {
+    throw new Error(`宝可梦「${speciesMacro}」第 ${idx + 1} 条进化配置格式损坏`);
+  }
+  if (typeof raw.method !== 'string' || !VALID_EVO_METHODS.has(raw.method as EvolutionMethodKind)) {
+    throw new Error(
+      `宝可梦「${speciesMacro}」evolutions[${idx}].method 无效（期望 level/item/friendship/trade/other）`
+    );
+  }
+  const method = raw.method as EvolutionMethodKind;
+  const target = asString(raw.target, `宝可梦「${speciesMacro}」evolutions[${idx}].target`).trim();
+  if (!SPECIES_MACRO_RE.test(target) || target === 'SPECIES_NONE') {
+    throw new Error(
+      `宝可梦「${speciesMacro}」evolutions[${idx}].target 非法宝可梦宏名：「${target}」`
+    );
+  }
+
+  let param: number | string;
+  if (method === 'level') {
+    param = asFiniteInt(raw.param, `宝可梦「${speciesMacro}」evolutions[${idx}].param`, 0, 100);
+  } else if (method === 'item') {
+    const itemMacro = asString(
+      raw.param,
+      `宝可梦「${speciesMacro}」evolutions[${idx}].param`
+    ).trim();
+    if (!ITEM_MACRO_RE.test(itemMacro) || itemMacro === 'ITEM_NONE') {
+      throw new Error(
+        `宝可梦「${speciesMacro}」evolutions[${idx}].param 非法进化道具宏名：「${itemMacro}」`
+      );
+    }
+    param = itemMacro;
+  } else if (method === 'trade') {
+    if (raw.param === undefined || raw.param === null) {
+      param = 0;
+    } else if (typeof raw.param === 'number' && Number.isFinite(raw.param)) {
+      param = Math.trunc(raw.param);
+    } else if (typeof raw.param === 'string') {
+      const trimmed = raw.param.trim();
+      if (trimmed.length > 0 && !ITEM_MACRO_RE.test(trimmed)) {
+        throw new Error(
+          `宝可梦「${speciesMacro}」evolutions[${idx}].param 非法通讯携带道具宏名：「${trimmed}」`
+        );
+      }
+      param = trimmed;
+    } else {
+      throw new Error(`宝可梦「${speciesMacro}」evolutions[${idx}].param 类型无效`);
+    }
+  } else {
+    if (raw.param === undefined || raw.param === null) {
+      param = 0;
+    } else if (typeof raw.param === 'number' && Number.isFinite(raw.param)) {
+      param = Math.trunc(raw.param);
+    } else if (typeof raw.param === 'string') {
+      if (hasControlChars(raw.param) || raw.param.length > 256) {
+        throw new Error(`宝可梦「${speciesMacro}」evolutions[${idx}].param 包含非法字符或超长`);
+      }
+      param = raw.param;
+    } else {
+      throw new Error(`宝可梦「${speciesMacro}」evolutions[${idx}].param 类型无效`);
+    }
+  }
+
+  const entry: SpeciesEvolutionEntry = { method, param, target };
+  if (raw.raw !== undefined && raw.raw !== null) {
+    const rawStr = asString(raw.raw, `宝可梦「${speciesMacro}」evolutions[${idx}].raw`);
+    if (hasControlChars(rawStr) || rawStr.length > 512) {
+      throw new Error(`宝可梦「${speciesMacro}」evolutions[${idx}].raw 包含非法字符或超长`);
+    }
+    entry.raw = rawStr;
+  }
+  return entry;
+}
+
+function validateEditableSpeciesPatch(raw: unknown, idx: number): EditableSpeciesPatch {
+  if (!isPlainObject(raw)) {
+    throw new Error(`payload.speciesEdits[${idx}] 格式无效，期望为宝可梦数据对象`);
+  }
+  const speciesMacro = asString(raw.speciesMacro, `speciesEdits[${idx}].speciesMacro`).trim();
+  if (!SPECIES_MACRO_RE.test(speciesMacro) || speciesMacro === 'SPECIES_NONE') {
+    throw new Error(
+      `payload.speciesEdits[${idx}].speciesMacro 非法宝可梦宏名：「${speciesMacro}」（必须以 SPECIES_ 开头且非 SPECIES_NONE）`
+    );
+  }
+
+  const patch: EditableSpeciesPatch = { speciesMacro };
+
+  if (raw.file !== undefined && raw.file !== null) {
+    const file = asString(raw.file, `宝可梦「${speciesMacro}」file`).trim();
+    if (file.length > 0) {
+      if (!SPECIES_FILE_RE.test(file)) {
+        throw new Error(`宝可梦「${speciesMacro}」file 文件名非法：「${file}」`);
+      }
+      patch.file = file;
+    }
+  }
+
+  if (raw.stats !== undefined && raw.stats !== null) {
+    if (!Array.isArray(raw.stats) || raw.stats.length !== 6) {
+      throw new Error(`宝可梦「${speciesMacro}」stats 必须为长度 6 的种族值数组`);
+    }
+    patch.stats = [
+      asFiniteInt(raw.stats[0], `宝可梦「${speciesMacro}」stats[0] (HP)`, 1, 255),
+      asFiniteInt(raw.stats[1], `宝可梦「${speciesMacro}」stats[1] (Atk)`, 1, 255),
+      asFiniteInt(raw.stats[2], `宝可梦「${speciesMacro}」stats[2] (Def)`, 1, 255),
+      asFiniteInt(raw.stats[3], `宝可梦「${speciesMacro}」stats[3] (SpA)`, 1, 255),
+      asFiniteInt(raw.stats[4], `宝可梦「${speciesMacro}」stats[4] (SpD)`, 1, 255),
+      asFiniteInt(raw.stats[5], `宝可梦「${speciesMacro}」stats[5] (Spe)`, 1, 255),
+    ];
+  }
+
+  if (raw.types !== undefined && raw.types !== null) {
+    if (!Array.isArray(raw.types) || raw.types.length !== 2) {
+      throw new Error(`宝可梦「${speciesMacro}」types 必须为长度 2 的属性宏数组`);
+    }
+    const t0 = asString(raw.types[0], `宝可梦「${speciesMacro}」types[0]`).trim();
+    const t1 = asString(raw.types[1], `宝可梦「${speciesMacro}」types[1]`).trim();
+    if (!TYPE_MACRO_RE.test(t0) || t0 === 'TYPE_NONE') {
+      throw new Error(`宝可梦「${speciesMacro}」types[0] 非法属性宏名：「${t0}」`);
+    }
+    if (!TYPE_MACRO_RE.test(t1) || t1 === 'TYPE_NONE') {
+      throw new Error(`宝可梦「${speciesMacro}」types[1] 非法属性宏名：「${t1}」`);
+    }
+    patch.types = [t0, t1];
+  }
+
+  if (raw.abilities !== undefined && raw.abilities !== null) {
+    if (!Array.isArray(raw.abilities) || raw.abilities.length !== 3) {
+      throw new Error(`宝可梦「${speciesMacro}」abilities 必须为长度 3 的特性宏数组`);
+    }
+    const ab: string[] = [];
+    for (let a = 0; a < 3; a++) {
+      const val = asString(raw.abilities[a], `宝可梦「${speciesMacro}」abilities[${a}]`).trim();
+      if (!ABILITY_MACRO_RE.test(val)) {
+        throw new Error(`宝可梦「${speciesMacro}」abilities[${a}] 非法特性宏名：「${val}」`);
+      }
+      ab.push(val);
+    }
+    patch.abilities = [ab[0], ab[1], ab[2]];
+  }
+
+  if (raw.catchRate !== undefined && raw.catchRate !== null) {
+    patch.catchRate = asFiniteInt(raw.catchRate, `宝可梦「${speciesMacro}」catchRate`, 0, 255);
+  }
+
+  if (raw.expYield !== undefined && raw.expYield !== null) {
+    patch.expYield = asFiniteInt(raw.expYield, `宝可梦「${speciesMacro}」expYield`, 0, 65535);
+  }
+
+  if (raw.evolutions !== undefined && raw.evolutions !== null) {
+    if (!Array.isArray(raw.evolutions)) {
+      throw new Error(`宝可梦「${speciesMacro}」evolutions 格式损坏（应为数组）`);
+    }
+    if (raw.evolutions.length > MAX_SPECIES_EVOLUTIONS_COUNT) {
+      throw new Error(
+        `宝可梦「${speciesMacro}」进化分支数量超过上限（${raw.evolutions.length} > ${MAX_SPECIES_EVOLUTIONS_COUNT}）`
+      );
+    }
+    patch.evolutions = raw.evolutions.map((ev, evIdx) =>
+      validateSpeciesEvolutionEntry(ev, speciesMacro, evIdx)
+    );
+  }
+
+  if (raw.learnsetSymbol !== undefined && raw.learnsetSymbol !== null) {
+    const sym = asString(raw.learnsetSymbol, `宝可梦「${speciesMacro}」learnsetSymbol`).trim();
+    if (sym.length > 0) {
+      if (!C_IDENT_RE.test(sym)) {
+        throw new Error(`宝可梦「${speciesMacro}」learnsetSymbol 非法标识符：「${sym}」`);
+      }
+      patch.learnsetSymbol = sym;
+    }
+  }
+
+  if (raw.learnsetFile !== undefined && raw.learnsetFile !== null) {
+    const lf = asString(raw.learnsetFile, `宝可梦「${speciesMacro}」learnsetFile`).trim();
+    if (lf.length > 0) {
+      if (!LEARNSET_FILE_RE.test(lf)) {
+        throw new Error(`宝可梦「${speciesMacro}」learnsetFile 文件名非法：「${lf}」`);
+      }
+      patch.learnsetFile = lf;
+    }
+  }
+
+  if (raw.learnset !== undefined && raw.learnset !== null) {
+    if (!Array.isArray(raw.learnset)) {
+      throw new Error(`宝可梦「${speciesMacro}」learnset 格式损坏（应为数组）`);
+    }
+    if (raw.learnset.length > MAX_SPECIES_LEARNSET_COUNT) {
+      throw new Error(
+        `宝可梦「${speciesMacro}」升级技能表条数超过上限（${raw.learnset.length} > ${MAX_SPECIES_LEARNSET_COUNT}）`
+      );
+    }
+    patch.learnset = raw.learnset.map((pair, lIdx) => {
+      if (!Array.isArray(pair) || pair.length !== 2) {
+        throw new Error(`宝可梦「${speciesMacro}」learnset[${lIdx}] 必须为 [level, MOVE_*] 二元组`);
+      }
+      const level = asFiniteInt(pair[0], `宝可梦「${speciesMacro}」learnset[${lIdx}][0]`, 0, 100);
+      const move = asString(pair[1], `宝可梦「${speciesMacro}」learnset[${lIdx}][1]`).trim();
+      if (!MOVE_MACRO_RE.test(move) || move === 'MOVE_NONE') {
+        throw new Error(
+          `宝可梦「${speciesMacro}」learnset[${lIdx}][1] 非法招式宏名：「${move}」`
+        );
+      }
+      return [level, move] as [number, string];
+    });
+  }
+
+  return patch;
+}
+
+function validateSpeciesEditsArray(raw: unknown): EditableSpeciesPatch[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error('备份文件 payload.speciesEdits 格式损坏（应为数组）');
+  }
+  if (raw.length > MAX_SPECIES_EDITS_COUNT) {
+    throw new Error(
+      `备份文件宝可梦修改条目数量超过上限（${raw.length} > ${MAX_SPECIES_EDITS_COUNT}）`
+    );
+  }
+  const seenMacros = new Set<string>();
+  const out: EditableSpeciesPatch[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const ed = validateEditableSpeciesPatch(raw[i], i);
+    if (seenMacros.has(ed.speciesMacro)) {
+      throw new Error(
+        `备份文件包含重复的宝可梦修改条目 (${ed.speciesMacro})，文件可能已被篡改或损坏`
+      );
+    }
+    seenMacros.add(ed.speciesMacro);
+    out.push(ed);
+  }
+  return out;
+}
+
+function validateEditableMovePatch(raw: unknown, idx: number): EditableMovePatch {
+  if (!isPlainObject(raw)) {
+    throw new Error(`payload.moveEdits[${idx}] 格式无效，期望为招式数据对象`);
+  }
+  const moveMacro = asString(raw.moveMacro, `moveEdits[${idx}].moveMacro`).trim();
+  if (!MOVE_MACRO_RE.test(moveMacro) || moveMacro === 'MOVE_NONE') {
+    throw new Error(
+      `payload.moveEdits[${idx}].moveMacro 非法招式宏名：「${moveMacro}」（必须以 MOVE_ 开头且非 MOVE_NONE）`
+    );
+  }
+  const patch: EditableMovePatch = { moveMacro };
+  if (raw.power !== undefined && raw.power !== null) {
+    patch.power = asFiniteInt(raw.power, `招式「${moveMacro}」power`, 0, 255);
+  }
+  if (raw.accuracy !== undefined && raw.accuracy !== null) {
+    patch.accuracy = asFiniteInt(raw.accuracy, `招式「${moveMacro}」accuracy`, 0, 100);
+  }
+  if (raw.pp !== undefined && raw.pp !== null) {
+    patch.pp = asFiniteInt(raw.pp, `招式「${moveMacro}」pp`, 1, 40);
+  }
+  if (raw.type !== undefined && raw.type !== null) {
+    const t = asString(raw.type, `招式「${moveMacro}」type`).trim();
+    if (!TYPE_MACRO_RE.test(t) || t === 'TYPE_NONE') {
+      throw new Error(`招式「${moveMacro}」type 非法属性宏名：「${t}」`);
+    }
+    patch.type = t;
+  }
+  if (raw.category !== undefined && raw.category !== null) {
+    if (
+      typeof raw.category !== 'string' ||
+      !VALID_MOVE_CATEGORIES.has(raw.category as 'Physical' | 'Special' | 'Status')
+    ) {
+      throw new Error(`招式「${moveMacro}」category 无效（期望 Physical / Special / Status）`);
+    }
+    patch.category = raw.category as 'Physical' | 'Special' | 'Status';
+  }
+  return patch;
+}
+
+function validateMoveEditsArray(raw: unknown): EditableMovePatch[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error('备份文件 payload.moveEdits 格式损坏（应为数组）');
+  }
+  if (raw.length > MAX_MOVE_EDITS_COUNT) {
+    throw new Error(
+      `备份文件招式修改条目数量超过上限（${raw.length} > ${MAX_MOVE_EDITS_COUNT}）`
+    );
+  }
+  const seenMacros = new Set<string>();
+  const out: EditableMovePatch[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const me = validateEditableMovePatch(raw[i], i);
+    if (seenMacros.has(me.moveMacro)) {
+      throw new Error(
+        `备份文件包含重复的招式修改条目 (${me.moveMacro})，文件可能已被篡改或损坏`
+      );
+    }
+    seenMacros.add(me.moveMacro);
+    out.push(me);
+  }
+  return out;
+}
+
+function validatePokemartPatchEntry(raw: unknown, idx: number): PokemartPatchEntry {
+  if (!isPlainObject(raw)) {
+    throw new Error(`payload.marts[${idx}] 格式无效，期望为商店货架对象`);
+  }
+  const mapName = asString(raw.mapName, `marts[${idx}].mapName`).trim();
+  if (!MART_IDENT_RE.test(mapName)) {
+    throw new Error(`payload.marts[${idx}].mapName 非法地图标识符：「${mapName}」`);
+  }
+  const label = asString(raw.label, `marts[${idx}].label`).trim();
+  if (!MART_IDENT_RE.test(label)) {
+    throw new Error(`payload.marts[${idx}].label 非法脚本标签标识符：「${label}」`);
+  }
+  if (!Array.isArray(raw.items)) {
+    throw new Error(`商店「${mapName}::${label}」缺少 items 货架道具数组`);
+  }
+  if (raw.items.length > MAX_MART_ITEMS_COUNT) {
+    throw new Error(
+      `商店「${mapName}::${label}」货架道具数量超过上限（${raw.items.length} > ${MAX_MART_ITEMS_COUNT}）`
+    );
+  }
+  const items = raw.items.map((it, itIdx) => {
+    const itemMacro = asString(it, `商店「${mapName}::${label}」items[${itIdx}]`).trim();
+    if (!ITEM_MACRO_RE.test(itemMacro) || itemMacro === 'ITEM_NONE') {
+      throw new Error(
+        `商店「${mapName}::${label}」items[${itIdx}] 非法道具宏名：「${itemMacro}」（必须以 ITEM_ 开头且非 ITEM_NONE）`
+      );
+    }
+    return itemMacro;
+  });
+  return { mapName, label, items };
+}
+
+function validateMartsArray(raw: unknown): PokemartPatchEntry[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error('备份文件 payload.marts 格式损坏（应为数组）');
+  }
+  if (raw.length > MAX_MARTS_COUNT) {
+    throw new Error(`备份文件城镇商店数量超过上限（${raw.length} > ${MAX_MARTS_COUNT}）`);
+  }
+  const seenKeys = new Set<string>();
+  const out: PokemartPatchEntry[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const mart = validatePokemartPatchEntry(raw[i], i);
+    const key = `${mart.mapName}::${mart.label}`;
+    if (seenKeys.has(key)) {
+      throw new Error(`备份文件包含重复的城镇商店条目 (${key})，文件可能已被篡改或损坏`);
+    }
+    seenKeys.add(key);
+    out.push(mart);
+  }
+  return out;
+}
+
 export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapshot {
   if (typeof jsonText !== 'string' || jsonText.trim().length === 0) {
     throw new Error('备份文件内容为空，请选择有效的 RHH Studio 备份 JSON 文件');
@@ -2063,6 +2612,10 @@ export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapsh
 
   const validatedTrainers = validateTrainersArray(rawPayload.trainers);
   const validatedUiTheme = validateUiThemePatch(rawPayload.uiTheme);
+  const validatedStarters = validateStarters(rawPayload.starters);
+  const validatedSpeciesEdits = validateSpeciesEditsArray(rawPayload.speciesEdits);
+  const validatedMoveEdits = validateMoveEditsArray(rawPayload.moveEdits);
+  const validatedMarts = validateMartsArray(rawPayload.marts);
 
   const payload: GlobalBackupPayload = {
     maps: validatedMaps,
@@ -2076,6 +2629,14 @@ export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapsh
     customFiles: validateCustomFiles(rawPayload.customFiles),
     ...(validatedTrainers && validatedTrainers.length > 0 ? { trainers: validatedTrainers } : {}),
     ...(validatedUiTheme ? { uiTheme: validatedUiTheme } : {}),
+    ...(validatedStarters ? { starters: validatedStarters } : {}),
+    ...(validatedSpeciesEdits && validatedSpeciesEdits.length > 0
+      ? { speciesEdits: validatedSpeciesEdits }
+      : {}),
+    ...(validatedMoveEdits && validatedMoveEdits.length > 0
+      ? { moveEdits: validatedMoveEdits }
+      : {}),
+    ...(validatedMarts && validatedMarts.length > 0 ? { marts: validatedMarts } : {}),
   };
 
   let createdAt = Date.now();
@@ -2597,6 +3158,79 @@ export function restoreGlobalBackupOntoBase(
     }
   }
 
+  // 7. Restore v6 starters, species edits, move edits, and Poké Mart shelves (deep-cloned; legacy backups default cleanly)
+  let restoredStarters: [string, string, string] | null = null;
+  if (snapshot.payload.starters !== undefined && snapshot.payload.starters !== null) {
+    try {
+      const validated = validateStarters(snapshot.payload.starters);
+      restoredStarters = validated ? [validated[0], validated[1], validated[2]] : null;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`跳过损坏的御三家备份数据：${msg}`);
+    }
+  }
+
+  const restoredSpeciesEdits: Record<string, EditableSpeciesPatch> = {};
+  const rawSpeciesEdits = snapshot.payload.speciesEdits;
+  if (Array.isArray(rawSpeciesEdits)) {
+    const limit = Math.min(rawSpeciesEdits.length, MAX_SPECIES_EDITS_COUNT);
+    if (rawSpeciesEdits.length > MAX_SPECIES_EDITS_COUNT) {
+      warnings.push(
+        `备份宝可梦修改条目超过安全上限 (${rawSpeciesEdits.length} > ${MAX_SPECIES_EDITS_COUNT})，仅恢复前 ${MAX_SPECIES_EDITS_COUNT} 项`
+      );
+    }
+    for (let i = 0; i < limit; i++) {
+      try {
+        const validated = validateEditableSpeciesPatch(rawSpeciesEdits[i], i);
+        restoredSpeciesEdits[validated.speciesMacro] = cloneEditableSpeciesPatch(validated);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`跳过损坏的宝可梦修改备份条目 #${i + 1}：${msg}`);
+      }
+    }
+  }
+
+  const restoredMoveEdits: Record<string, EditableMovePatch> = {};
+  const rawMoveEdits = snapshot.payload.moveEdits;
+  if (Array.isArray(rawMoveEdits)) {
+    const limit = Math.min(rawMoveEdits.length, MAX_MOVE_EDITS_COUNT);
+    if (rawMoveEdits.length > MAX_MOVE_EDITS_COUNT) {
+      warnings.push(
+        `备份招式修改条目超过安全上限 (${rawMoveEdits.length} > ${MAX_MOVE_EDITS_COUNT})，仅恢复前 ${MAX_MOVE_EDITS_COUNT} 项`
+      );
+    }
+    for (let i = 0; i < limit; i++) {
+      try {
+        const validated = validateEditableMovePatch(rawMoveEdits[i], i);
+        restoredMoveEdits[validated.moveMacro] = cloneEditableMovePatch(validated);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`跳过损坏的招式修改备份条目 #${i + 1}：${msg}`);
+      }
+    }
+  }
+
+  const restoredMarts: Record<string, PokemartPatchEntry> = {};
+  const rawMarts = snapshot.payload.marts;
+  if (Array.isArray(rawMarts)) {
+    const limit = Math.min(rawMarts.length, MAX_MARTS_COUNT);
+    if (rawMarts.length > MAX_MARTS_COUNT) {
+      warnings.push(
+        `备份城镇商店条目超过安全上限 (${rawMarts.length} > ${MAX_MARTS_COUNT})，仅恢复前 ${MAX_MARTS_COUNT} 项`
+      );
+    }
+    for (let i = 0; i < limit; i++) {
+      try {
+        const validated = validatePokemartPatchEntry(rawMarts[i], i);
+        restoredMarts[`${validated.mapName}::${validated.label}`] =
+          clonePokemartPatchEntry(validated);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`跳过损坏的城镇商店备份条目 #${i + 1}：${msg}`);
+      }
+    }
+  }
+
   const activeMapKey =
     snapshot.activeMapKey ?? (restoredMaps.size > 0 ? Array.from(restoredMaps.keys())[0] : null);
 
@@ -2609,6 +3243,10 @@ export function restoreGlobalBackupOntoBase(
     customFiles,
     restoredTrainers,
     restoredUiTheme,
+    restoredStarters,
+    restoredSpeciesEdits,
+    restoredMoveEdits,
+    restoredMarts,
     activeMapKey,
     warnings,
   };

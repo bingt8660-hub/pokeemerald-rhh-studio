@@ -1,9 +1,12 @@
 import type { GlobalBackupSnapshot } from './globalBackup';
 import type {
   DecompScriptsBundle,
+  FlagsCatalogData,
   ItemCatalogEntry,
+  MartsCatalogData,
   MovesAbilitiesCatalog,
   RhhManifest,
+  SpeciesDataCatalog,
   SpeciesEntry,
   StudioChineseCharmapData,
   StudioUiDefaultsCatalog,
@@ -860,6 +863,30 @@ export async function fetchMovesAbilitiesCatalog(): Promise<MovesAbilitiesCatalo
   const resp = await fetch(resolvePublicUrl('rom/rhh-moves-abilities.json'));
   if (!resp.ok) {
     throw new Error(`加载招式与特性词库失败 (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function fetchSpeciesDataCatalog(): Promise<SpeciesDataCatalog> {
+  const resp = await fetch(resolvePublicUrl('rom/rhh-species-data.json'));
+  if (!resp.ok) {
+    throw new Error(`加载宝可梦数值与进化词库失败 (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function fetchMartsCatalog(): Promise<MartsCatalogData> {
+  const resp = await fetch(resolvePublicUrl('rom/rhh-marts.json'));
+  if (!resp.ok) {
+    throw new Error(`加载城镇商店货架词库失败 (HTTP ${resp.status})`);
+  }
+  return resp.json();
+}
+
+export async function fetchFlagsCatalog(): Promise<FlagsCatalogData> {
+  const resp = await fetch(resolvePublicUrl('rom/rhh-flags.json'));
+  if (!resp.ok) {
+    throw new Error(`加载全局 Flag 词库失败 (HTTP ${resp.status})`);
   }
   return resp.json();
 }

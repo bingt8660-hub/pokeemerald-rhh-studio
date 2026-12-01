@@ -5,8 +5,11 @@ import type {
   DecompScriptsBundle,
   EditableItemData,
   EditableMapState,
+  EditableMovePatch,
+  EditableSpeciesPatch,
   EditableTrainerData,
   NpcSpriteSheetData,
+  PokemartPatchEntry,
   PokemonSpriteSetData,
   RgbColor,
   RhhManifest,
@@ -68,6 +71,85 @@ function cloneUiThemeForPatch(theme: StudioUiThemePatch): StudioUiThemePatch {
   return cloned;
 }
 
+function cloneStartersForPatch(
+  starters?: [string, string, string] | null
+): [string, string, string] | undefined {
+  if (
+    Array.isArray(starters) &&
+    starters.length === 3 &&
+    typeof starters[0] === 'string' &&
+    typeof starters[1] === 'string' &&
+    typeof starters[2] === 'string'
+  ) {
+    const s0 = starters[0].trim();
+    const s1 = starters[1].trim();
+    const s2 = starters[2].trim();
+    if (s0 && s1 && s2) {
+      return [s0, s1, s2];
+    }
+  }
+  return undefined;
+}
+
+function cloneSpeciesEditForPatch(ed: EditableSpeciesPatch): EditableSpeciesPatch {
+  const cloned: EditableSpeciesPatch = {
+    speciesMacro: ed.speciesMacro,
+  };
+  if (ed.file !== undefined) cloned.file = ed.file;
+  if (Array.isArray(ed.stats) && ed.stats.length === 6) {
+    cloned.stats = [
+      ed.stats[0],
+      ed.stats[1],
+      ed.stats[2],
+      ed.stats[3],
+      ed.stats[4],
+      ed.stats[5],
+    ];
+  }
+  if (Array.isArray(ed.types) && ed.types.length === 2) {
+    cloned.types = [ed.types[0], ed.types[1]];
+  }
+  if (Array.isArray(ed.abilities) && ed.abilities.length === 3) {
+    cloned.abilities = [ed.abilities[0], ed.abilities[1], ed.abilities[2]];
+  }
+  if (ed.catchRate !== undefined) cloned.catchRate = ed.catchRate;
+  if (ed.expYield !== undefined) cloned.expYield = ed.expYield;
+  if (Array.isArray(ed.evolutions)) {
+    cloned.evolutions = ed.evolutions.map((ev) => ({
+      method: ev.method,
+      param: ev.param,
+      target: ev.target,
+      ...(ev.raw !== undefined ? { raw: ev.raw } : {}),
+    }));
+  }
+  if (ed.learnsetSymbol !== undefined) cloned.learnsetSymbol = ed.learnsetSymbol;
+  if (ed.learnsetFile !== undefined) cloned.learnsetFile = ed.learnsetFile;
+  if (Array.isArray(ed.learnset)) {
+    cloned.learnset = ed.learnset.map(([level, move]) => [level, move] as [number, string]);
+  }
+  return cloned;
+}
+
+function cloneMoveEditForPatch(me: EditableMovePatch): EditableMovePatch {
+  const cloned: EditableMovePatch = {
+    moveMacro: me.moveMacro,
+  };
+  if (me.power !== undefined) cloned.power = me.power;
+  if (me.accuracy !== undefined) cloned.accuracy = me.accuracy;
+  if (me.pp !== undefined) cloned.pp = me.pp;
+  if (me.type !== undefined) cloned.type = me.type;
+  if (me.category !== undefined) cloned.category = me.category;
+  return cloned;
+}
+
+function cloneMartForPatch(mart: PokemartPatchEntry): PokemartPatchEntry {
+  return {
+    mapName: mart.mapName,
+    label: mart.label,
+    items: Array.isArray(mart.items) ? [...mart.items] : [],
+  };
+}
+
 function uint8ToBase64(bytes: Uint8Array): string {
   let bin = '';
   const chunk = 0x8000;
@@ -105,7 +187,8 @@ function uint32AttrsToLittleEndianBytes(
  * Serializes ALL edited maps, imported/custom secondary tilesets, edited NPCs/events/scripts.inc,
  * edited wild Pokémon encounters, edited NPC 4-direction sprite sheets, edited Pokémon sprites/palettes,
  * edited global items & custom item scripts, edited trainers, custom UI theme/dialogue boxes/menu icons,
- * config header toggles, and custom C files into ONE unified `studio-patch.json` (version 5)!
+ * custom starters, species/evolution/learnset edits, move edits, Poké Mart shelves,
+ * config header toggles, and custom C files into ONE unified `studio-patch.json` (version 6)!
  */
 export function buildUnifiedStudioPatch(params: {
   mapsToExport: EditableMapState[];
@@ -121,6 +204,10 @@ export function buildUnifiedStudioPatch(params: {
   monIconPalettes?: RgbColor[][];
   editedTrainers?: EditableTrainerData[];
   uiTheme?: StudioUiThemePatch | null;
+  starters?: [string, string, string] | null;
+  speciesEdits?: EditableSpeciesPatch[];
+  moveEdits?: EditableMovePatch[];
+  marts?: PokemartPatchEntry[];
 }): StudioDecompPatch {
   const {
     mapsToExport,
@@ -136,6 +223,10 @@ export function buildUnifiedStudioPatch(params: {
     monIconPalettes,
     editedTrainers,
     uiTheme,
+    starters,
+    speciesEdits,
+    moveEdits,
+    marts,
   } = params;
 
   const speciesMacroById = new Map<number, string>();
@@ -395,9 +486,22 @@ export function buildUnifiedStudioPatch(params: {
       ? editedTrainers.filter((tr) => Boolean(tr?.macro)).map(cloneTrainerForPatch)
       : undefined;
   const uiThemeEntry = uiTheme ? cloneUiThemeForPatch(uiTheme) : undefined;
+  const startersEntry = cloneStartersForPatch(starters);
+  const speciesEditEntries =
+    speciesEdits && speciesEdits.length > 0
+      ? speciesEdits.filter((ed) => Boolean(ed?.speciesMacro)).map(cloneSpeciesEditForPatch)
+      : undefined;
+  const moveEditEntries =
+    moveEdits && moveEdits.length > 0
+      ? moveEdits.filter((me) => Boolean(me?.moveMacro)).map(cloneMoveEditForPatch)
+      : undefined;
+  const martEntries =
+    marts && marts.length > 0
+      ? marts.filter((m) => Boolean(m?.mapName && m?.label)).map(cloneMartForPatch)
+      : undefined;
 
   return {
-    version: 5,
+    version: 6,
     generatedAt: new Date().toISOString(),
     configFlags,
     itemConfigFlags,
@@ -410,6 +514,11 @@ export function buildUnifiedStudioPatch(params: {
     items: itemEntries.length > 0 ? itemEntries : undefined,
     trainers: trainerEntries && trainerEntries.length > 0 ? trainerEntries : undefined,
     uiTheme: uiThemeEntry,
+    starters: startersEntry,
+    speciesEdits:
+      speciesEditEntries && speciesEditEntries.length > 0 ? speciesEditEntries : undefined,
+    moveEdits: moveEditEntries && moveEditEntries.length > 0 ? moveEditEntries : undefined,
+    marts: martEntries && martEntries.length > 0 ? martEntries : undefined,
   };
 }
 
@@ -631,8 +740,84 @@ export function mergeStudioPatches(
     uiTheme = cloneUiThemeForPatch(prev.uiTheme);
   }
 
+  // 10. Merge starters (length-3 incoming overrides prev; otherwise preserve prev)
+  const starters =
+    cloneStartersForPatch(incoming.starters) ?? cloneStartersForPatch(prev.starters);
+
+  // 11. Field-level merge edited species by speciesMacro (preserve other species; merge fields on same macro)
+  const speciesEditsMap = new Map<string, EditableSpeciesPatch>();
+  for (const ed of prev.speciesEdits || []) {
+    if (ed?.speciesMacro) speciesEditsMap.set(ed.speciesMacro, cloneSpeciesEditForPatch(ed));
+  }
+  for (const ed of incoming.speciesEdits || []) {
+    if (!ed?.speciesMacro) continue;
+    const oldEd = speciesEditsMap.get(ed.speciesMacro);
+    const nextEd = cloneSpeciesEditForPatch(ed);
+    if (oldEd) {
+      speciesEditsMap.set(
+        ed.speciesMacro,
+        cloneSpeciesEditForPatch({
+          speciesMacro: ed.speciesMacro,
+          file: nextEd.file !== undefined ? nextEd.file : oldEd.file,
+          stats: nextEd.stats !== undefined ? nextEd.stats : oldEd.stats,
+          types: nextEd.types !== undefined ? nextEd.types : oldEd.types,
+          abilities: nextEd.abilities !== undefined ? nextEd.abilities : oldEd.abilities,
+          catchRate: nextEd.catchRate !== undefined ? nextEd.catchRate : oldEd.catchRate,
+          expYield: nextEd.expYield !== undefined ? nextEd.expYield : oldEd.expYield,
+          evolutions: nextEd.evolutions !== undefined ? nextEd.evolutions : oldEd.evolutions,
+          learnsetSymbol:
+            nextEd.learnsetSymbol !== undefined ? nextEd.learnsetSymbol : oldEd.learnsetSymbol,
+          learnsetFile:
+            nextEd.learnsetFile !== undefined ? nextEd.learnsetFile : oldEd.learnsetFile,
+          learnset: nextEd.learnset !== undefined ? nextEd.learnset : oldEd.learnset,
+        })
+      );
+    } else {
+      speciesEditsMap.set(ed.speciesMacro, nextEd);
+    }
+  }
+
+  // 12. Field-level merge edited moves by moveMacro (preserve other moves; merge fields on same macro)
+  const moveEditsMap = new Map<string, EditableMovePatch>();
+  for (const me of prev.moveEdits || []) {
+    if (me?.moveMacro) moveEditsMap.set(me.moveMacro, cloneMoveEditForPatch(me));
+  }
+  for (const me of incoming.moveEdits || []) {
+    if (!me?.moveMacro) continue;
+    const oldMe = moveEditsMap.get(me.moveMacro);
+    const nextMe = cloneMoveEditForPatch(me);
+    if (oldMe) {
+      moveEditsMap.set(
+        me.moveMacro,
+        cloneMoveEditForPatch({
+          moveMacro: me.moveMacro,
+          power: nextMe.power !== undefined ? nextMe.power : oldMe.power,
+          accuracy: nextMe.accuracy !== undefined ? nextMe.accuracy : oldMe.accuracy,
+          pp: nextMe.pp !== undefined ? nextMe.pp : oldMe.pp,
+          type: nextMe.type !== undefined ? nextMe.type : oldMe.type,
+          category: nextMe.category !== undefined ? nextMe.category : oldMe.category,
+        })
+      );
+    } else {
+      moveEditsMap.set(me.moveMacro, nextMe);
+    }
+  }
+
+  // 13. Merge Poké Mart shelf edits by `${mapName}::${label}` (preserve other marts; incoming wins on same mart)
+  const martsMap = new Map<string, PokemartPatchEntry>();
+  for (const mart of prev.marts || []) {
+    if (mart?.mapName && mart?.label) {
+      martsMap.set(`${mart.mapName}::${mart.label}`, cloneMartForPatch(mart));
+    }
+  }
+  for (const mart of incoming.marts || []) {
+    if (mart?.mapName && mart?.label) {
+      martsMap.set(`${mart.mapName}::${mart.label}`, cloneMartForPatch(mart));
+    }
+  }
+
   return {
-    version: Math.max(prev.version || 1, incoming.version || 5),
+    version: Math.max(prev.version || 1, incoming.version || 6),
     generatedAt: incoming.generatedAt || new Date().toISOString(),
     configFlags,
     itemConfigFlags,
@@ -645,6 +830,10 @@ export function mergeStudioPatches(
     items: itemsMap.size > 0 ? Array.from(itemsMap.values()) : undefined,
     trainers: trainersMap.size > 0 ? Array.from(trainersMap.values()) : undefined,
     uiTheme,
+    starters,
+    speciesEdits: speciesEditsMap.size > 0 ? Array.from(speciesEditsMap.values()) : undefined,
+    moveEdits: moveEditsMap.size > 0 ? Array.from(moveEditsMap.values()) : undefined,
+    marts: martsMap.size > 0 ? Array.from(martsMap.values()) : undefined,
   };
 }
 

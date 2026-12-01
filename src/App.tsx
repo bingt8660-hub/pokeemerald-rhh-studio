@@ -6,6 +6,8 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
+  Compass,
+  Dna,
   Download,
   FolderOpen,
   Gamepad2,
@@ -44,10 +46,12 @@ import { ItemWorkshopModal } from './components/ItemWorkshopModal';
 import { ScriptEditorModal } from './components/ScriptEditorModal';
 import { SelectedNpcInspector } from './components/SelectedNpcInspector';
 import { SourceCodeIdeModal } from './components/SourceCodeIdeModal';
+import { SpeciesMoveWorkshopModal } from './components/SpeciesMoveWorkshopModal';
 import { TileImportModal } from './components/TileImportModal';
 import { TrainerWorkshopModal } from './components/TrainerWorkshopModal';
 import { UiThemeWorkshopModal } from './components/UiThemeWorkshopModal';
 import { WildEncounterPanel } from './components/WildEncounterPanel';
+import { WorldToolsModal } from './components/WorldToolsModal';
 import {
   exportDecompMapZip,
   npcBitmapToCanvas,
@@ -69,9 +73,12 @@ import {
   countBackupSnapshotsInDb,
   fetchChineseCharmap,
   fetchDecompScriptsBundle,
+  fetchFlagsCatalog,
   fetchItemsList,
   fetchManifest,
+  fetchMartsCatalog,
   fetchMovesAbilitiesCatalog,
+  fetchSpeciesDataCatalog,
   fetchSpeciesList,
   fetchTrainersCatalog,
   fetchUiDefaults,
@@ -110,12 +117,18 @@ import type {
   CustomSourceFile,
   DecompScriptsBundle,
   EditableMapState,
+  EditableMovePatch,
+  EditableSpeciesPatch,
   EditableTrainerData,
+  FlagsCatalogData,
   ItemCatalogEntry,
   MapHistorySnapshot,
+  MartsCatalogData,
   MovesAbilitiesCatalog,
+  PokemartPatchEntry,
   RhhItemOption,
   RhhManifest,
+  SpeciesDataCatalog,
   SpeciesEntry,
   StudioConfigFlags,
   StudioItemConfigFlags,
@@ -133,6 +146,19 @@ interface MapHistoryQueues {
 }
 
 const MAX_UNDO_STEPS = 60;
+
+const DEFAULT_STARTERS: [string, string, string] = [
+  'SPECIES_TREECKO',
+  'SPECIES_TORCHIC',
+  'SPECIES_MUDKIP',
+];
+
+function getBaseStarters(mf: RhhManifest | null): [string, string, string] {
+  if (mf?.activeStarters && mf.activeStarters.length === 3) {
+    return [mf.activeStarters[0], mf.activeStarters[1], mf.activeStarters[2]];
+  }
+  return [DEFAULT_STARTERS[0], DEFAULT_STARTERS[1], DEFAULT_STARTERS[2]];
+}
 
 const DEFAULT_CONFIG_FLAGS: StudioConfigFlags = {
   OW_FOLLOWERS_ENABLED: false,
@@ -152,6 +178,9 @@ export function App() {
   const [trainersCatalog, setTrainersCatalog] = useState<TrainersCatalogData | null>(null);
   const [movesAbilities, setMovesAbilities] = useState<MovesAbilitiesCatalog | null>(null);
   const [uiDefaults, setUiDefaults] = useState<StudioUiDefaultsCatalog | null>(null);
+  const [speciesData, setSpeciesData] = useState<SpeciesDataCatalog | null>(null);
+  const [martsCatalog, setMartsCatalog] = useState<MartsCatalogData | null>(null);
+  const [flagsCatalog, setFlagsCatalog] = useState<FlagsCatalogData | null>(null);
   const builtInManifestRef = useRef<RhhManifest | null>(null);
   const builtInScriptsRef = useRef<DecompScriptsBundle | null>(null);
   const decompScriptsRef = useRef<DecompScriptsBundle | null>(null);
@@ -167,7 +196,7 @@ export function App() {
   const [isDownloadingRom, setIsDownloadingRom] = useState<boolean>(false);
   const [bootError, setBootError] = useState<string>('');
 
-  // Unified Decomp Project State (Config Toggles + Item Rules + Custom C/Pory Files + Touched Maps)
+  // Unified Decomp Project State (Config Toggles + Item Rules + Custom C/Pory Files + Touched Maps + v6 Data)
   const [configFlags, setConfigFlags] = useState<StudioConfigFlags>(DEFAULT_CONFIG_FLAGS);
   const [itemConfigFlags, setItemConfigFlags] = useState<StudioItemConfigFlags>(DEFAULT_ITEM_CONFIG_FLAGS);
   const [customFiles, setCustomFiles] = useState<CustomSourceFile[]>([]);
@@ -178,6 +207,11 @@ export function App() {
     defaultFrame: 0,
   });
   const [uiThemeDirty, setUiThemeDirty] = useState<boolean>(false);
+  const [starters, setStarters] = useState<[string, string, string]>(DEFAULT_STARTERS);
+  const [startersDirty, setStartersDirty] = useState<boolean>(false);
+  const [editedSpecies, setEditedSpecies] = useState<Record<string, EditableSpeciesPatch>>({});
+  const [editedMoves, setEditedMoves] = useState<Record<string, EditableMovePatch>>({});
+  const [editedMarts, setEditedMarts] = useState<Record<string, PokemartPatchEntry>>({});
 
   // Map Working States & Per-Map Undo/Redo History
   const [activeMap, setActiveMap] = useState<EditableMapState | null>(null);
@@ -232,6 +266,11 @@ export function App() {
   const [showItemWorkshopModal, setShowItemWorkshopModal] = useState<boolean>(false);
   const [showTrainerWorkshopModal, setShowTrainerWorkshopModal] = useState<boolean>(false);
   const [showUiThemeWorkshopModal, setShowUiThemeWorkshopModal] = useState<boolean>(false);
+  const [showSpeciesMoveModal, setShowSpeciesMoveModal] = useState<boolean>(false);
+  const [worldToolsSnapshot, setWorldToolsSnapshot] = useState<{
+    modifiedMaps: Map<string, EditableMapState>;
+    decompScripts: DecompScriptsBundle | null;
+  } | null>(null);
   const [showGlobalBackupModal, setShowGlobalBackupModal] = useState<boolean>(false);
   const [backupCount, setBackupCount] = useState<number>(0);
   const [currentBackupSummary, setCurrentBackupSummary] = useState<GlobalBackupSummary>({
@@ -272,6 +311,10 @@ export function App() {
     modifiedTrainers: number;
     uiThemeChanged: boolean;
     swshIconMenuEnabled: boolean;
+    startersChanged: boolean;
+    modifiedSpecies: number;
+    modifiedMoves: number;
+    modifiedMarts: number;
     changedConfigCount: number;
   }>({
     modifiedMaps: [],
@@ -285,6 +328,10 @@ export function App() {
     modifiedTrainers: 0,
     uiThemeChanged: false,
     swshIconMenuEnabled: false,
+    startersChanged: false,
+    modifiedSpecies: 0,
+    modifiedMoves: 0,
+    modifiedMarts: 0,
     changedConfigCount: 0,
   });
   const [scriptEditorNpcIdx, setScriptEditorNpcIdx] = useState<number | null | undefined>(undefined);
@@ -357,16 +404,20 @@ export function App() {
             notify('✅ 已从专属书签自动导入并永久保存你的私有仓库访问令牌！');
           }
         }
-        const [mf, spList, itList, scrBundle, cnMap, trCat, maCat, uiDef] = await Promise.all([
-          fetchManifest(),
-          fetchSpeciesList().catch(() => [] as SpeciesEntry[]),
-          fetchItemsList().catch(() => [] as ItemCatalogEntry[]),
-          fetchDecompScriptsBundle().catch(() => ({}) as DecompScriptsBundle),
-          fetchChineseCharmap().catch(() => null),
-          fetchTrainersCatalog().catch(() => null),
-          fetchMovesAbilitiesCatalog().catch(() => null),
-          fetchUiDefaults().catch(() => null),
-        ]);
+        const [mf, spList, itList, scrBundle, cnMap, trCat, maCat, uiDef, spData, mtCat, flCat] =
+          await Promise.all([
+            fetchManifest(),
+            fetchSpeciesList().catch(() => [] as SpeciesEntry[]),
+            fetchItemsList().catch(() => [] as ItemCatalogEntry[]),
+            fetchDecompScriptsBundle().catch(() => ({}) as DecompScriptsBundle),
+            fetchChineseCharmap().catch(() => null),
+            fetchTrainersCatalog().catch(() => null),
+            fetchMovesAbilitiesCatalog().catch(() => null),
+            fetchUiDefaults().catch(() => null),
+            fetchSpeciesDataCatalog().catch(() => null),
+            fetchMartsCatalog().catch(() => null),
+            fetchFlagsCatalog().catch(() => null),
+          ]);
         if (!mounted) return;
         if (cnMap) setStudioChineseCharmap(cnMap);
         builtInManifestRef.current = mf;
@@ -376,6 +427,9 @@ export function App() {
         if (trCat) setTrainersCatalog(trCat);
         if (maCat) setMovesAbilities(maCat);
         if (uiDef) setUiDefaults(uiDef);
+        if (spData) setSpeciesData(spData);
+        if (mtCat) setMartsCatalog(mtCat);
+        if (flCat) setFlagsCatalog(flCat);
 
         const [cached, savedBackupCount, savedDelta] = await Promise.all([
           loadWorkingRomFromCache(),
@@ -448,6 +502,16 @@ export function App() {
                   });
                   setUiThemeDirty(false);
                 }
+                if (replayed.restoredStarters) {
+                  setStarters(replayed.restoredStarters);
+                  setStartersDirty(true);
+                } else {
+                  setStarters(getBaseStarters(eng.manifest));
+                  setStartersDirty(false);
+                }
+                setEditedSpecies(replayed.restoredSpeciesEdits || {});
+                setEditedMoves(replayed.restoredMoveEdits || {});
+                setEditedMarts(replayed.restoredMarts || {});
                 modifiedMapsRef.current = replayed.restoredMaps;
                 sessionTouchedMapKeysRef.current = replayed.touchedKeys;
                 dirtyMapKeysRef.current = new Set();
@@ -500,6 +564,11 @@ export function App() {
                 defaultFrame: activeMf.activeUiTheme?.defaultFrame ?? 0,
               });
               setUiThemeDirty(false);
+              setStarters(getBaseStarters(activeMf));
+              setStartersDirty(false);
+              setEditedSpecies({});
+              setEditedMoves({});
+              setEditedMarts({});
               eng = new RhhRomEngine(cached.bytes, activeMf);
               setManifest(eng.manifest);
               const rawMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
@@ -540,6 +609,8 @@ export function App() {
               defaultFrame: mf.activeUiTheme.defaultFrame ?? 0,
             });
           }
+          setStarters(getBaseStarters(mf));
+          setStartersDirty(false);
           setBootPhase('准备就绪');
         }
       } catch (err: any) {
@@ -568,17 +639,26 @@ export function App() {
         customFiles,
         editedTrainers,
         uiTheme: uiThemeDirty ? uiTheme : null,
+        starters: startersDirty ? starters : null,
+        editedSpecies,
+        editedMoves,
+        editedMarts,
       });
     },
     [
       activeMap,
       configFlags,
       customFiles,
+      editedMarts,
+      editedMoves,
+      editedSpecies,
       editedTrainers,
       engine,
       itemConfigFlags,
       manifest,
       romSourceLabel,
+      starters,
+      startersDirty,
       uiTheme,
       uiThemeDirty,
     ]
@@ -623,6 +703,9 @@ export function App() {
     buildCurrentBackupSnapshot,
     configFlags,
     customFiles,
+    editedMarts,
+    editedMoves,
+    editedSpecies,
     editedTrainers,
     engine,
     historyUi.touchedCount,
@@ -631,6 +714,8 @@ export function App() {
     itemRevision,
     manifest,
     spriteRevision,
+    starters,
+    startersDirty,
     uiTheme,
     uiThemeDirty,
   ]);
@@ -680,6 +765,11 @@ export function App() {
         defaultFrame: eng.manifest.activeUiTheme?.defaultFrame ?? 0,
       });
       setUiThemeDirty(false);
+      setStarters(getBaseStarters(eng.manifest));
+      setStartersDirty(false);
+      setEditedSpecies({});
+      setEditedMoves({});
+      setEditedMarts({});
       decompScriptsRef.current = targetScr;
 
       modifiedMapsRef.current.clear();
@@ -973,6 +1063,8 @@ export function App() {
         showItemWorkshopModal ||
         showTrainerWorkshopModal ||
         showUiThemeWorkshopModal ||
+        showSpeciesMoveModal ||
+        worldToolsSnapshot !== null ||
         showGlobalBackupModal ||
         sourceIdeLaunch !== null ||
         artStudioLaunch !== null ||
@@ -1006,6 +1098,8 @@ export function App() {
     showItemWorkshopModal,
     showTrainerWorkshopModal,
     showUiThemeWorkshopModal,
+    showSpeciesMoveModal,
+    worldToolsSnapshot,
     showGlobalBackupModal,
     sourceIdeLaunch,
     artStudioLaunch,
@@ -1130,6 +1224,16 @@ export function App() {
         });
         setUiThemeDirty(false);
       }
+      if (restored.restoredStarters) {
+        setStarters(restored.restoredStarters);
+        setStartersDirty(true);
+      } else {
+        setStarters(getBaseStarters(restored.engine.manifest));
+        setStartersDirty(false);
+      }
+      setEditedSpecies(restored.restoredSpeciesEdits || {});
+      setEditedMoves(restored.restoredMoveEdits || {});
+      setEditedMarts(restored.restoredMarts || {});
       setActiveMap(nextActiveMap);
       setResizeW(nextActiveMap.width);
       setResizeH(nextActiveMap.height);
@@ -1154,6 +1258,10 @@ export function App() {
         customFiles: restored.customFiles,
         editedTrainers: restored.restoredTrainers,
         uiTheme: restored.restoredUiTheme,
+        starters: restored.restoredStarters,
+        editedSpecies: restored.restoredSpeciesEdits,
+        editedMoves: restored.restoredMoveEdits,
+        editedMarts: restored.restoredMarts,
       });
       setCurrentBackupSummary(restoredSessionSnap.summary);
 
@@ -1210,6 +1318,9 @@ export function App() {
     const pokemonSpritesCount = engine.editedPokemonSprites.size;
     const customFilesCount = customFiles.length;
     const trainersCount = Object.keys(editedTrainers).length;
+    const speciesEditsCount = Object.keys(editedSpecies).length;
+    const moveEditsCount = Object.keys(editedMoves).length;
+    const martsCount = Object.keys(editedMarts).length;
     setCurrentBackupSummary({
       mapsCount: mapNames.length,
       tilesetsCount: tiles.size,
@@ -1223,6 +1334,10 @@ export function App() {
       changedItemConfigCount,
       trainersCount,
       hasUiThemeChanges: uiThemeDirty,
+      startersChanged: startersDirty,
+      speciesEditsCount,
+      moveEditsCount,
+      martsCount,
       hasAnyChanges:
         mapNames.length > 0 ||
         itemsCount > 0 ||
@@ -1232,11 +1347,27 @@ export function App() {
         changedConfigCount > 0 ||
         changedItemConfigCount > 0 ||
         trainersCount > 0 ||
-        uiThemeDirty,
+        uiThemeDirty ||
+        startersDirty ||
+        speciesEditsCount > 0 ||
+        moveEditsCount > 0 ||
+        martsCount > 0,
       mapNames,
     });
     setShowGlobalBackupModal(true);
-  }, [configFlags, customFiles.length, editedTrainers, engine, itemConfigFlags, manifest, uiThemeDirty]);
+  }, [
+    configFlags,
+    customFiles.length,
+    editedMarts,
+    editedMoves,
+    editedSpecies,
+    editedTrainers,
+    engine,
+    itemConfigFlags,
+    manifest,
+    startersDirty,
+    uiThemeDirty,
+  ]);
 
   // Unified helper so every entry point computes live summary counts before opening DecompSyncModal
   const openDecompSyncModal = useCallback(() => {
@@ -1283,10 +1414,107 @@ export function App() {
       modifiedTrainers: Object.keys(editedTrainers).length,
       uiThemeChanged: uiThemeDirty,
       swshIconMenuEnabled: Boolean(uiTheme.swshIconMenu),
+      startersChanged: startersDirty,
+      modifiedSpecies: Object.keys(editedSpecies).length,
+      modifiedMoves: Object.keys(editedMoves).length,
+      modifiedMarts: Object.keys(editedMarts).length,
       changedConfigCount: changedCfg,
     });
     setShowDecompSyncModal(true);
-  }, [configFlags, editedTrainers, engine, itemConfigFlags, manifest, uiTheme.swshIconMenu, uiThemeDirty]);
+  }, [
+    configFlags,
+    editedMarts,
+    editedMoves,
+    editedSpecies,
+    editedTrainers,
+    engine,
+    itemConfigFlags,
+    manifest,
+    startersDirty,
+    uiTheme.swshIconMenu,
+    uiThemeDirty,
+  ]);
+
+  const openWorldToolsModal = useCallback(() => {
+    if (!martsCatalog || !flagsCatalog) {
+      notify('商店与旗标词库仍在加载中，请稍候 1 秒再点哦~');
+      return;
+    }
+    setWorldToolsSnapshot({
+      modifiedMaps: new Map(modifiedMapsRef.current),
+      decompScripts: decompScriptsRef.current,
+    });
+  }, [flagsCatalog, martsCatalog, notify]);
+
+  const handleCreatePairedReturnWarp = useCallback(
+    (args: {
+      destGroup: number;
+      destNum: number;
+      destX: number;
+      destY: number;
+      returnGroup: number;
+      returnNum: number;
+      returnWarpIndex: number;
+    }): number | void => {
+      if (!engine || !activeMap) return;
+      const destKey = `${args.destGroup}:${args.destNum}`;
+      try {
+        let baseDest = modifiedMapsRef.current.get(destKey);
+        if (!baseDest) {
+          const raw = engine.readMap(args.destGroup, args.destNum);
+          baseDest = attachDecompMetadataToMap(raw, decompScriptsRef.current?.[raw.name]);
+        }
+        const nextWarps = baseDest.warps.map((w) => ({ ...w }));
+        const existingIdx = nextWarps.findIndex((w) => w.x === args.destX && w.y === args.destY);
+        let pairedIdx: number;
+        if (existingIdx >= 0) {
+          nextWarps[existingIdx] = {
+            ...nextWarps[existingIdx],
+            destMapGroup: args.returnGroup,
+            destMapNum: args.returnNum,
+            destWarpId: args.returnWarpIndex,
+          };
+          pairedIdx = existingIdx;
+        } else {
+          pairedIdx = nextWarps.length;
+          nextWarps.push({
+            x: args.destX,
+            y: args.destY,
+            elevation: 0,
+            destMapGroup: args.returnGroup,
+            destMapNum: args.returnNum,
+            destWarpId: args.returnWarpIndex,
+          });
+        }
+        const nextDest: EditableMapState = {
+          ...baseDest,
+          warps: nextWarps,
+        };
+        modifiedMapsRef.current.set(destKey, nextDest);
+        dirtyMapKeysRef.current.add(destKey);
+        sessionTouchedMapKeysRef.current.add(destKey);
+        try {
+          engine.writeMapToRom(nextDest);
+          void saveWorkingRomToCache(engine.rom, romSourceLabel || 'pokeemerald-rhh.gba');
+        } catch (romErr: any) {
+          console.warn('[Paired return warp ROM write]', romErr);
+        }
+        syncHistoryUi(activeMap.key);
+        setWorldToolsSnapshot((prev) =>
+          prev ? { ...prev, modifiedMaps: new Map(modifiedMapsRef.current) } : prev
+        );
+        notify(
+          existingIdx >= 0
+            ? `✅ 已将目标地图「${nextDest.label}」的 Warp #${pairedIdx} (${args.destX},${args.destY}) 返程对齐回本图 Warp #${args.returnWarpIndex}！`
+            : `✅ 已在目标地图「${nextDest.label}」(${args.destX},${args.destY}) 新增返程传送门 Warp #${pairedIdx}，双向配对完成！`
+        );
+        return pairedIdx;
+      } catch (err: any) {
+        notify(`生成返程传送门失败：${err?.message || String(err)}`);
+      }
+    },
+    [activeMap, engine, notify, romSourceLabel, syncHistoryUi]
+  );
 
   // Unified trainers list for AddNpcWizardModal (live edited custom BOSS names + all 862 trainers!)
   const effectiveTrainersList = useMemo<EditableTrainerData[]>(() => {
@@ -2286,6 +2514,43 @@ export function App() {
             {Object.keys(editedTrainers).length > 0 ? ` (${Object.keys(editedTrainers).length})` : ''}
           </button>
 
+          {/* Species, Evolutions, Moves & Starters Workshop */}
+          <button
+            className="btn btn-sm btn-amber"
+            id="btn-open-species-move-workshop"
+            onClick={() => {
+              if (!speciesData || !movesAbilities) {
+                notify('精灵与招式数据库仍在加载中，请稍候 1 秒再点哦~');
+                return;
+              }
+              setShowSpeciesMoveModal(true);
+            }}
+            title="精灵与招式工坊：替换开局3只御三家（全1~9世代1573只）+ 编辑1572只宝可梦种族值/属性/特性/进化（一键去通讯进化）/升级招式表 + 847招式威力/命中/PP/物特分类"
+          >
+            <Dna size={14} /> 精灵与招式
+            {(startersDirty ? 1 : 0) +
+              Object.keys(editedSpecies).length +
+              Object.keys(editedMoves).length >
+            0
+              ? ` (${
+                  (startersDirty ? 1 : 0) +
+                  Object.keys(editedSpecies).length +
+                  Object.keys(editedMoves).length
+                })`
+              : ''}
+          </button>
+
+          {/* World & Story Tools: Story Script Blocks + Visual Warp Pairing + Connections + Poké Marts + Flag Conflict Auditor */}
+          <button
+            className="btn btn-sm btn-amber"
+            id="btn-open-world-tools"
+            onClick={openWorldToolsModal}
+            title="剧情与世界工坊：6套中文零代码剧情积木（移镜头/NPC走近/二选一/神兽/徽章检查/一次性赠礼）+ 传送门缩略图可视化配对与地图无缝连接 + 27家丰缘商店货架编辑 + 全局Flag冲突检测"
+          >
+            <Compass size={14} /> 剧情与世界
+            {Object.keys(editedMarts).length > 0 ? ` (${Object.keys(editedMarts).length})` : ''}
+          </button>
+
           {/* SwSh Icon Start Menu & Dialogue Box UI Theme Workshop */}
           <button
             className="btn btn-sm"
@@ -2362,12 +2627,12 @@ export function App() {
             <RotateCcw size={14} /> 恢复原版
           </button>
 
-          {/* Unified Decomp Sync & Cloud Build (Maps + Tilesets + Scripts + Wilds + Sprites + Items + Followers/C Systems) */}
+          {/* Unified Decomp Sync & Cloud Build (Maps + Tilesets + Scripts + Wilds + Sprites + Items + Trainers + UI + Species/Moves/Marts + Followers/C Systems) */}
           <button
             className="btn btn-sm btn-primary"
             id="btn-decomp-sync"
             onClick={openDecompSyncModal}
-            title="将地图、图块、NPC脚本、全局道具、人物四向图、宝可梦贴图、野生精灵与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
+            title="将地图、图块、NPC脚本、全局道具、人物四向图、宝可梦贴图、野生精灵、训练家、UI主题、御三家、精灵数值/进化/招式、城镇商店与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
           >
             <GitBranch size={14} /> 源码合体
             {hasGhToken && (
@@ -2382,18 +2647,20 @@ export function App() {
                 }}
               />
             )}
-            {historyUi.touchedCount +
-              engine.editedNpcSprites.size +
-              engine.editedPokemonSprites.size +
-              engine.editedItems.size >
-            0
-              ? ` (${
-                  historyUi.touchedCount +
-                  engine.editedNpcSprites.size +
-                  engine.editedPokemonSprites.size +
-                  engine.editedItems.size
-                })`
-              : ''}
+            {(() => {
+              const pendingSyncCount =
+                historyUi.touchedCount +
+                engine.editedNpcSprites.size +
+                engine.editedPokemonSprites.size +
+                engine.editedItems.size +
+                Object.keys(editedTrainers).length +
+                (uiThemeDirty ? 1 : 0) +
+                (startersDirty ? 1 : 0) +
+                Object.keys(editedSpecies).length +
+                Object.keys(editedMoves).length +
+                Object.keys(editedMarts).length;
+              return pendingSyncCount > 0 ? ` (${pendingSyncCount})` : '';
+            })()}
           </button>
 
           {/* Test in Built-in mGBA */}
@@ -3572,6 +3839,143 @@ export function App() {
         />
       )}
 
+      {showSpeciesMoveModal && speciesData && movesAbilities && (
+        <SpeciesMoveWorkshopModal
+          speciesList={speciesList}
+          speciesData={speciesData}
+          movesAbilities={movesAbilities}
+          itemsList={effectiveItemsList}
+          starters={starters}
+          startersDirty={startersDirty}
+          editedSpecies={editedSpecies}
+          editedMoves={editedMoves}
+          onSaveStarters={(next) => {
+            setStarters(next);
+            const base = getBaseStarters(manifest);
+            setStartersDirty(
+              next[0] !== base[0] || next[1] !== base[1] || next[2] !== base[2]
+            );
+          }}
+          onSaveSpeciesEdit={(edit) => {
+            setEditedSpecies((prev) => ({ ...prev, [edit.speciesMacro]: edit }));
+          }}
+          onResetSpeciesEdit={(speciesMacro) => {
+            setEditedSpecies((prev) => {
+              const next = { ...prev };
+              delete next[speciesMacro];
+              return next;
+            });
+          }}
+          onSaveMoveEdit={(edit) => {
+            setEditedMoves((prev) => ({ ...prev, [edit.moveMacro]: edit }));
+          }}
+          onResetMoveEdit={(moveMacro) => {
+            setEditedMoves((prev) => {
+              const next = { ...prev };
+              delete next[moveMacro];
+              return next;
+            });
+          }}
+          onOpenSourceIde={(filePath, searchQuery) => {
+            setShowSpeciesMoveModal(false);
+            setSourceIdeLaunch({ filePath, searchQuery });
+          }}
+          onNotify={notify}
+          onClose={() => setShowSpeciesMoveModal(false)}
+        />
+      )}
+
+      {worldToolsSnapshot && martsCatalog && flagsCatalog && (
+        <WorldToolsModal
+          engine={engine}
+          manifest={manifest}
+          activeMap={activeMap}
+          modifiedMaps={worldToolsSnapshot.modifiedMaps}
+          decompScripts={worldToolsSnapshot.decompScripts}
+          itemConfigFlags={itemConfigFlags}
+          speciesList={speciesList}
+          itemsList={effectiveItemsList}
+          martsCatalog={martsCatalog}
+          flagsCatalog={flagsCatalog}
+          editedMarts={editedMarts}
+          selectedNpcIndex={selectedEvent?.kind === 'npc' ? selectedEvent.index : null}
+          onAppendScriptToActiveMap={({
+            scriptSnippet,
+            scriptLabel,
+            bindToSelectedNpc,
+            npcFlagToSet,
+            description,
+          }) => {
+            applyAtomicMutation(description, (draft) => {
+              const existing = (draft.scriptsInc || '').trimEnd();
+              draft.scriptsInc = existing
+                ? `${existing}\n\n${scriptSnippet}\n`
+                : `${scriptSnippet}\n`;
+              draft.scriptsDirty = true;
+              if (
+                bindToSelectedNpc &&
+                selectedEvent?.kind === 'npc' &&
+                draft.objectEvents[selectedEvent.index]
+              ) {
+                draft.objectEvents[selectedEvent.index].scriptSymbol = scriptLabel;
+                if (npcFlagToSet) {
+                  draft.objectEvents[selectedEvent.index].flagSymbol = npcFlagToSet;
+                  const matchedFlag = flagsCatalog.unusedFlags.find(
+                    (f) => f.name === npcFlagToSet
+                  );
+                  if (matchedFlag) {
+                    draft.objectEvents[selectedEvent.index].flagId = matchedFlag.id;
+                  }
+                }
+              }
+            });
+            setWorldToolsSnapshot((prev) =>
+              prev ? { ...prev, modifiedMaps: new Map(modifiedMapsRef.current) } : prev
+            );
+          }}
+          onUpdateActiveMapWarps={(nextWarps, description) => {
+            applyAtomicMutation(description, (draft) => {
+              draft.warps = nextWarps.map((w) => ({ ...w }));
+            });
+            setWorldToolsSnapshot((prev) =>
+              prev ? { ...prev, modifiedMaps: new Map(modifiedMapsRef.current) } : prev
+            );
+            notify(`✅ ${description}`);
+          }}
+          onCreatePairedReturnWarp={handleCreatePairedReturnWarp}
+          onUpdateActiveMapConnections={(nextConnections, description) => {
+            applyAtomicMutation(description, (draft) => {
+              draft.connections = nextConnections.map((c) => ({ ...c }));
+            });
+            setWorldToolsSnapshot((prev) =>
+              prev ? { ...prev, modifiedMaps: new Map(modifiedMapsRef.current) } : prev
+            );
+            notify(`✅ ${description}`);
+          }}
+          onSaveMart={(mart) => {
+            const key = `${mart.mapName}::${mart.label}`;
+            setEditedMarts((prev) => ({ ...prev, [key]: mart }));
+          }}
+          onResetMart={(key) => {
+            setEditedMarts((prev) => {
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+          }}
+          onJumpToMap={(group, num) => {
+            selectMap(group, num);
+            setWorldToolsSnapshot(null);
+          }}
+          onOpenSourceIde={(filePath, searchQuery) => {
+            setWorldToolsSnapshot(null);
+            setSourceIdeLaunch({ filePath, searchQuery });
+          }}
+          onNotify={notify}
+          onClose={() => setWorldToolsSnapshot(null)}
+        />
+      )}
+
       {showGlobalBackupModal && (
         <GlobalBackupModal
           romSourceLabel={romSourceLabel}
@@ -3634,6 +4038,10 @@ export function App() {
               editedItems: Array.from(engine.editedItems.values()),
               editedTrainers: Object.values(editedTrainers),
               uiTheme: uiThemeDirty ? uiTheme : undefined,
+              starters: startersDirty ? starters : undefined,
+              speciesEdits: Object.values(editedSpecies),
+              moveEdits: Object.values(editedMoves),
+              marts: Object.values(editedMarts),
               monIconPalettes: engine.readMonIconPalettes(),
             });
           }}

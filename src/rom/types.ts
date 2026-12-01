@@ -86,6 +86,7 @@ export interface RhhManifest {
   activeConfigFlags?: StudioConfigFlags;
   activeItemConfigFlags?: Partial<StudioItemConfigFlags>;
   activeUiTheme?: Partial<StudioUiThemeConfig>;
+  activeStarters?: [string, string, string];
   chineseFontEnabled?: boolean;
   studioCustomItemScripts?: Record<string, string>;
   tables: {
@@ -417,6 +418,10 @@ export interface StudioDecompPatch {
   items?: StudioItemPatchEntry[];
   trainers?: EditableTrainerData[];
   uiTheme?: StudioUiThemePatch;
+  starters?: [string, string, string];
+  speciesEdits?: EditableSpeciesPatch[];
+  moveEdits?: EditableMovePatch[];
+  marts?: PokemartPatchEntry[];
 }
 
 export interface StudioItemPatchEntry {
@@ -675,4 +680,95 @@ export interface StudioUiDefaultsCatalog {
     windowFrame1: StudioUiTextWindowMeta;
   };
   dialoguePresets: StudioUiDialoguePreset[];
+}
+
+// ==================== v6.0: SPECIES / EVOLUTIONS / MOVES / STARTERS / MARTS / FLAGS ====================
+
+export type EvolutionMethodKind = 'level' | 'item' | 'friendship' | 'trade' | 'other';
+
+export interface SpeciesEvolutionEntry {
+  method: EvolutionMethodKind;
+  param: number | string;
+  target: string; // SPECIES_*
+  raw?: string;
+}
+
+export interface SpeciesBaseRecord {
+  file: string; // e.g. gen_1_families.h
+  stats: [number, number, number, number, number, number]; // [hp, atk, def, spa, spd, spe]
+  types: [string, string]; // [TYPE_*, TYPE_*]
+  abilities: [string, string, string]; // [ab1, ab2, hidden]
+  catchRate: number;
+  expYield: number;
+  learnsetSymbol: string;
+  learnsetFile: string;
+  learnset: [number, string][]; // [level, MOVE_*]
+  evolutions: SpeciesEvolutionEntry[];
+}
+
+export interface SpeciesDataCatalog {
+  version: number;
+  activeLearnsetFile: string;
+  species: Record<string, SpeciesBaseRecord>;
+}
+
+export interface EditableSpeciesPatch {
+  speciesMacro: string;
+  file?: string;
+  stats?: [number, number, number, number, number, number];
+  types?: [string, string];
+  abilities?: [string, string, string];
+  catchRate?: number;
+  expYield?: number;
+  evolutions?: SpeciesEvolutionEntry[];
+  learnsetSymbol?: string;
+  learnsetFile?: string;
+  learnset?: [number, string][];
+}
+
+export interface EditableMovePatch {
+  moveMacro: string;
+  power?: number;
+  accuracy?: number;
+  pp?: number;
+  type?: string; // TYPE_*
+  category?: 'Physical' | 'Special' | 'Status';
+}
+
+export interface PokemartEntry {
+  mapName: string;
+  label: string;
+  titleCn: string;
+  items: string[]; // ITEM_*
+}
+
+export interface PokemartPatchEntry {
+  mapName: string;
+  label: string;
+  items: string[];
+}
+
+export interface MartsCatalogData {
+  version: number;
+  marts: PokemartEntry[];
+}
+
+export interface UnusedFlagEntry {
+  name: string;
+  id: number;
+  daily?: boolean;
+  reservedNote?: string;
+}
+
+export interface BadgeFlagEntry {
+  name: string;
+  id: number;
+  cn: string;
+}
+
+export interface FlagsCatalogData {
+  version: number;
+  unusedFlags: UnusedFlagEntry[];
+  badges: BadgeFlagEntry[];
+  commonStoryFlags: BadgeFlagEntry[];
 }

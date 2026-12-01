@@ -57,6 +57,10 @@ interface DecompSyncModalProps {
     modifiedTrainers?: number;
     uiThemeChanged?: boolean;
     swshIconMenuEnabled?: boolean;
+    startersChanged?: boolean;
+    modifiedSpecies?: number;
+    modifiedMoves?: number;
+    modifiedMarts?: number;
     changedConfigCount: number;
   };
   onOpenSourceIde?: () => void;
@@ -462,6 +466,36 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
               </span>
               <span className="badge" style={summary.uiThemeChanged || summary.swshIconMenuEnabled ? { color: 'var(--accent-jade-bright)', borderColor: 'var(--accent-jade-bright)' } : undefined}>
                 🎨 界面主题: {summary.swshIconMenuEnabled ? '剑盾图标菜单 ✨' : summary.uiThemeChanged ? '已自定义皮肤' : '经典原版'}
+              </span>
+              <span
+                className="badge"
+                style={
+                  summary.startersChanged
+                    ? { color: 'var(--accent-jade-bright)', borderColor: 'var(--accent-jade-bright)' }
+                    : undefined
+                }
+              >
+                🌱 御三家: {summary.startersChanged ? '已自定义' : '经典原版'}
+              </span>
+              <span
+                className="badge"
+                style={
+                  (summary.modifiedSpecies || 0) > 0 || (summary.modifiedMoves || 0) > 0
+                    ? { color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }
+                    : undefined
+                }
+              >
+                🧬 宝可梦/招式: {summary.modifiedSpecies || 0} 宠 / {summary.modifiedMoves || 0} 招
+              </span>
+              <span
+                className="badge"
+                style={
+                  (summary.modifiedMarts || 0) > 0
+                    ? { color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }
+                    : undefined
+                }
+              >
+                🏪 城镇商店: {summary.modifiedMarts || 0} 家
               </span>
               <span className="badge">
                 精灵跟随: {configFlags.OW_FOLLOWERS_ENABLED ? '已开启 🐾' : '关闭'}
