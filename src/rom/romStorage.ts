@@ -462,6 +462,202 @@ export async function clearAllRomCaches(): Promise<void> {
   }
 }
 
+// ==================== Emulator Save Persistence (Preserved Across ROM Cache Clears) ====================
+
+const KEY_EMU_SRAM = 'emu_sram_bytes_v1';
+const KEY_EMU_SRAM_META = 'emu_sram_meta_v1';
+const KEY_EMU_STATE_PREFIX = 'emu_state_slot_v1_';
+
+export interface EmulatorSramRecord {
+  bytes: Uint8Array;
+  updatedAt: number;
+  mapLabel?: string;
+}
+
+export interface EmulatorStateSlotRecord {
+  slot: number;
+  bytes: Uint8Array;
+  updatedAt: number;
+  mapLabel?: string;
+}
+
+function toIndependentUint8Array(raw: unknown): Uint8Array | null {
+  if (raw instanceof Uint8Array && raw.byteLength > 0) {
+    return new Uint8Array(raw);
+  }
+  if (raw instanceof ArrayBuffer && raw.byteLength > 0) {
+    return new Uint8Array(raw.slice(0));
+  }
+  if (ArrayBuffer.isView(raw) && raw.byteLength > 0) {
+    return new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+  }
+  return null;
+}
+
+function getEmulatorStateSlotKey(slot: number): string {
+  return `${KEY_EMU_STATE_PREFIX}${slot}`;
+}
+
+export async function saveEmulatorSramToDb(bytes: Uint8Array, mapLabel?: string): Promise<void> {
+  const copy = new Uint8Array(bytes);
+  const db = await openIdb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.put(copy, KEY_EMU_SRAM);
+      store.put(
+        {
+          updatedAt: Date.now(),
+          size: copy.byteLength,
+          mapLabel,
+        },
+        KEY_EMU_SRAM_META
+      );
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(formatIdbError(tx.error, '保存模拟器电池存档失败'));
+      tx.onabort = () => reject(formatIdbError(tx.error, '保存模拟器电池存档事务已中止'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadEmulatorSramFromDb(): Promise<EmulatorSramRecord | null> {
+  try {
+    const db = await openIdb();
+    try {
+      const res = await new Promise<{
+        rawBytes?: unknown;
+        meta?: { updatedAt?: unknown; size?: unknown; mapLabel?: unknown };
+      }>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const store = tx.objectStore(STORE_NAME);
+        const rBytes = store.get(KEY_EMU_SRAM);
+        const rMeta = store.get(KEY_EMU_SRAM_META);
+        tx.oncomplete = () =>
+          resolve({
+            rawBytes: rBytes.result,
+            meta: rMeta.result as
+              | { updatedAt?: unknown; size?: unknown; mapLabel?: unknown }
+              | undefined,
+          });
+        tx.onerror = () => reject(formatIdbError(tx.error, '读取模拟器电池存档失败'));
+        tx.onabort = () => reject(formatIdbError(tx.error, '读取模拟器电池存档事务已中止'));
+      });
+      const bytes = toIndependentUint8Array(res.rawBytes);
+      if (!bytes) return null;
+      return {
+        bytes,
+        updatedAt: typeof res.meta?.updatedAt === 'number' ? res.meta.updatedAt : Date.now(),
+        mapLabel: typeof res.meta?.mapLabel === 'string' ? res.meta.mapLabel : undefined,
+      };
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function clearEmulatorSramFromDb(): Promise<void> {
+  const db = await openIdb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.delete(KEY_EMU_SRAM);
+      store.delete(KEY_EMU_SRAM_META);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(formatIdbError(tx.error, '清除模拟器电池存档失败'));
+      tx.onabort = () => reject(formatIdbError(tx.error, '清除模拟器电池存档事务已中止'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveEmulatorStateSlotToDb(
+  slot: number,
+  bytes: Uint8Array,
+  mapLabel?: string
+): Promise<void> {
+  const copy = new Uint8Array(bytes);
+  const db = await openIdb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      store.put(
+        {
+          slot,
+          bytes: copy,
+          updatedAt: Date.now(),
+          size: copy.byteLength,
+          mapLabel,
+        },
+        getEmulatorStateSlotKey(slot)
+      );
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(formatIdbError(tx.error, `保存即时存档槽 #${slot} 失败`));
+      tx.onabort = () => reject(formatIdbError(tx.error, `保存即时存档槽 #${slot} 事务已中止`));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadEmulatorStateSlotFromDb(
+  slot: number
+): Promise<EmulatorStateSlotRecord | null> {
+  try {
+    const db = await openIdb();
+    try {
+      const raw = await new Promise<unknown>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).get(getEmulatorStateSlotKey(slot));
+        tx.oncomplete = () => resolve(req.result);
+        tx.onerror = () => reject(formatIdbError(tx.error, `读取即时存档槽 #${slot} 失败`));
+        tx.onabort = () => reject(formatIdbError(tx.error, `读取即时存档槽 #${slot} 事务已中止`));
+      });
+      if (!raw || typeof raw !== 'object') return null;
+      const rec = raw as {
+        slot?: unknown;
+        bytes?: unknown;
+        updatedAt?: unknown;
+        mapLabel?: unknown;
+      };
+      const bytes = toIndependentUint8Array(rec.bytes);
+      if (!bytes) return null;
+      return {
+        slot: typeof rec.slot === 'number' ? rec.slot : slot,
+        bytes,
+        updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : Date.now(),
+        mapLabel: typeof rec.mapLabel === 'string' ? rec.mapLabel : undefined,
+      };
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteEmulatorStateSlotFromDb(slot: number): Promise<void> {
+  const db = await openIdb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).delete(getEmulatorStateSlotKey(slot));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(formatIdbError(tx.error, `删除即时存档槽 #${slot} 失败`));
+      tx.onabort = () => reject(formatIdbError(tx.error, `删除即时存档槽 #${slot} 事务已中止`));
+    });
+  } finally {
+    db.close();
+  }
+}
+
 // ==================== Global Backup Snapshots Store (Preserved Across ROM Cache Clears) ====================
 
 function toSortableTimestamp(ts: number | string | undefined): number {
