@@ -920,6 +920,27 @@ function cloneDialoguePortraitEntry(p: DialoguePortraitEntry): DialoguePortraitE
   if (typeof p.boundGraphicsMacro === 'string' && p.boundGraphicsMacro.trim().length > 0) {
     cloned.boundGraphicsMacro = p.boundGraphicsMacro.trim();
   }
+  if (
+    typeof p.boundMapGroup === 'number' &&
+    Number.isInteger(p.boundMapGroup) &&
+    p.boundMapGroup >= 0 &&
+    p.boundMapGroup <= 254 &&
+    typeof p.boundMapNum === 'number' &&
+    Number.isInteger(p.boundMapNum) &&
+    p.boundMapNum >= 0 &&
+    p.boundMapNum <= 254 &&
+    typeof p.boundLocalId === 'number' &&
+    Number.isInteger(p.boundLocalId) &&
+    p.boundLocalId >= 1 &&
+    p.boundLocalId <= 255
+  ) {
+    cloned.boundMapGroup = p.boundMapGroup;
+    cloned.boundMapNum = p.boundMapNum;
+    cloned.boundLocalId = p.boundLocalId;
+    if (typeof p.boundMapLabel === 'string' && p.boundMapLabel.trim().length > 0) {
+      cloned.boundMapLabel = p.boundMapLabel.trim().slice(0, 80);
+    }
+  }
   if (typeof p.pixelsBase64 === 'string' && p.pixelsBase64.length > 0) {
     cloned.pixelsBase64 = p.pixelsBase64;
   }
@@ -2709,6 +2730,40 @@ function validateDialoguePortraitEntry(raw: unknown, idx: number): DialoguePortr
     }
   }
 
+  let boundMapGroup: number | undefined;
+  let boundMapNum: number | undefined;
+  let boundLocalId: number | undefined;
+  let boundMapLabel: string | undefined;
+
+  const hasMapGroup = raw.boundMapGroup !== undefined && raw.boundMapGroup !== null;
+  const hasMapNum = raw.boundMapNum !== undefined && raw.boundMapNum !== null;
+  const hasLocalId = raw.boundLocalId !== undefined && raw.boundLocalId !== null;
+  if (hasMapGroup || hasMapNum || hasLocalId) {
+    if (!hasMapGroup || !hasMapNum || !hasLocalId) {
+      throw new Error(
+        `角色立绘槽位 #${slotId} 的精确 NPC 绑定不完整（boundMapGroup / boundMapNum / boundLocalId 必须同时提供）`
+      );
+    }
+    boundMapGroup = asFiniteInt(
+      raw.boundMapGroup,
+      `角色立绘槽位 #${slotId} boundMapGroup`,
+      0,
+      254
+    );
+    boundMapNum = asFiniteInt(raw.boundMapNum, `角色立绘槽位 #${slotId} boundMapNum`, 0, 254);
+    boundLocalId = asFiniteInt(raw.boundLocalId, `角色立绘槽位 #${slotId} boundLocalId`, 1, 255);
+  }
+
+  if (raw.boundMapLabel !== undefined && raw.boundMapLabel !== null) {
+    const label = asString(raw.boundMapLabel, `角色立绘槽位 #${slotId} boundMapLabel`).trim();
+    if (label.length > 0) {
+      if (hasControlChars(label) || label.length > 80) {
+        throw new Error(`角色立绘槽位 #${slotId} 的 boundMapLabel 包含非法字符或超长`);
+      }
+      boundMapLabel = label;
+    }
+  }
+
   const enabled = asBoolean(raw.enabled, false);
   const hFlip = asBoolean(raw.hFlip, false);
   const hasPortrait = asBoolean(raw.hasPortrait, false);
@@ -2739,6 +2794,12 @@ function validateDialoguePortraitEntry(raw: unknown, idx: number): DialoguePortr
     hasPortrait,
   };
   if (boundGraphicsMacro !== undefined) entry.boundGraphicsMacro = boundGraphicsMacro;
+  if (boundMapGroup !== undefined && boundMapNum !== undefined && boundLocalId !== undefined) {
+    entry.boundMapGroup = boundMapGroup;
+    entry.boundMapNum = boundMapNum;
+    entry.boundLocalId = boundLocalId;
+  }
+  if (boundMapLabel !== undefined) entry.boundMapLabel = boundMapLabel;
   if (pixelsBase64 !== undefined) entry.pixelsBase64 = pixelsBase64;
   if (palette !== undefined) entry.palette = palette;
   return entry;

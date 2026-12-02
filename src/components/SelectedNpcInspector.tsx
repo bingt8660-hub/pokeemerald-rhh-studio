@@ -8,8 +8,10 @@ import {
   Copy,
   Palette,
   Sparkles,
+  Tag,
   Trash2,
 } from 'lucide-react';
+import { b64ToUint8 } from '../rom/globalBackup';
 import { getMovementCnLabel, getObjGfxCnLabel } from '../rom/i18nCn';
 import type { RhhRomEngine } from '../rom/rhhRomEngine';
 import {
@@ -19,8 +21,10 @@ import {
 import { extractStripFrame, renderIndexedToRgba } from '../rom/spriteCodec';
 import { findLocalIdReferencesInScript } from '../rom/studioPatchBuilder';
 import type {
+  DialoguePortraitEntry,
   EditableMapState,
   ObjectEventData,
+  RgbColor,
   RhhManifest,
   SpeciesEntry,
 } from '../rom/types';
@@ -32,11 +36,13 @@ export interface SelectedNpcInspectorProps {
   npcIndex: number;
   speciesList: SpeciesEntry[];
   spriteRevision: number;
+  dialoguePortraits?: Record<number, DialoguePortraitEntry>;
   onApplyMapMutation: (description: string, mutator: (draft: EditableMapState) => void) => void;
   onSelectNpcIndex: (idx: number | null) => void;
   onOpenScriptEditor: (npcIdx: number) => void;
   onOpenNpcArtStudio: (graphicsId: number) => void;
   onOpenPokemonArtStudio: (speciesId: number) => void;
+  onOpenNpcPortraitWorkshop?: (npcIndex: number) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -47,11 +53,13 @@ export const SelectedNpcInspector: React.FC<SelectedNpcInspectorProps> = ({
   npcIndex,
   speciesList,
   spriteRevision,
+  dialoguePortraits,
   onApplyMapMutation,
   onSelectNpcIndex,
   onOpenScriptEditor,
   onOpenNpcArtStudio,
   onOpenPokemonArtStudio,
+  onOpenNpcPortraitWorkshop,
   onNotify,
 }) => {
   const ev: ObjectEventData | undefined = map.objectEvents[npcIndex];
@@ -59,6 +67,7 @@ export const SelectedNpcInspector: React.FC<SelectedNpcInspectorProps> = ({
   const [showScriptCode, setShowScriptCode] = useState<boolean>(true);
   const [editedDialogues, setEditedDialogues] = useState<Record<string, string>>({});
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const portraitCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const scriptDetails = useMemo(
     () => extractNpcScriptDetails(map.scriptsInc, ev?.scriptSymbol),
@@ -139,6 +148,97 @@ export const SelectedNpcInspector: React.FC<SelectedNpcInspectorProps> = ({
     );
     return [...custom, ...vanilla];
   }, [engine, manifest]);
+
+  const mapGroup = map.group;
+  const mapNum = map.num;
+  const evLocalId = ev ? ev.localId || npcIndex + 1 : null;
+  const evGraphicsId = ev ? ev.graphicsId : null;
+
+  // v7.1: Resolve active borderless dialogue portrait & nameplate strictly matching C engine priority:
+  // Priority 1 = exact single NPC (mapGroup, mapNum, localId); Priority 2 = global graphicsId fallback.
+  const resolvedPortrait = useMemo<{
+    entry: DialoguePortraitEntry;
+    matchKind: 'exact' | 'graphics';
+  } | null>(() => {
+    if (evLocalId === null || evGraphicsId === null || !dialoguePortraits) return null;
+    const enabledEntries = Object.values(dialoguePortraits)
+      .filter((p): p is DialoguePortraitEntry => Boolean(p && p.enabled))
+      .sort((a, b) => a.slotId - b.slotId);
+
+    let matchedEntry: DialoguePortraitEntry | null = null;
+    let matchKind: 'exact' | 'graphics' = 'exact';
+
+    // 1. Exact single-NPC match on this map
+    for (const p of enabledEntries) {
+      if (
+        typeof p.boundMapGroup === 'number' &&
+        typeof p.boundMapNum === 'number' &&
+        typeof p.boundLocalId === 'number' &&
+        p.boundMapGroup === mapGroup &&
+        p.boundMapNum === mapNum &&
+        p.boundLocalId === evLocalId
+      ) {
+        matchedEntry = p;
+        matchKind = 'exact';
+        break;
+      }
+    }
+
+    // 2. Global NPC graphics fallback (skip slots scoped to an exact map NPC)
+    if (!matchedEntry) {
+      const evGfxMacro = gfxOptions.find((g) => g.id === evGraphicsId)?.name;
+      for (const p of enabledEntries) {
+        if (p.boundMapGroup != null || p.boundMapNum != null || p.boundLocalId != null) {
+          continue;
+        }
+        if (
+          p.boundGraphicsId !== null &&
+          (p.boundGraphicsId === evGraphicsId ||
+            (Boolean(evGfxMacro) && p.boundGraphicsMacro === evGfxMacro))
+        ) {
+          matchedEntry = p;
+          matchKind = 'graphics';
+          break;
+        }
+      }
+    }
+
+    return matchedEntry ? { entry: matchedEntry, matchKind } : null;
+  }, [dialoguePortraits, evLocalId, evGraphicsId, gfxOptions, mapGroup, mapNum]);
+
+  const portraitBitmap = useMemo<{ pixels: Uint8Array; palette: RgbColor[] } | null>(() => {
+    const entry = resolvedPortrait?.entry;
+    if (!entry?.hasPortrait || !entry.pixelsBase64 || !entry.palette || entry.palette.length === 0) {
+      return null;
+    }
+    try {
+      const pixels = b64ToUint8(entry.pixelsBase64);
+      if (pixels.length !== 64 * 64) return null;
+      const palette: RgbColor[] = Array.from({ length: 16 }, (_, i) => {
+        const c = entry.palette?.[i] || (i === 0 ? [115, 197, 164] : [0, 0, 0]);
+        return [c[0] ?? 0, c[1] ?? 0, c[2] ?? 0] as RgbColor;
+      });
+      return { pixels, palette };
+    } catch {
+      return null;
+    }
+  }, [resolvedPortrait]);
+
+  useEffect(() => {
+    const canvas = portraitCanvasRef.current;
+    if (!canvas || !portraitBitmap || !resolvedPortrait) return;
+    canvas.width = 64;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, 64, 64);
+    const rgba = renderIndexedToRgba(portraitBitmap.pixels, 64, 64, portraitBitmap.palette, {
+      flipX: Boolean(resolvedPortrait.entry.hFlip),
+      showBgColor: false,
+    });
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(rgba), 64, 64), 0, 0);
+  }, [portraitBitmap, resolvedPortrait]);
 
   const speciesByMacro = useMemo(() => {
     const m = new Map<string, SpeciesEntry>();
@@ -272,6 +372,215 @@ export const SelectedNpcInspector: React.FC<SelectedNpcInspectorProps> = ({
               : '精修 / 替换此人四向行走图'}
           </button>
         </div>
+      </div>
+
+      {/* v7.1: Borderless Dialogue Portrait & Speaker Nameplate Card */}
+      <div
+        style={{
+          padding: 9,
+          borderRadius: 8,
+          background: resolvedPortrait
+            ? resolvedPortrait.matchKind === 'exact'
+              ? 'linear-gradient(135deg, hsla(162, 34%, 13%, 0.96), hsla(176, 26%, 10%, 0.96))'
+              : 'linear-gradient(135deg, hsla(199, 28%, 13%, 0.94), hsla(176, 20%, 10%, 0.94))'
+            : 'var(--bg-input)',
+          border: resolvedPortrait
+            ? resolvedPortrait.matchKind === 'exact'
+              ? '1px solid hsla(156, 74%, 52%, 0.45)'
+              : '1px solid hsla(199, 86%, 58%, 0.38)'
+            : '1px solid var(--border-subtle)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 8,
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 6,
+            flexWrap: 'wrap',
+          }}
+        >
+          <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-primary)' }}>
+            🎭 对话框无边框头像 &amp; 姓名牌
+          </span>
+          {resolvedPortrait && (
+            <span
+              className="badge"
+              style={{
+                color:
+                  resolvedPortrait.matchKind === 'exact'
+                    ? 'var(--accent-jade-bright)'
+                    : 'var(--accent-sky)',
+                borderColor:
+                  resolvedPortrait.matchKind === 'exact'
+                    ? 'hsla(156, 74%, 52%, 0.45)'
+                    : 'hsla(199, 86%, 58%, 0.42)',
+              }}
+            >
+              槽位 #{resolvedPortrait.entry.slotId}
+            </span>
+          )}
+        </div>
+
+        {resolvedPortrait ? (
+          <>
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+              {/* Borderless 56x56 Portrait Canvas on Transparent Checkerboard */}
+              <div
+                style={{
+                  width: 56,
+                  height: 56,
+                  borderRadius: 7,
+                  flexShrink: 0,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundImage:
+                    'linear-gradient(45deg, rgba(255,255,255,0.06) 25%, transparent 25%), linear-gradient(-45deg, rgba(255,255,255,0.06) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, rgba(255,255,255,0.06) 75%), linear-gradient(-45deg, transparent 75%, rgba(255,255,255,0.06) 75%)',
+                  backgroundSize: '10px 10px',
+                  backgroundPosition: '0 0, 0 5px, 5px -5px, -5px 0px',
+                  border: '1px solid var(--border-default)',
+                }}
+              >
+                {portraitBitmap ? (
+                  <canvas
+                    ref={portraitCanvasRef}
+                    className="pixelated"
+                    style={{ width: 54, height: 54, display: 'block' }}
+                  />
+                ) : (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 2,
+                      color: 'var(--accent-jade-bright)',
+                    }}
+                  >
+                    <Tag size={18} />
+                    <span style={{ fontSize: 9.5, fontWeight: 600 }}>仅姓名牌</span>
+                  </div>
+                )}
+              </div>
+
+              <div
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 5,
+                }}
+              >
+                {/* Speaker Nameplate Badge */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                  <span
+                    className="badge"
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      padding: '2px 7px',
+                      color: resolvedPortrait.entry.speakerName.trim()
+                        ? 'var(--text-primary)'
+                        : 'var(--text-muted)',
+                      background: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-strong)',
+                      maxWidth: '100%',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    🏷️ {resolvedPortrait.entry.speakerName.trim() || '未填姓名（仅立绘）'}
+                  </span>
+                </div>
+
+                {/* Scope + Side Direction Badges */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                  <span
+                    className="badge"
+                    style={{
+                      fontSize: 10.5,
+                      color:
+                        resolvedPortrait.matchKind === 'exact'
+                          ? '#4ef5a8'
+                          : 'var(--accent-sky)',
+                      background:
+                        resolvedPortrait.matchKind === 'exact'
+                          ? 'hsla(156, 74%, 42%, 0.22)'
+                          : 'hsla(199, 86%, 58%, 0.16)',
+                      borderColor:
+                        resolvedPortrait.matchKind === 'exact'
+                          ? 'hsla(156, 74%, 52%, 0.45)'
+                          : 'hsla(199, 86%, 58%, 0.4)',
+                    }}
+                  >
+                    {resolvedPortrait.matchKind === 'exact'
+                      ? '🎯 本图此 NPC 专属'
+                      : '🌐 外观全图共享'}
+                  </span>
+                  <span className="badge" style={{ fontSize: 10.5 }}>
+                    {resolvedPortrait.entry.side === 'right' ? '➡️ 右侧弹出' : '⬅️ 左侧弹出'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {resolvedPortrait.matchKind === 'graphics' && onOpenNpcPortraitWorkshop && (
+              <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                💡 当前命中按外观全图共享槽位 — 点击下方可为此 NPC 单独覆盖专属头像！
+              </div>
+            )}
+
+            {onOpenNpcPortraitWorkshop && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                id="btn-edit-selected-npc-portrait"
+                style={{
+                  width: '100%',
+                  justifyContent: 'center',
+                  height: 'auto',
+                  minHeight: 29,
+                  padding: '5px 8px',
+                  whiteSpace: 'normal',
+                }}
+                onClick={() => onOpenNpcPortraitWorkshop(npcIndex)}
+              >
+                <Sparkles size={13} /> ✨ 编辑此 NPC 头像 / 姓名牌
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', lineHeight: 1.45 }}>
+              此 NPC 尚未绑定对话框头像 / 姓名牌（对话时仅显示原生文字框）
+            </div>
+            {onOpenNpcPortraitWorkshop && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                id="btn-upload-selected-npc-portrait"
+                style={{
+                  width: '100%',
+                  justifyContent: 'center',
+                  height: 'auto',
+                  minHeight: 30,
+                  padding: '5px 8px',
+                  whiteSpace: 'normal',
+                }}
+                onClick={() => onOpenNpcPortraitWorkshop(npcIndex)}
+              >
+                <Sparkles size={13} /> 🎭 为此 NPC 上传无边框头像 &amp; 姓名牌
+              </button>
+            )}
+          </>
+        )}
       </div>
 
       {/* Inline Dialogue Quick-Edit Section */}

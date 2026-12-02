@@ -42,7 +42,54 @@ export interface StoryBlockParams {
   // v7.0: Optional Dialogue Portrait Slot (1..24) & One-time Coord Event Variable
   portraitSlotId?: number; // 1..24 -> prepends setvar VAR_0x8004, N + special Studio_SetDialoguePortrait
   oneTimeCoordVar?: string; // e.g. VAR_UNUSED_0x404E or VAR_TEMP_0 -> appends setvar VAR, 1 before release so coord trigger won't loop
+  // v7.1: Static Legendary / Rare Pokémon custom Shiny, Nature & IVs (uses native RHH `createmon`)
+  staticShinyMode?: 'random' | 'always' | 'never';
+  staticNature?: string; // 'random' or NATURE_*
+  staticIvMode?: 'random' | '6v' | 'custom';
+  staticIvs?: [
+    number | null,
+    number | null,
+    number | null,
+    number | null,
+    number | null,
+    number | null,
+  ]; // [hp, atk, def, spa, spd, spe], null = random for that stat
 }
+
+export interface PokemonNatureOption {
+  macro: string;
+  cn: string;
+  en: string;
+  effect: string;
+}
+
+export const ALL_NATURES: PokemonNatureOption[] = [
+  { macro: 'NATURE_HARDY', cn: '勤奋', en: 'Hardy', effect: '无增减' },
+  { macro: 'NATURE_LONELY', cn: '怕寂寞', en: 'Lonely', effect: '+物攻 -物防' },
+  { macro: 'NATURE_BRAVE', cn: '勇敢', en: 'Brave', effect: '+物攻 -速度' },
+  { macro: 'NATURE_ADAMANT', cn: '固执', en: 'Adamant', effect: '+物攻 -特攻' },
+  { macro: 'NATURE_NAUGHTY', cn: '顽皮', en: 'Naughty', effect: '+物攻 -特防' },
+  { macro: 'NATURE_BOLD', cn: '大胆', en: 'Bold', effect: '+物防 -物攻' },
+  { macro: 'NATURE_DOCILE', cn: '坦率', en: 'Docile', effect: '无增减' },
+  { macro: 'NATURE_RELAXED', cn: '悠闲', en: 'Relaxed', effect: '+物防 -速度' },
+  { macro: 'NATURE_IMPISH', cn: '淘气', en: 'Impish', effect: '+物防 -特攻' },
+  { macro: 'NATURE_LAX', cn: '乐天', en: 'Lax', effect: '+物防 -特防' },
+  { macro: 'NATURE_TIMID', cn: '胆小', en: 'Timid', effect: '+速度 -物攻' },
+  { macro: 'NATURE_HASTY', cn: '急躁', en: 'Hasty', effect: '+速度 -物防' },
+  { macro: 'NATURE_SERIOUS', cn: '认真', en: 'Serious', effect: '无增减' },
+  { macro: 'NATURE_JOLLY', cn: '爽朗', en: 'Jolly', effect: '+速度 -特攻' },
+  { macro: 'NATURE_NAIVE', cn: '天真', en: 'Naive', effect: '+速度 -特防' },
+  { macro: 'NATURE_MODEST', cn: '内敛', en: 'Modest', effect: '+特攻 -物攻' },
+  { macro: 'NATURE_MILD', cn: '慢吞吞', en: 'Mild', effect: '+特攻 -物防' },
+  { macro: 'NATURE_QUIET', cn: '冷静', en: 'Quiet', effect: '+特攻 -速度' },
+  { macro: 'NATURE_BASHFUL', cn: '害羞', en: 'Bashful', effect: '无增减' },
+  { macro: 'NATURE_RASH', cn: '马虎', en: 'Rash', effect: '+特攻 -特防' },
+  { macro: 'NATURE_CALM', cn: '温和', en: 'Calm', effect: '+特防 -物攻' },
+  { macro: 'NATURE_GENTLE', cn: '温顺', en: 'Gentle', effect: '+特防 -物防' },
+  { macro: 'NATURE_SASSY', cn: '自大', en: 'Sassy', effect: '+特防 -速度' },
+  { macro: 'NATURE_CAREFUL', cn: '慎重', en: 'Careful', effect: '+特防 -特攻' },
+  { macro: 'NATURE_QUIRKY', cn: '浮躁', en: 'Quirky', effect: '无增减' },
+];
 
 export interface SafeCoordTriggerVar {
   name: string;
@@ -342,8 +389,48 @@ export function generateStoryScriptBlock(params: StoryBlockParams): string {
       params.introText || '咕嗷嗷嗷——！传说中的宝可梦发出了震天怒吼！',
       '咕嗷嗷嗷——！传说中的宝可梦发出了震天怒吼！'
     );
+    const validNatures = new Set(ALL_NATURES.map((n) => n.macro));
+    const createMonArgs: string[] = [];
+
+    if (params.staticNature && validNatures.has(params.staticNature)) {
+      createMonArgs.push(`nature=${params.staticNature}`);
+    }
+
+    if (params.staticIvMode === '6v') {
+      createMonArgs.push(
+        'hpIv=31',
+        'atkIv=31',
+        'defIv=31',
+        'spAtkIv=31',
+        'spDefIv=31',
+        'speedIv=31'
+      );
+    } else if (params.staticIvMode === 'custom' && Array.isArray(params.staticIvs)) {
+      const ivArgNames = ['hpIv', 'atkIv', 'defIv', 'spAtkIv', 'spDefIv', 'speedIv'] as const;
+      for (let i = 0; i < ivArgNames.length; i++) {
+        const rawIv = params.staticIvs[i];
+        if (typeof rawIv === 'number' && Number.isFinite(rawIv)) {
+          const clampedIv = Math.max(0, Math.min(31, Math.round(rawIv)));
+          createMonArgs.push(`${ivArgNames[i]}=${clampedIv}`);
+        }
+      }
+    }
+
+    if (params.staticShinyMode === 'always') {
+      createMonArgs.push('shinyMode=SHINY_MODE_ALWAYS');
+    } else if (params.staticShinyMode === 'never') {
+      createMonArgs.push('shinyMode=SHINY_MODE_NEVER');
+    }
+
+    const battleSetupLines = [
+      `\tsetwildbattle ${speciesMacro}, ${level}`,
+      ...(createMonArgs.length > 0
+        ? [`\tcreatemon B_SIDE_OPPONENT, 0, ${speciesMacro}, ${level}, ${createMonArgs.join(', ')}`]
+        : []),
+    ];
+
     return [
-      `@ 提示：请将此 NPC 事件的「隐藏旗标 (Flag)」同样设置为 ${flag}，即可在击败/收服后永久消失！`,
+      `@ 提示：此定点精灵的「隐藏旗标 (Flag)」已关联为 ${flag}，击败/收服后将永久消失！`,
       `${label}::`,
       `\tlock`,
       ...(coordVarClean ? [] : [`\tfaceplayer`]),
@@ -353,7 +440,7 @@ export function generateStoryScriptBlock(params: StoryBlockParams): string {
       `\tmsgbox ${label}_Text_Cry, MSGBOX_DEFAULT`,
       `\twaitmoncry`,
       `\tclosemessage`,
-      `\tsetwildbattle ${speciesMacro}, ${level}`,
+      ...battleSetupLines,
       `\tdowildbattle`,
       ...(coordVarClean
         ? [...coordDoneLines, `\tsetflag ${flag}`]

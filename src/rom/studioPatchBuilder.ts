@@ -175,6 +175,27 @@ export function cloneDialoguePortrait(p: DialoguePortraitEntry): DialoguePortrai
   if (typeof p.boundGraphicsMacro === 'string' && p.boundGraphicsMacro.trim().length > 0) {
     cloned.boundGraphicsMacro = p.boundGraphicsMacro.trim();
   }
+  if (
+    typeof p.boundMapGroup === 'number' &&
+    Number.isInteger(p.boundMapGroup) &&
+    p.boundMapGroup >= 0 &&
+    p.boundMapGroup <= 254 &&
+    typeof p.boundMapNum === 'number' &&
+    Number.isInteger(p.boundMapNum) &&
+    p.boundMapNum >= 0 &&
+    p.boundMapNum <= 254 &&
+    typeof p.boundLocalId === 'number' &&
+    Number.isInteger(p.boundLocalId) &&
+    p.boundLocalId >= 1 &&
+    p.boundLocalId <= 255
+  ) {
+    cloned.boundMapGroup = p.boundMapGroup;
+    cloned.boundMapNum = p.boundMapNum;
+    cloned.boundLocalId = p.boundLocalId;
+    if (typeof p.boundMapLabel === 'string' && p.boundMapLabel.trim().length > 0) {
+      cloned.boundMapLabel = p.boundMapLabel.trim().slice(0, 80);
+    }
+  }
   if (typeof p.pixelsBase64 === 'string' && p.pixelsBase64.length > 0) {
     cloned.pixelsBase64 = p.pixelsBase64;
   }

@@ -41,7 +41,10 @@ import {
 import { AddNpcWizardModal } from './components/AddNpcWizardModal';
 import { ArtStudioModal } from './components/ArtStudioModal';
 import { DecompSyncModal } from './components/DecompSyncModal';
-import { DialoguePortraitWorkshopModal } from './components/DialoguePortraitWorkshopModal';
+import {
+  DialoguePortraitWorkshopModal,
+  type PortraitWorkshopTargetNpc,
+} from './components/DialoguePortraitWorkshopModal';
 import { EmulatorModal } from './components/EmulatorModal';
 import { GlobalBackupModal } from './components/GlobalBackupModal';
 import { ItemWorkshopModal } from './components/ItemWorkshopModal';
@@ -271,7 +274,9 @@ export function App() {
   const [showItemWorkshopModal, setShowItemWorkshopModal] = useState<boolean>(false);
   const [showTrainerWorkshopModal, setShowTrainerWorkshopModal] = useState<boolean>(false);
   const [showUiThemeWorkshopModal, setShowUiThemeWorkshopModal] = useState<boolean>(false);
-  const [showPortraitWorkshopModal, setShowPortraitWorkshopModal] = useState<boolean>(false);
+  const [portraitWorkshopLaunch, setPortraitWorkshopLaunch] = useState<{
+    targetNpc?: PortraitWorkshopTargetNpc | null;
+  } | null>(null);
   const [showSpeciesMoveModal, setShowSpeciesMoveModal] = useState<boolean>(false);
   const [worldToolsSnapshot, setWorldToolsSnapshot] = useState<{
     modifiedMaps: Map<string, EditableMapState>;
@@ -1080,7 +1085,7 @@ export function App() {
         showItemWorkshopModal ||
         showTrainerWorkshopModal ||
         showUiThemeWorkshopModal ||
-        showPortraitWorkshopModal ||
+        portraitWorkshopLaunch !== null ||
         showSpeciesMoveModal ||
         worldToolsSnapshot !== null ||
         showGlobalBackupModal ||
@@ -1116,7 +1121,7 @@ export function App() {
     showItemWorkshopModal,
     showTrainerWorkshopModal,
     showUiThemeWorkshopModal,
-    showPortraitWorkshopModal,
+    portraitWorkshopLaunch,
     showSpeciesMoveModal,
     worldToolsSnapshot,
     showGlobalBackupModal,
@@ -1771,6 +1776,7 @@ export function App() {
       });
 
       // Real Pixel-Accurate NPC Overworld Sprites!
+      const enabledPortraits = Object.values(dialoguePortraits).filter((p) => p?.enabled);
       activeMap.objectEvents.forEach((ev, idx) => {
         const isSel = selectedEvent?.kind === 'npc' && selectedEvent.index === idx;
         let bmp = engine.decodeNpcSprite(ev.graphicsId, ev.movementType);
@@ -1789,6 +1795,43 @@ export function App() {
         } else {
           ctx.fillStyle = 'rgba(220, 38, 38, 0.85)';
           ctx.fillRect(ev.x * tilePx + 2, ev.y * tilePx + 2, tilePx - 4, tilePx - 4);
+        }
+
+        // v7.1: Show subtle portrait badge on NPCs with an active dialogue portrait/nameplate
+        const npcLocalId = ev.localId || idx + 1;
+        const hasExactPortrait = enabledPortraits.some(
+          (p) =>
+            typeof p.boundMapGroup === 'number' &&
+            typeof p.boundMapNum === 'number' &&
+            typeof p.boundLocalId === 'number' &&
+            p.boundMapGroup === activeMap.group &&
+            p.boundMapNum === activeMap.num &&
+            p.boundLocalId === npcLocalId
+        );
+        const hasGlobalPortrait =
+          !hasExactPortrait &&
+          enabledPortraits.some(
+            (p) =>
+              p.boundMapGroup == null &&
+              p.boundMapNum == null &&
+              p.boundLocalId == null &&
+              p.boundGraphicsId !== null &&
+              p.boundGraphicsId === ev.graphicsId
+          );
+        if (hasExactPortrait || hasGlobalPortrait) {
+          const badgeR = Math.max(3, Math.min(5, zoom * 1.9));
+          const bx = ev.x * tilePx + tilePx - badgeR - 1;
+          const by = ev.y * tilePx + badgeR + 1;
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(bx, by, badgeR + 1, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(9, 13, 20, 0.9)';
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(bx, by, badgeR, 0, Math.PI * 2);
+          ctx.fillStyle = hasExactPortrait ? '#c084fc' : '#34d399';
+          ctx.fill();
+          ctx.restore();
         }
 
         if (isSel || showEventsFull) {
@@ -1840,7 +1883,7 @@ export function App() {
       ctx.strokeRect(hoverCell.x * tilePx + 1, hoverCell.y * tilePx + 1, tilePx - 2, tilePx - 2);
     }
     void spriteRevision;
-  }, [activeMap, atlasInfo, engine, zoom, showGrid, layer, tool, stamp, selectedEvent, hoverCell, spriteRevision]);
+  }, [activeMap, atlasInfo, engine, zoom, showGrid, layer, tool, stamp, selectedEvent, hoverCell, spriteRevision, dialoguePortraits]);
 
   // ==================== MAP CANVAS POINTER / TOUCH INTERACTION ====================
   const getMapCellFromClient = (clientX: number, clientY: number) => {
@@ -2583,8 +2626,8 @@ export function App() {
           <button
             className="btn btn-sm"
             id="btn-open-portrait-workshop"
-            onClick={() => setShowPortraitWorkshopModal(true)}
-            title="立绘与姓名牌工坊：上传64×64无边框透明PNG角色头像悬浮于对话框上方，旁边自动紧贴显示中文人物姓名小UI，支持绑定NPC外观全游戏自动触发或剧情积木切人！"
+            onClick={() => setPortraitWorkshopLaunch({})}
+            title="立绘与姓名牌工坊：上传64×64无边框透明PNG角色头像悬浮于对话框上方，旁边自动紧贴显示中文人物姓名小UI，支持点选地图单个NPC精确绑定或全图外观自动触发！"
             style={{
               borderColor:
                 Object.values(dialoguePortraits).some((p) => p?.enabled)
@@ -3446,6 +3489,21 @@ export function App() {
                       onOpenPokemonArtStudio={(spId) =>
                         setArtStudioLaunch({ tab: 'pokemon', speciesId: spId })
                       }
+                      dialoguePortraits={dialoguePortraits}
+                      onOpenNpcPortraitWorkshop={(npcIdx) => {
+                        const ev = activeMap.objectEvents[npcIdx];
+                        if (!ev) return;
+                        setPortraitWorkshopLaunch({
+                          targetNpc: {
+                            mapGroup: activeMap.group,
+                            mapNum: activeMap.num,
+                            localId: ev.localId || npcIdx + 1,
+                            npcIndex: npcIdx,
+                            graphicsId: ev.graphicsId,
+                            mapLabel: activeMap.label || activeMap.name,
+                          },
+                        });
+                      }}
                       onNotify={notify}
                     />
                   )}
@@ -4052,10 +4110,12 @@ export function App() {
         />
       )}
 
-      {showPortraitWorkshopModal && (
+      {portraitWorkshopLaunch && (
         <DialoguePortraitWorkshopModal
           manifest={manifest}
           activeMap={activeMap}
+          engine={engine}
+          initialTargetNpc={portraitWorkshopLaunch.targetNpc ?? null}
           uiDefaults={uiDefaults}
           uiTheme={uiTheme}
           portraits={dialoguePortraits}
@@ -4072,11 +4132,11 @@ export function App() {
             setDeletedPortraitSlotIds((prev) => (prev.includes(slotId) ? prev : [...prev, slotId]));
           }}
           onOpenSourceIde={(filePath, searchQuery) => {
-            setShowPortraitWorkshopModal(false);
+            setPortraitWorkshopLaunch(null);
             setSourceIdeLaunch({ filePath, searchQuery });
           }}
           onNotify={notify}
-          onClose={() => setShowPortraitWorkshopModal(false)}
+          onClose={() => setPortraitWorkshopLaunch(null)}
         />
       )}
 
@@ -4097,7 +4157,7 @@ export function App() {
           dialoguePortraits={dialoguePortraits}
           onOpenPortraitWorkshop={() => {
             setWorldToolsSnapshot(null);
-            setShowPortraitWorkshopModal(true);
+            setPortraitWorkshopLaunch({});
           }}
           onPlaceCoordTriggerOnActiveMap={({
             scriptSnippet,

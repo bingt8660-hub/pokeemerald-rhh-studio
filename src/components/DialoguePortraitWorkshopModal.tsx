@@ -1,12 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Code2,
   Copy,
+  Crosshair,
   Download,
   FlipHorizontal2,
+  Globe,
   Image as ImageIcon,
   Link2,
+  Map as MapIcon,
   MapPin,
   RotateCcw,
   ScrollText,
@@ -17,9 +22,11 @@ import {
   User,
   X,
 } from 'lucide-react';
+import { npcBitmapToCanvas, renderMetatileAtlas, unpackBlock } from '../rom/canvasRenderer';
 import { findUnsupportedGbaChars, isStudioChineseLoaded } from '../rom/chineseCharmap';
 import { b64ToUint8, uint8ToB64 } from '../rom/globalBackup';
 import { getObjGfxCnLabel } from '../rom/i18nCn';
+import type { RhhRomEngine } from '../rom/rhhRomEngine';
 import {
   decodeImageFileToRgba,
   exportIndexedSheetToPngBlob,
@@ -32,15 +39,27 @@ import type {
   DialoguePortraitEntry,
   DialoguePortraitSide,
   EditableMapState,
+  ObjectEventData,
   RgbColor,
   RhhManifest,
   StudioUiDefaultsCatalog,
   StudioUiThemePatch,
 } from '../rom/types';
 
+export interface PortraitWorkshopTargetNpc {
+  mapGroup: number;
+  mapNum: number;
+  localId: number;
+  npcIndex: number;
+  graphicsId: number;
+  mapLabel: string;
+}
+
 export interface DialoguePortraitWorkshopModalProps {
   manifest: RhhManifest;
   activeMap: EditableMapState;
+  engine?: RhhRomEngine;
+  initialTargetNpc?: PortraitWorkshopTargetNpc | null;
   uiDefaults: StudioUiDefaultsCatalog | null;
   uiTheme: StudioUiThemePatch;
   portraits: Record<number, DialoguePortraitEntry>; // key: slotId (1..24)
@@ -66,7 +85,7 @@ type SlotFilterMode = 'all' | 'enabled' | 'active_map';
 type MatteMode = 'alpha' | 'corners';
 type FitMode = 'bottom' | 'center' | 'cover';
 type ScaleStyle = 'nearest' | 'smooth';
-type BindMode = 'npc' | 'script';
+type BindMode = 'exact_npc' | 'npc' | 'script';
 
 interface RawUploadImage {
   rgba: Uint8ClampedArray;
@@ -82,6 +101,10 @@ interface PortraitDraft {
   bindMode: BindMode;
   boundGraphicsId: number | null;
   boundGraphicsMacro?: string;
+  boundMapGroup: number | null;
+  boundMapNum: number | null;
+  boundLocalId: number | null;
+  boundMapLabel?: string;
   side: DialoguePortraitSide;
   hFlip: boolean;
   yOffset: number;
@@ -1428,6 +1451,551 @@ const PortraitThumbCanvas: React.FC<PortraitThumbCanvasProps> = React.memo(
   }
 );
 
+// ==================== v7.1: EXACT MAP NPC HELPERS & INTERACTIVE MINIMAP PICKER ====================
+
+function isExactNpcBound(entry?: {
+  boundMapGroup?: number | null;
+  boundMapNum?: number | null;
+  boundLocalId?: number | null;
+} | null): entry is { boundMapGroup: number; boundMapNum: number; boundLocalId: number } {
+  return (
+    entry != null &&
+    typeof entry.boundMapGroup === 'number' &&
+    typeof entry.boundMapNum === 'number' &&
+    typeof entry.boundLocalId === 'number'
+  );
+}
+
+function getEffectiveNpcLocalId(ev: ObjectEventData, index: number): number {
+  return ev.localId >= 1 && ev.localId <= 255 ? ev.localId : Math.max(1, Math.min(255, index + 1));
+}
+
+function lookupMapLabelInManifest(manifest: RhhManifest, group: number, num: number): string {
+  const grp = manifest.groups.find((g) => g.index === group);
+  const mp = grp?.maps.find((m) => m.num === num);
+  return mp ? mp.label || mp.name : `(${group}, ${num})`;
+}
+
+function getNpcEventShortLabel(
+  ev: ObjectEventData,
+  gfxById: Map<number, GfxCatalogOption>
+): string {
+  if ((ev.graphicsId & 0x4000) !== 0) {
+    const spId = ev.graphicsId & 0x0fff;
+    const isShiny = (ev.graphicsId & 0x2000) !== 0;
+    return `🐾 宝可梦 #${spId}${isShiny ? ' [闪光]' : ''}`;
+  }
+  const opt = gfxById.get(ev.graphicsId);
+  if (opt) return opt.shortLabel;
+  return getShortObjGfxLabel(ev.graphicsId, `OBJ_EVENT_GFX_${ev.graphicsId}`);
+}
+
+function decodeNpcSpriteWithFallback(
+  engine: RhhRomEngine | undefined,
+  graphicsId: number,
+  movementType: number
+) {
+  if (!engine) return null;
+  try {
+    let bmp = engine.decodeNpcSprite(graphicsId, movementType);
+    if (!bmp && graphicsId >= 240 && (graphicsId & 0x4000) === 0) {
+      bmp = engine.decodeNpcSprite(0, movementType);
+    }
+    return bmp;
+  } catch {
+    return null;
+  }
+}
+
+function drawMinimapPillBadge(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  anchorX: number,
+  anchorY: number,
+  canvasW: number,
+  canvasH: number,
+  bgColor: string,
+  borderColor: string,
+  textColor = '#ffffff'
+) {
+  ctx.save();
+  ctx.font = '700 10px "Noto Sans SC", "JetBrains Mono", sans-serif';
+  const textW = ctx.measureText(text).width;
+  const boxW = Math.ceil(textW + 10);
+  const boxH = 16;
+  let bx = Math.round(anchorX - boxW / 2);
+  let by = Math.round(anchorY - boxH - 4);
+  if (bx < 2) bx = 2;
+  if (bx + boxW > canvasW - 2) bx = Math.max(2, canvasW - boxW - 2);
+  if (by < 2) by = Math.min(canvasH - boxH - 2, Math.round(anchorY + 14));
+  if (by + boxH > canvasH - 2) by = Math.max(2, canvasH - boxH - 2);
+
+  ctx.fillStyle = bgColor;
+  ctx.fillRect(bx, by, boxW, boxH);
+  ctx.strokeStyle = borderColor;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx + 0.5, by + 0.5, boxW - 1, boxH - 1);
+  ctx.fillStyle = textColor;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, bx + 5, by + boxH / 2 + 0.5);
+  ctx.restore();
+}
+
+const activeMapMinimapCache = new WeakMap<
+  EditableMapState,
+  { canvas: HTMLCanvasElement; tilePx: number }
+>();
+
+function getOrRenderActiveMapMinimapBase(
+  map: EditableMapState
+): { canvas: HTMLCanvasElement; tilePx: number } | null {
+  const cached = activeMapMinimapCache.get(map);
+  if (cached) return cached;
+  try {
+    const w = Math.max(1, map.width);
+    const h = Math.max(1, map.height);
+    const maxDim = Math.max(w, h);
+    const tilePx = maxDim <= 14 ? 32 : maxDim <= 32 ? 16 : maxDim <= 48 ? 12 : 10;
+    const atlas = renderMetatileAtlas(map.primaryTileset, map.secondaryTileset);
+    const offscreen = document.createElement('canvas');
+    offscreen.width = w * tilePx;
+    offscreen.height = h * tilePx;
+    const ctx = offscreen.getContext('2d');
+    if (!ctx) return null;
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = '#070b0a';
+    ctx.fillRect(0, 0, offscreen.width, offscreen.height);
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const word = map.blockdata[y * w + x] || 0;
+        const { metatileId } = unpackBlock(word);
+        const ax = (metatileId % 8) * 16;
+        const ay = Math.floor(metatileId / 8) * 16;
+        ctx.drawImage(atlas.canvas, ax, ay, 16, 16, x * tilePx, y * tilePx, tilePx, tilePx);
+      }
+    }
+    const entry = { canvas: offscreen, tilePx };
+    activeMapMinimapCache.set(map, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+interface NpcMiniSpriteCanvasProps {
+  engine?: RhhRomEngine;
+  graphicsId: number;
+  movementType?: number;
+  size?: number;
+}
+
+const NpcMiniSpriteCanvas: React.FC<NpcMiniSpriteCanvasProps> = React.memo(
+  ({ engine, graphicsId, movementType = 0, size = 34 }) => {
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const bmp = useMemo(
+      () => decodeNpcSpriteWithFallback(engine, graphicsId, movementType),
+      [engine, graphicsId, movementType]
+    );
+
+    useEffect(() => {
+      const canvas = canvasRef.current;
+      if (!canvas || !bmp) return;
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, size, size);
+      const spCanvas = npcBitmapToCanvas(bmp);
+      const scale = Math.min((size - 4) / bmp.width, (size - 4) / bmp.height, 2);
+      const dw = Math.max(1, Math.round(bmp.width * scale));
+      const dh = Math.max(1, Math.round(bmp.height * scale));
+      ctx.drawImage(spCanvas, Math.floor((size - dw) / 2), size - dh - 2, dw, dh);
+    }, [bmp, size]);
+
+    if (!bmp) {
+      return (
+        <div
+          style={{
+            width: size,
+            height: size,
+            borderRadius: 6,
+            background: 'var(--bg-app)',
+            border: '1px solid var(--border-default)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            color: 'var(--text-muted)',
+            flexShrink: 0,
+          }}
+        >
+          <User size={Math.max(12, Math.floor(size * 0.45))} />
+        </div>
+      );
+    }
+
+    return (
+      <canvas
+        ref={canvasRef}
+        className="pixelated"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: 6,
+          background: 'repeating-conic-gradient(#1f2b27 0% 25%, #16201d 0% 50%) 50% / 8px 8px',
+          border: '1px solid var(--border-default)',
+          display: 'block',
+          flexShrink: 0,
+        }}
+      />
+    );
+  }
+);
+
+interface ActiveMapNpcPickerCanvasProps {
+  activeMap: EditableMapState;
+  engine?: RhhRomEngine;
+  selectedLocalId: number | null;
+  exactSlotByLocalId: Map<number, number[]>;
+  gfxById: Map<number, GfxCatalogOption>;
+  onPickNpc: (ev: ObjectEventData, idx: number) => void;
+  onEmptyMapClick: () => void;
+}
+
+const ActiveMapNpcPickerCanvas: React.FC<ActiveMapNpcPickerCanvasProps> = ({
+  activeMap,
+  engine,
+  selectedLocalId,
+  exactSlotByLocalId,
+  gfxById,
+  onPickNpc,
+  onEmptyMapClick,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const scrollBoxRef = useRef<HTMLDivElement | null>(null);
+  const [hoveredNpcIdx, setHoveredNpcIdx] = useState<number>(-1);
+
+  const baseMap = useMemo(() => getOrRenderActiveMapMinimapBase(activeMap), [activeMap]);
+
+  // Auto-center scrollable viewport onto the selected NPC when target changes
+  useEffect(() => {
+    const box = scrollBoxRef.current;
+    if (!box || !baseMap || selectedLocalId === null) return;
+    const idx = activeMap.objectEvents.findIndex(
+      (ev, i) => getEffectiveNpcLocalId(ev, i) === selectedLocalId
+    );
+    if (idx < 0) return;
+    const ev = activeMap.objectEvents[idx];
+    const targetX = (ev.x + 0.5) * baseMap.tilePx;
+    const targetY = (ev.y + 0.5) * baseMap.tilePx;
+    const nextLeft = Math.max(0, Math.round(targetX - box.clientWidth / 2));
+    const nextTop = Math.max(0, Math.round(targetY - box.clientHeight / 2));
+    box.scrollTo({ left: nextLeft, top: nextTop, behavior: 'smooth' });
+  }, [activeMap.objectEvents, baseMap, selectedLocalId]);
+
+  // Animated interactive minimap canvas loop (real metatiles + real NPC sprites + pulsing selection)
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !baseMap) return;
+    const { canvas: baseCanvas, tilePx } = baseMap;
+    canvas.width = baseCanvas.width;
+    canvas.height = baseCanvas.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const sortedIndices = activeMap.objectEvents
+      .map((_, i) => i)
+      .sort((a, b) => activeMap.objectEvents[a].y - activeMap.objectEvents[b].y || a - b);
+
+    const spriteScale = tilePx / 16;
+    let rafId = 0;
+
+    const drawFrame = (nowMs: number) => {
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(baseCanvas, 0, 0);
+
+      const pulse = 0.5 + 0.5 * Math.sin(nowMs / 210);
+
+      // Pass 1: Draw all NPC tiles + real decoded pixel walking sprites (painter's Y order)
+      for (const i of sortedIndices) {
+        const ev = activeMap.objectEvents[i];
+        const localId = getEffectiveNpcLocalId(ev, i);
+        const isSelected = selectedLocalId !== null && localId === selectedLocalId;
+        const isHovered = i === hoveredNpcIdx;
+        const otherSlots = exactSlotByLocalId.get(localId) || [];
+        const hasOtherExact = otherSlots.length > 0;
+
+        const tx = ev.x * tilePx;
+        const ty = ev.y * tilePx;
+
+        // Subtle clickable ground pad under each NPC
+        ctx.fillStyle = isSelected
+          ? `rgba(41, 227, 154, ${0.28 + pulse * 0.24})`
+          : isHovered
+            ? 'rgba(56, 189, 248, 0.34)'
+            : hasOtherExact
+              ? 'rgba(167, 139, 250, 0.32)'
+              : 'rgba(15, 23, 42, 0.32)';
+        ctx.fillRect(tx, ty, tilePx, tilePx);
+
+        const bmp = decodeNpcSpriteWithFallback(engine, ev.graphicsId, ev.movementType);
+        let boxX = tx;
+        let boxY = ty;
+        let boxW = tilePx;
+        let boxH = tilePx;
+
+        if (bmp) {
+          const spCanvas = npcBitmapToCanvas(bmp);
+          const drawW = Math.max(8, Math.round(bmp.width * spriteScale));
+          const drawH = Math.max(8, Math.round(bmp.height * spriteScale));
+          const dx = Math.round(tx + (tilePx - drawW) / 2);
+          const dy = Math.round(ty + tilePx - drawH);
+          ctx.drawImage(spCanvas, dx, dy, drawW, drawH);
+          boxX = Math.min(tx, dx);
+          boxY = Math.min(ty, dy);
+          boxW = Math.max(tilePx, drawW);
+          boxH = Math.max(tilePx, drawH);
+        } else {
+          ctx.fillStyle = isSelected ? '#10b981' : hasOtherExact ? '#8b5cf6' : '#f59e0b';
+          ctx.fillRect(tx + 2, ty + 2, Math.max(4, tilePx - 4), Math.max(4, tilePx - 4));
+        }
+
+        // Highlight outline for selected / hovered / already-bound NPCs
+        if (isSelected) {
+          ctx.save();
+          ctx.shadowColor = pulse > 0.5 ? '#22d3ee' : '#c084fc';
+          ctx.shadowBlur = 7 + pulse * 5;
+          ctx.strokeStyle = pulse > 0.5 ? '#22d3ee' : '#facc15';
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(boxX - 2, boxY - 2, boxW + 4, boxH + 4);
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(boxX - 0.5, boxY - 0.5, boxW + 1, boxH + 1);
+          ctx.restore();
+        } else if (isHovered) {
+          ctx.save();
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(boxX - 1.5, boxY - 1.5, boxW + 3, boxH + 3);
+          ctx.restore();
+        } else if (hasOtherExact) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(196, 181, 253, 0.9)';
+          ctx.lineWidth = 1.4;
+          ctx.strokeRect(tx + 0.5, ty + 0.5, tilePx - 1, tilePx - 1);
+          ctx.restore();
+        }
+      }
+
+      // Pass 2: Floating badges (drawn above all sprites so never occluded!)
+      for (const i of sortedIndices) {
+        const ev = activeMap.objectEvents[i];
+        const localId = getEffectiveNpcLocalId(ev, i);
+        const isSelected = selectedLocalId !== null && localId === selectedLocalId;
+        const isHovered = i === hoveredNpcIdx;
+        const otherSlots = exactSlotByLocalId.get(localId) || [];
+        if (isSelected || isHovered || otherSlots.length === 0) continue;
+
+        const anchorX = (ev.x + 0.5) * tilePx;
+        const anchorY = ev.y * tilePx - Math.max(4, Math.round(tilePx * 0.4));
+        drawMinimapPillBadge(
+          ctx,
+          `#${otherSlots[0]}`,
+          anchorX,
+          anchorY,
+          canvas.width,
+          canvas.height,
+          'rgba(109, 40, 217, 0.92)',
+          '#c4b5fd',
+          '#f5f3ff'
+        );
+      }
+
+      if (hoveredNpcIdx >= 0 && hoveredNpcIdx < activeMap.objectEvents.length) {
+        const ev = activeMap.objectEvents[hoveredNpcIdx];
+        const localId = getEffectiveNpcLocalId(ev, hoveredNpcIdx);
+        if (selectedLocalId === null || localId !== selectedLocalId) {
+          const anchorX = (ev.x + 0.5) * tilePx;
+          const anchorY = ev.y * tilePx - Math.max(6, Math.round(tilePx * 0.6));
+          drawMinimapPillBadge(
+            ctx,
+            `点击绑定 #${localId}`,
+            anchorX,
+            anchorY,
+            canvas.width,
+            canvas.height,
+            'rgba(12, 74, 110, 0.94)',
+            '#38bdf8',
+            '#e0f2fe'
+          );
+        }
+      }
+
+      if (selectedLocalId !== null) {
+        const selIdx = activeMap.objectEvents.findIndex(
+          (ev, i) => getEffectiveNpcLocalId(ev, i) === selectedLocalId
+        );
+        if (selIdx >= 0) {
+          const ev = activeMap.objectEvents[selIdx];
+          const anchorX = (ev.x + 0.5) * tilePx;
+          const anchorY = ev.y * tilePx - Math.max(8, Math.round(tilePx * 0.75));
+          drawMinimapPillBadge(
+            ctx,
+            `当前目标 #${selectedLocalId}`,
+            anchorX,
+            anchorY,
+            canvas.width,
+            canvas.height,
+            'rgba(6, 78, 59, 0.96)',
+            pulse > 0.5 ? '#22d3ee' : '#facc15',
+            '#ecfdf5'
+          );
+        }
+      }
+
+      rafId = requestAnimationFrame(drawFrame);
+    };
+
+    rafId = requestAnimationFrame(drawFrame);
+    return () => cancelAnimationFrame(rafId);
+  }, [activeMap.objectEvents, baseMap, engine, exactSlotByLocalId, hoveredNpcIdx, selectedLocalId]);
+
+  const findNearestNpcIndex = (e: React.MouseEvent<HTMLCanvasElement>): number => {
+    const canvas = canvasRef.current;
+    if (!canvas || !baseMap || activeMap.objectEvents.length === 0) return -1;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return -1;
+    const cx = ((e.clientX - rect.left) / rect.width) * canvas.width;
+    const cy = ((e.clientY - rect.top) / rect.height) * canvas.height;
+    const tileX = cx / baseMap.tilePx;
+    const tileY = cy / baseMap.tilePx;
+
+    let bestIdx = -1;
+    let bestDist = 1.65;
+    for (let i = 0; i < activeMap.objectEvents.length; i++) {
+      const ev = activeMap.objectEvents[i];
+      const dTile = Math.hypot(tileX - (ev.x + 0.5), tileY - (ev.y + 0.5));
+      const dSprite = Math.hypot(tileX - (ev.x + 0.5), tileY - (ev.y + 0.15));
+      const dist = Math.min(dTile, dSprite);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const hitIdx = findNearestNpcIndex(e);
+    setHoveredNpcIdx((prev) => (prev === hitIdx ? prev : hitIdx));
+  };
+
+  const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const hitIdx = findNearestNpcIndex(e);
+    if (hitIdx >= 0) {
+      onPickNpc(activeMap.objectEvents[hitIdx], hitIdx);
+    } else {
+      onEmptyMapClick();
+    }
+  };
+
+  const hoveredEv =
+    hoveredNpcIdx >= 0 && hoveredNpcIdx < activeMap.objectEvents.length
+      ? activeMap.objectEvents[hoveredNpcIdx]
+      : null;
+  const hoveredLocalId = hoveredEv ? getEffectiveNpcLocalId(hoveredEv, hoveredNpcIdx) : null;
+
+  if (!baseMap) {
+    return (
+      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: 10 }}>
+        暂无法渲染迷你地图底图，请直接从下方 NPC 快捷列表点选目标 NPC。
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <div
+        ref={scrollBoxRef}
+        style={{
+          maxHeight: 330,
+          overflow: 'auto',
+          borderRadius: 8,
+          background: '#080d0c',
+          border: '1px solid hsla(165, 24%, 42%, 0.38)',
+          padding: 8,
+          boxShadow: 'inset 0 2px 12px rgba(0,0,0,0.75)',
+        }}
+      >
+        <canvas
+          ref={canvasRef}
+          className="pixelated"
+          onMouseMove={handleMouseMove}
+          onMouseLeave={() => setHoveredNpcIdx(-1)}
+          onClick={handleClick}
+          style={{
+            width: baseMap.canvas.width,
+            maxWidth: '100%',
+            height: 'auto',
+            display: 'block',
+            margin: '0 auto',
+            borderRadius: 4,
+            cursor: hoveredNpcIdx >= 0 ? 'pointer' : 'crosshair',
+          }}
+        />
+      </div>
+
+      {/* Hover / Interactive Map Legend Bar */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: 6,
+          fontSize: 11,
+          color: hoveredEv ? 'var(--accent-sky)' : 'var(--text-secondary)',
+        }}
+      >
+        <span>
+          {hoveredEv && hoveredLocalId !== null
+            ? `🖱️ 悬停：NPC #${hoveredLocalId} · ${getNpcEventShortLabel(hoveredEv, gfxById)} (${hoveredEv.x}, ${hoveredEv.y}) — 点击立即绑定！`
+            : '🖱️ 直接点击地图上任意 NPC 行走图（或点下方快捷卡片）即可 1 秒精确绑定'}
+        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <span
+              style={{
+                width: 9,
+                height: 9,
+                borderRadius: 2,
+                background: '#22d3ee',
+                border: '1px solid #facc15',
+              }}
+            />
+            当前目标
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <span
+              style={{
+                width: 9,
+                height: 9,
+                borderRadius: 2,
+                background: '#7c3aed',
+                border: '1px solid #c4b5fd',
+              }}
+            />
+            其他槽位已绑
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 function createDraftFromEntry(
   slotId: number,
   entry: DialoguePortraitEntry | undefined,
@@ -1442,6 +2010,10 @@ function createDraftFromEntry(
       bindMode: defaultBoundId !== null ? 'npc' : 'script',
       boundGraphicsId: defaultBoundId,
       boundGraphicsMacro: undefined,
+      boundMapGroup: null,
+      boundMapNum: null,
+      boundLocalId: null,
+      boundMapLabel: undefined,
       side: 'left',
       hFlip: false,
       yOffset: 0,
@@ -1452,17 +2024,23 @@ function createDraftFromEntry(
   }
   const pixels = entry.hasPortrait ? decodePortraitPixels(entry.pixelsBase64) : null;
   const palette = entry.hasPortrait ? normalizePalette16(entry.palette) : null;
-  const resolvedBoundId =
-    entry.boundGraphicsMacro && gfxByMacro.has(entry.boundGraphicsMacro)
+  const hasExact = isExactNpcBound(entry);
+  const resolvedBoundId = hasExact
+    ? null
+    : entry.boundGraphicsMacro && gfxByMacro.has(entry.boundGraphicsMacro)
       ? gfxByMacro.get(entry.boundGraphicsMacro)!.id
       : entry.boundGraphicsId;
   return {
     slotId,
     enabled: Boolean(entry.enabled),
     speakerName: entry.speakerName || '',
-    bindMode: resolvedBoundId !== null ? 'npc' : 'script',
+    bindMode: hasExact ? 'exact_npc' : resolvedBoundId !== null ? 'npc' : 'script',
     boundGraphicsId: resolvedBoundId,
-    boundGraphicsMacro: entry.boundGraphicsMacro,
+    boundGraphicsMacro: hasExact ? undefined : entry.boundGraphicsMacro,
+    boundMapGroup: hasExact ? entry.boundMapGroup : null,
+    boundMapNum: hasExact ? entry.boundMapNum : null,
+    boundLocalId: hasExact ? entry.boundLocalId : null,
+    boundMapLabel: hasExact ? entry.boundMapLabel : undefined,
     side: entry.side === 'right' ? 'right' : 'left',
     hFlip: Boolean(entry.hFlip),
     yOffset: Math.max(-12, Math.min(12, Math.round(entry.yOffset || 0))),
@@ -1477,6 +2055,8 @@ function createDraftFromEntry(
 export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopModalProps> = ({
   manifest,
   activeMap,
+  engine,
+  initialTargetNpc,
   uiDefaults,
   uiTheme,
   portraits,
@@ -1569,33 +2149,140 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
   const defaultSuggestedGfxId =
     activeMapGfxList[0]?.id ?? customGfxOptions[0]?.id ?? vanillaGfxOptions[0]?.id ?? null;
 
-  // Pick initial slot: first slot present on active map, or first enabled slot, or #1
-  const initialSlotId = useMemo(() => {
-    for (let s = 1; s <= TOTAL_SLOTS; s++) {
-      const p = portraits[s];
-      if (!p?.enabled) continue;
-      if (
-        (p.boundGraphicsId !== null && activeMapGfxIdSet.has(p.boundGraphicsId)) ||
-        (p.boundGraphicsMacro && activeMapGfxMacroSet.has(p.boundGraphicsMacro))
-      ) {
-        return s;
+  const activeMapGroup = activeMap.group;
+  const activeMapNum = activeMap.num;
+
+  // v7.1: Initial slot & target NPC direct-entry resolution
+  const initialLaunch = useMemo(() => {
+    let slotId = 1;
+    let matchedExistingExactSlotId: number | null = null;
+    let autoPrefilledNewExact = false;
+
+    if (initialTargetNpc) {
+      // 1. Check if any slot already exact-binds (mapGroup, mapNum, localId)
+      for (let s = 1; s <= TOTAL_SLOTS; s++) {
+        const p = portraits[s];
+        if (
+          p?.enabled &&
+          isExactNpcBound(p) &&
+          p.boundMapGroup === initialTargetNpc.mapGroup &&
+          p.boundMapNum === initialTargetNpc.mapNum &&
+          p.boundLocalId === initialTargetNpc.localId
+        ) {
+          slotId = s;
+          matchedExistingExactSlotId = s;
+          break;
+        }
+      }
+      // 2. Otherwise pick first free/unconfigured slot (fallback #1 if all 24 full)
+      if (matchedExistingExactSlotId === null) {
+        autoPrefilledNewExact = true;
+        for (let s = 1; s <= TOTAL_SLOTS; s++) {
+          if (!portraits[s] || !portraits[s].enabled) {
+            slotId = s;
+            break;
+          }
+        }
+      }
+    } else {
+      // Default launch: first exact-bound on activeMap -> global-bound on activeMap -> first enabled -> #1
+      let picked = false;
+      for (let s = 1; s <= TOTAL_SLOTS; s++) {
+        const p = portraits[s];
+        if (
+          p?.enabled &&
+          isExactNpcBound(p) &&
+          p.boundMapGroup === activeMapGroup &&
+          p.boundMapNum === activeMapNum
+        ) {
+          slotId = s;
+          picked = true;
+          break;
+        }
+      }
+      if (!picked) {
+        for (let s = 1; s <= TOTAL_SLOTS; s++) {
+          const p = portraits[s];
+          if (!p?.enabled || isExactNpcBound(p)) continue;
+          if (
+            (p.boundGraphicsId !== null && activeMapGfxIdSet.has(p.boundGraphicsId)) ||
+            (p.boundGraphicsMacro && activeMapGfxMacroSet.has(p.boundGraphicsMacro))
+          ) {
+            slotId = s;
+            picked = true;
+            break;
+          }
+        }
+      }
+      if (!picked) {
+        for (let s = 1; s <= TOTAL_SLOTS; s++) {
+          if (portraits[s]?.enabled) {
+            slotId = s;
+            break;
+          }
+        }
       }
     }
+
+    return {
+      slotId,
+      matchedExistingExactSlotId,
+      autoPrefilledNewExact,
+    };
+  }, [
+    initialTargetNpc,
+    portraits,
+    activeMapGroup,
+    activeMapNum,
+    activeMapGfxIdSet,
+    activeMapGfxMacroSet,
+  ]);
+
+  // If opened from a map NPC that currently hits a global shared appearance slot, keep a quick shortcut to it
+  const initialTargetGlobalSlot = useMemo<DialoguePortraitEntry | null>(() => {
+    if (!initialTargetNpc) return null;
+    const targetMacro = gfxById.get(initialTargetNpc.graphicsId)?.name;
     for (let s = 1; s <= TOTAL_SLOTS; s++) {
-      if (portraits[s]?.enabled) return s;
+      const p = portraits[s];
+      if (!p?.enabled || isExactNpcBound(p) || p.boundGraphicsId === null) continue;
+      if (
+        p.boundGraphicsId === initialTargetNpc.graphicsId ||
+        (Boolean(targetMacro) && p.boundGraphicsMacro === targetMacro)
+      ) {
+        return p;
+      }
     }
-    return 1;
-  }, [portraits, activeMapGfxIdSet, activeMapGfxMacroSet]);
+    return null;
+  }, [initialTargetNpc, gfxById, portraits]);
 
   // Left slot list filters
   const [slotFilter, setSlotFilter] = useState<SlotFilterMode>('all');
   const [slotSearch, setSlotSearch] = useState<string>('');
-  const [selectedSlotId, setSelectedSlotId] = useState<number>(initialSlotId);
+  const [selectedSlotId, setSelectedSlotId] = useState<number>(() => initialLaunch.slotId);
 
   // Right editing draft & unsaved guard
-  const [draft, setDraft] = useState<PortraitDraft>(() =>
-    createDraftFromEntry(initialSlotId, portraits[initialSlotId], defaultSuggestedGfxId, gfxByMacro)
-  );
+  const [draft, setDraft] = useState<PortraitDraft>(() => {
+    const base = createDraftFromEntry(
+      initialLaunch.slotId,
+      portraits[initialLaunch.slotId],
+      defaultSuggestedGfxId,
+      gfxByMacro
+    );
+    if (initialTargetNpc && initialLaunch.autoPrefilledNewExact) {
+      return {
+        ...base,
+        enabled: true,
+        bindMode: 'exact_npc',
+        boundGraphicsId: null,
+        boundGraphicsMacro: undefined,
+        boundMapGroup: initialTargetNpc.mapGroup,
+        boundMapNum: initialTargetNpc.mapNum,
+        boundLocalId: initialTargetNpc.localId,
+        boundMapLabel: initialTargetNpc.mapLabel || activeMap.label || activeMap.name,
+      };
+    }
+    return base;
+  });
   const [localDirty, setLocalDirty] = useState<boolean>(false);
 
   // Raw uploaded image & live smart-matting options
@@ -1771,7 +2458,7 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
     sampleDialogue,
   ]);
 
-  // Filtered 24 slots for left list
+  // Filtered 24 slots for left list (supports both exact-NPC and global-GFX bindings on activeMap)
   const { visibleSlots, enabledCount, activeMapLinkedCount } = useMemo(() => {
     let enabledCnt = 0;
     let mapLinkedCnt = 0;
@@ -1781,15 +2468,23 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
     for (let slotId = 1; slotId <= TOTAL_SLOTS; slotId++) {
       const entry = portraits[slotId];
       const isEnabled = Boolean(entry?.enabled);
+      const exactBound = Boolean(entry && isExactNpcBound(entry));
       let onMap = false;
-      if (entry && entry.enabled && entry.boundGraphicsId !== null) {
-        if (activeMapGfxIdSet.has(entry.boundGraphicsId)) {
-          onMap = true;
-        } else if (entry.boundGraphicsMacro && activeMapGfxMacroSet.has(entry.boundGraphicsMacro)) {
-          onMap = true;
-        } else {
-          const opt = gfxById.get(entry.boundGraphicsId);
-          onMap = Boolean(opt && activeMapGfxMacroSet.has(opt.name));
+      if (entry && entry.enabled) {
+        if (isExactNpcBound(entry)) {
+          onMap = entry.boundMapGroup === activeMap.group && entry.boundMapNum === activeMap.num;
+        } else if (entry.boundGraphicsId !== null) {
+          if (activeMapGfxIdSet.has(entry.boundGraphicsId)) {
+            onMap = true;
+          } else if (
+            entry.boundGraphicsMacro &&
+            activeMapGfxMacroSet.has(entry.boundGraphicsMacro)
+          ) {
+            onMap = true;
+          } else {
+            const opt = gfxById.get(entry.boundGraphicsId);
+            onMap = Boolean(opt && activeMapGfxMacroSet.has(opt.name));
+          }
         }
       }
       if (isEnabled) enabledCnt++;
@@ -1800,10 +2495,15 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
 
       if (q) {
         const gfxOpt =
-          entry && entry.boundGraphicsId !== null
+          entry && !exactBound && entry.boundGraphicsId !== null
             ? (entry.boundGraphicsMacro ? gfxByMacro.get(entry.boundGraphicsMacro) : undefined) ||
               gfxById.get(entry.boundGraphicsId)
             : undefined;
+        const exactMapName =
+          entry && isExactNpcBound(entry)
+            ? entry.boundMapLabel ||
+              lookupMapLabelInManifest(manifest, entry.boundMapGroup, entry.boundMapNum)
+            : '';
         const haystack = [
           `#${slotId}`,
           String(slotId),
@@ -1811,6 +2511,8 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
           entry?.boundGraphicsMacro || '',
           gfxOpt?.label || '',
           gfxOpt?.name || '',
+          exactMapName,
+          entry && isExactNpcBound(entry) ? `npc #${entry.boundLocalId} #${entry.boundLocalId}` : '',
         ]
           .join(' ')
           .toLowerCase();
@@ -1828,13 +2530,48 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
     portraits,
     slotFilter,
     slotSearch,
+    activeMap.group,
+    activeMap.num,
     activeMapGfxIdSet,
     activeMapGfxMacroSet,
     gfxById,
     gfxByMacro,
+    manifest,
   ]);
 
-  // Filtered NPC dropdown options for Card 3
+  // Index OTHER enabled slots exact-bound to activeMap (for minimap #slot badges & NPC cards)
+  const { exactSlotByLocalIdOnActiveMap, globalSlotByGfxId } = useMemo(() => {
+    const exactMap = new Map<number, number[]>();
+    const globalMap = new Map<number, number>();
+    for (let s = 1; s <= TOTAL_SLOTS; s++) {
+      const p = portraits[s];
+      if (!p?.enabled) continue;
+      if (isExactNpcBound(p)) {
+        if (
+          s !== selectedSlotId &&
+          p.boundMapGroup === activeMap.group &&
+          p.boundMapNum === activeMap.num
+        ) {
+          const prev = exactMap.get(p.boundLocalId) || [];
+          prev.push(s);
+          exactMap.set(p.boundLocalId, prev);
+        }
+      } else if (p.boundGraphicsId !== null) {
+        if (!globalMap.has(p.boundGraphicsId)) {
+          globalMap.set(p.boundGraphicsId, s);
+        }
+        if (p.boundGraphicsMacro) {
+          const opt = gfxByMacro.get(p.boundGraphicsMacro);
+          if (opt && !globalMap.has(opt.id)) {
+            globalMap.set(opt.id, s);
+          }
+        }
+      }
+    }
+    return { exactSlotByLocalIdOnActiveMap: exactMap, globalSlotByGfxId: globalMap };
+  }, [portraits, selectedSlotId, activeMap.group, activeMap.num, gfxByMacro]);
+
+  // Filtered NPC dropdown options for Card 3 (global graphics mode)
   const filteredGfxGroups = useMemo(() => {
     const q = gfxSearch.trim().toLowerCase();
     const matches = (opt: GfxCatalogOption) => {
@@ -1853,14 +2590,46 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
     };
   }, [gfxSearch, activeMapGfxList, customGfxOptions, vanillaGfxOptions]);
 
-  // Check if another slot already binds the same NPC graphics ID
+  // Check if another enabled slot exact-binds the same (mapGroup, mapNum, localId)
+  const duplicateExactBindingSlot = useMemo(() => {
+    if (
+      draft.bindMode !== 'exact_npc' ||
+      draft.boundMapGroup === null ||
+      draft.boundMapNum === null ||
+      draft.boundLocalId === null
+    ) {
+      return null;
+    }
+    for (let s = 1; s <= TOTAL_SLOTS; s++) {
+      if (s === selectedSlotId) continue;
+      const other = portraits[s];
+      if (!other?.enabled || !isExactNpcBound(other)) continue;
+      if (
+        other.boundMapGroup === draft.boundMapGroup &&
+        other.boundMapNum === draft.boundMapNum &&
+        other.boundLocalId === draft.boundLocalId
+      ) {
+        return other;
+      }
+    }
+    return null;
+  }, [
+    draft.bindMode,
+    draft.boundMapGroup,
+    draft.boundMapNum,
+    draft.boundLocalId,
+    portraits,
+    selectedSlotId,
+  ]);
+
+  // Check if another enabled global-graphics slot already binds the same NPC graphics ID
   const duplicateBindingSlot = useMemo(() => {
     if (draft.bindMode !== 'npc' || draft.boundGraphicsId === null) return null;
     const selectedMacro = gfxById.get(draft.boundGraphicsId)?.name;
     for (let s = 1; s <= TOTAL_SLOTS; s++) {
       if (s === selectedSlotId) continue;
       const other = portraits[s];
-      if (!other?.enabled || other.boundGraphicsId === null) continue;
+      if (!other?.enabled || isExactNpcBound(other) || other.boundGraphicsId === null) continue;
       if (
         other.boundGraphicsId === draft.boundGraphicsId ||
         (selectedMacro && other.boundGraphicsMacro === selectedMacro)
@@ -1895,6 +2664,37 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
     );
     setRawUpload(null);
     setLocalDirty(false);
+  };
+
+  const handleRestoreSavedSlot = () => {
+    setDraft(
+      createDraftFromEntry(
+        selectedSlotId,
+        portraits[selectedSlotId],
+        defaultSuggestedGfxId,
+        gfxByMacro
+      )
+    );
+    setRawUpload(null);
+    setLocalDirty(false);
+    onNotify(`↺ 已恢复槽位 #${selectedSlotId} 上次保存的状态。`);
+  };
+
+  const handlePickActiveMapNpc = (ev: ObjectEventData, idx: number) => {
+    const localId = getEffectiveNpcLocalId(ev, idx);
+    const mapLabel = activeMap.label || activeMap.name;
+    setDraft((prev) => ({
+      ...prev,
+      bindMode: 'exact_npc',
+      boundMapGroup: activeMap.group,
+      boundMapNum: activeMap.num,
+      boundLocalId: localId,
+      boundMapLabel: mapLabel,
+    }));
+    setLocalDirty(true);
+    onNotify(
+      `🎯 已选中「${mapLabel}」NPC #${localId}（${getNpcEventShortLabel(ev, gfxById)}），点击保存即可仅对此 NPC 生效！`
+    );
   };
 
   const guardedClose = () => {
@@ -2090,9 +2890,34 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
 
     let boundId: number | null = null;
     let boundMacro: string | undefined;
-    if (draft.bindMode === 'npc') {
+    let boundMapGroup: number | undefined;
+    let boundMapNum: number | undefined;
+    let boundLocalId: number | undefined;
+    let boundMapLabel: string | undefined;
+
+    if (draft.bindMode === 'exact_npc') {
+      if (
+        draft.boundMapGroup === null ||
+        draft.boundMapNum === null ||
+        draft.boundLocalId === null
+      ) {
+        onNotify(
+          '⚠️ 请在下方当前地图画布或 NPC 列表中点选 1 个目标 NPC，或切换为「按外观全图共享」/「剧情脚本专用槽」！'
+        );
+        return;
+      }
+      boundMapGroup = Math.max(0, Math.min(254, Math.trunc(draft.boundMapGroup)));
+      boundMapNum = Math.max(0, Math.min(254, Math.trunc(draft.boundMapNum)));
+      boundLocalId = Math.max(1, Math.min(255, Math.trunc(draft.boundLocalId)));
+      const fallbackLabel =
+        boundMapGroup === activeMap.group && boundMapNum === activeMap.num
+          ? activeMap.label || activeMap.name
+          : lookupMapLabelInManifest(manifest, boundMapGroup, boundMapNum);
+      const rawLabel = (draft.boundMapLabel?.trim() || fallbackLabel).slice(0, 80);
+      boundMapLabel = rawLabel || undefined;
+    } else if (draft.bindMode === 'npc') {
       if (draft.boundGraphicsId === null) {
-        onNotify('⚠️ 请在下方选择一个要自动绑定的 NPC 外观，或切换为「剧情脚本专用槽」！');
+        onNotify('⚠️ 请在下方选择一个要自动绑定的 NPC 外观，或切换其他绑定模式！');
         return;
       }
       boundId = draft.boundGraphicsId;
@@ -2105,6 +2930,14 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
       speakerName: trimmedName,
       boundGraphicsId: boundId,
       boundGraphicsMacro: boundMacro,
+      ...(boundMapGroup !== undefined && boundMapNum !== undefined && boundLocalId !== undefined
+        ? {
+            boundMapGroup,
+            boundMapNum,
+            boundLocalId,
+            ...(boundMapLabel ? { boundMapLabel } : {}),
+          }
+        : {}),
       side: draft.side,
       hFlip: draft.hFlip,
       yOffset: Math.max(-12, Math.min(12, Math.round(draft.yOffset))),
@@ -2123,11 +2956,19 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
       speakerName: trimmedName,
       boundGraphicsId: boundId,
       boundGraphicsMacro: boundMacro,
+      boundMapGroup: boundMapGroup ?? null,
+      boundMapNum: boundMapNum ?? null,
+      boundLocalId: boundLocalId ?? null,
+      boundMapLabel,
     }));
     setLocalDirty(false);
     const labelStr = trimmedName ? `「${trimmedName}」` : '';
+    const scopeHint =
+      boundLocalId !== undefined
+        ? `（已精确绑定至「${boundMapLabel || `(${boundMapGroup}, ${boundMapNum})`}」NPC #${boundLocalId}）`
+        : '';
     onNotify(
-      `✅ 槽位 #${selectedSlotId}${labelStr} 已保存！点击顶部「源码合体」推送云编译即可实机生效！`
+      `✅ 槽位 #${selectedSlotId}${labelStr} 已保存${scopeHint}！点击顶部「源码合体」推送云编译即可实机生效！`
     );
   };
 
@@ -2151,6 +2992,31 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
     draft.boundGraphicsId !== null &&
     (activeMapGfxIdSet.has(draft.boundGraphicsId) ||
       Boolean(selectedGfxOption && activeMapGfxMacroSet.has(selectedGfxOption.name)));
+
+  const draftHasExactTarget =
+    draft.boundMapGroup !== null && draft.boundMapNum !== null && draft.boundLocalId !== null;
+  const isDraftExactOnActiveMap =
+    draft.bindMode === 'exact_npc' &&
+    draftHasExactTarget &&
+    draft.boundMapGroup === activeMap.group &&
+    draft.boundMapNum === activeMap.num;
+  const isDraftExactOnOtherMap =
+    draft.bindMode === 'exact_npc' && draftHasExactTarget && !isDraftExactOnActiveMap;
+  const draftExactMapDisplayName = draftHasExactTarget
+    ? draft.boundMapLabel?.trim() ||
+      lookupMapLabelInManifest(manifest, draft.boundMapGroup!, draft.boundMapNum!)
+    : '';
+  const draftSelectedLocalIdOnActiveMap = isDraftExactOnActiveMap ? draft.boundLocalId : null;
+  const draftSelectedActiveMapNpcIdx =
+    draftSelectedLocalIdOnActiveMap !== null
+      ? activeMap.objectEvents.findIndex(
+          (ev, i) => getEffectiveNpcLocalId(ev, i) === draftSelectedLocalIdOnActiveMap
+        )
+      : -1;
+  const draftSelectedActiveMapNpc =
+    draftSelectedActiveMapNpcIdx >= 0
+      ? activeMap.objectEvents[draftSelectedActiveMapNpcIdx]
+      : null;
 
   return (
     <div className="modal-overlay" onClick={guardedClose}>
@@ -2287,7 +3153,7 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
                   className="input"
                   value={slotSearch}
                   onChange={(e) => setSlotSearch(e.target.value)}
-                  placeholder="搜槽位号 / 角色姓名 / NPC外观..."
+                  placeholder="搜槽位号 / 角色姓名 / 地图名 / NPC..."
                   style={{ paddingLeft: 26, height: 28, fontSize: 12 }}
                 />
               </div>
@@ -2324,30 +3190,80 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
                       ? draft.speakerName.trim()
                       : saved?.speakerName?.trim() || '';
                     const isEnabled = Boolean(saved?.enabled);
-                    const boundId = isSelected
-                      ? draft.bindMode === 'npc'
-                        ? draft.boundGraphicsId
-                        : null
-                      : saved?.boundGraphicsId ?? null;
-                    const boundMacro = isSelected
-                      ? boundId !== null
-                        ? gfxById.get(boundId)?.name || draft.boundGraphicsMacro
-                        : undefined
-                      : saved?.boundGraphicsMacro;
 
-                    const onMap =
+                    const exactTarget = isSelected
+                      ? draft.bindMode === 'exact_npc' &&
+                        draft.boundMapGroup !== null &&
+                        draft.boundMapNum !== null &&
+                        draft.boundLocalId !== null
+                        ? {
+                            mapGroup: draft.boundMapGroup,
+                            mapNum: draft.boundMapNum,
+                            localId: draft.boundLocalId,
+                            mapLabel:
+                              draft.boundMapLabel?.trim() ||
+                              lookupMapLabelInManifest(
+                                manifest,
+                                draft.boundMapGroup,
+                                draft.boundMapNum
+                              ),
+                          }
+                        : null
+                      : saved && isExactNpcBound(saved)
+                        ? {
+                            mapGroup: saved.boundMapGroup,
+                            mapNum: saved.boundMapNum,
+                            localId: saved.boundLocalId,
+                            mapLabel:
+                              saved.boundMapLabel?.trim() ||
+                              lookupMapLabelInManifest(
+                                manifest,
+                                saved.boundMapGroup,
+                                saved.boundMapNum
+                              ),
+                          }
+                        : null;
+
+                    const boundId = exactTarget
+                      ? null
+                      : isSelected
+                        ? draft.bindMode === 'npc'
+                          ? draft.boundGraphicsId
+                          : null
+                        : saved?.boundGraphicsId ?? null;
+                    const boundMacro = exactTarget
+                      ? undefined
+                      : isSelected
+                        ? boundId !== null
+                          ? gfxById.get(boundId)?.name || draft.boundGraphicsMacro
+                          : undefined
+                        : saved?.boundGraphicsMacro;
+
+                    const isExactOnActiveMap =
+                      exactTarget !== null &&
+                      exactTarget.mapGroup === activeMap.group &&
+                      exactTarget.mapNum === activeMap.num;
+                    const isGfxOnActiveMap =
+                      !exactTarget &&
                       boundId !== null &&
                       (activeMapGfxIdSet.has(boundId) ||
                         Boolean(boundMacro && activeMapGfxMacroSet.has(boundMacro)));
+                    const onMap = isExactOnActiveMap || isGfxOnActiveMap;
 
                     let bindingBadgeText = '';
-                    if (boundId !== null && (isEnabled || isSelected)) {
+                    let bindingBadgeTone: 'exact' | 'npc' | 'script' = 'script';
+                    if (exactTarget && (isEnabled || isSelected)) {
+                      bindingBadgeText = `🎯 地图NPC #${exactTarget.localId} · ${exactTarget.mapLabel}`;
+                      bindingBadgeTone = 'exact';
+                    } else if (boundId !== null && (isEnabled || isSelected)) {
                       const opt =
                         (boundMacro ? gfxByMacro.get(boundMacro) : undefined) ||
                         gfxById.get(boundId);
-                      bindingBadgeText = `🔗 ${opt ? opt.shortLabel : `#${boundId}`}`;
+                      bindingBadgeText = `🌐 ${opt ? opt.shortLabel : `#${boundId}`}`;
+                      bindingBadgeTone = 'npc';
                     } else if (isEnabled || (isSelected && (displayName || thumb))) {
-                      bindingBadgeText = '📜 剧情专用';
+                      bindingBadgeText = '📜 脚本专用';
+                      bindingBadgeTone = 'script';
                     }
 
                     return (
@@ -2481,10 +3397,17 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
                                   textOverflow: 'ellipsis',
                                   whiteSpace: 'nowrap',
                                   color:
-                                    boundId !== null
-                                      ? 'var(--accent-sky)'
-                                      : 'var(--text-secondary)',
+                                    bindingBadgeTone === 'exact'
+                                      ? '#5eead4'
+                                      : bindingBadgeTone === 'npc'
+                                        ? 'var(--accent-sky)'
+                                        : 'var(--text-secondary)',
+                                  borderColor:
+                                    bindingBadgeTone === 'exact'
+                                      ? 'hsla(170, 76%, 54%, 0.42)'
+                                      : undefined,
                                 }}
+                                title={bindingBadgeText}
                               >
                                 {bindingBadgeText}
                               </span>
@@ -2504,7 +3427,7 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
                                   borderColor: 'hsla(156, 74%, 52%, 0.45)',
                                 }}
                               >
-                                📍 本图有此NPC
+                                {isExactOnActiveMap ? '📍 本图专属' : '📍 本图有此NPC'}
                               </span>
                             )}
                           </div>
@@ -2525,6 +3448,75 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
                 gap: 12,
               }}
             >
+              {/* v7.1: Direct-Entry Target NPC Guidance Banner */}
+              {initialTargetNpc && (
+                <div
+                  style={{
+                    padding: '9px 12px',
+                    borderRadius: 9,
+                    background:
+                      'linear-gradient(135deg, hsla(164, 48%, 14%, 0.96), hsla(188, 42%, 12%, 0.96))',
+                    border: '1px solid hsla(165, 76%, 52%, 0.5)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <NpcMiniSpriteCanvas
+                    engine={engine}
+                    graphicsId={initialTargetNpc.graphicsId}
+                    size={38}
+                  />
+                  <div
+                    style={{
+                      flex: '1 1 220px',
+                      minWidth: 0,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: 700,
+                        color: '#ecfdf5',
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      🎯 正在为「{initialTargetNpc.mapLabel}」的 NPC #{initialTargetNpc.localId}{' '}
+                      配置专属无边框头像 &amp; 姓名牌 — 上传 PNG 填好名字后点击保存即可！
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <span
+                        className="badge"
+                        style={{
+                          color: '#5eead4',
+                          borderColor: 'hsla(170, 76%, 54%, 0.45)',
+                        }}
+                      >
+                        {initialLaunch.matchedExistingExactSlotId !== null
+                          ? `已定位专属槽位 #${initialLaunch.matchedExistingExactSlotId}`
+                          : `已自动预选空闲槽位 #${initialLaunch.slotId}（精确单 NPC 模式）`}
+                      </span>
+                      {initialTargetGlobalSlot &&
+                        initialTargetGlobalSlot.slotId !== selectedSlotId && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ height: 22, fontSize: 10.5, padding: '0 7px' }}
+                            onClick={() => handleSelectSlot(initialTargetGlobalSlot.slotId)}
+                          >
+                            也可编辑外观共享槽 #{initialTargetGlobalSlot.slotId}{' '}
+                            <ArrowRight size={11} />
+                          </button>
+                        )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* -------- LIVE 240x160 GBA PREVIEW CARD -------- */}
               <div
                 className="card-box"
@@ -2716,14 +3708,20 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
                           style={{
                             fontWeight: 600,
                             color:
-                              draft.bindMode === 'npc'
-                                ? 'var(--accent-jade-bright)'
-                                : 'var(--accent-amber)',
+                              draft.bindMode === 'exact_npc'
+                                ? '#5eead4'
+                                : draft.bindMode === 'npc'
+                                  ? 'var(--accent-sky)'
+                                  : 'var(--accent-amber)',
                           }}
                         >
-                          {draft.bindMode === 'npc'
-                            ? `🔗 自动绑定 ${selectedGfxOption ? selectedGfxOption.shortLabel : '未选'}`
-                            : `📜 剧情脚本 #${selectedSlotId}`}
+                          {draft.bindMode === 'exact_npc'
+                            ? draftHasExactTarget
+                              ? `🎯 仅「${draftExactMapDisplayName}」NPC #${draft.boundLocalId}`
+                              : '🎯 精确单 NPC（待点选）'
+                            : draft.bindMode === 'npc'
+                              ? `🌐 外观共享 ${selectedGfxOption ? selectedGfxOption.shortLabel : '未选'}`
+                              : `📜 剧情脚本 #${selectedSlotId}`}
                         </span>
                       </div>
                     </div>
@@ -3358,40 +4356,82 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
 
               {/* ==================== CARD 3: BIND TO MAP NPC / SCRIPT TRIGGER ==================== */}
               <div className="card-box" style={{ gap: 10 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <Link2 size={15} color="var(--accent-jade-bright)" />
-                  <span style={{ fontWeight: 700, fontSize: 13.5 }}>
-                    3. 🔗 绑定到地图人物 / NPC 外观（全游戏自动生效！）
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <Link2 size={15} color="var(--accent-jade-bright)" />
+                    <span style={{ fontWeight: 700, fontSize: 13.5 }}>
+                      3. 🎯 绑定地图 NPC / 外观 / 剧情脚本（C 引擎自动生效）
+                    </span>
+                  </div>
+                  <span className="badge" style={{ color: '#5eead4' }}>
+                    优先级：单NPC &gt; 全局外观
                   </span>
                 </div>
 
-                {/* Mode A vs Mode B Selector */}
+                {/* 3-Mode Selector: exact_npc / npc / script */}
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
                     gap: 8,
                   }}
                 >
                   <button
                     type="button"
                     onClick={() => {
-                      setDraft((prev) => ({
-                        ...prev,
-                        bindMode: 'npc',
-                        boundGraphicsId: prev.boundGraphicsId ?? defaultSuggestedGfxId,
-                      }));
+                      setDraft((prev) => {
+                        if (
+                          prev.boundMapGroup !== null &&
+                          prev.boundMapNum !== null &&
+                          prev.boundLocalId !== null
+                        ) {
+                          return { ...prev, bindMode: 'exact_npc' };
+                        }
+                        if (initialTargetNpc) {
+                          return {
+                            ...prev,
+                            bindMode: 'exact_npc',
+                            boundMapGroup: initialTargetNpc.mapGroup,
+                            boundMapNum: initialTargetNpc.mapNum,
+                            boundLocalId: initialTargetNpc.localId,
+                            boundMapLabel:
+                              initialTargetNpc.mapLabel || activeMap.label || activeMap.name,
+                          };
+                        }
+                        if (activeMap.objectEvents.length > 0) {
+                          const firstEv = activeMap.objectEvents[0];
+                          return {
+                            ...prev,
+                            bindMode: 'exact_npc',
+                            boundMapGroup: activeMap.group,
+                            boundMapNum: activeMap.num,
+                            boundLocalId: getEffectiveNpcLocalId(firstEv, 0),
+                            boundMapLabel: activeMap.label || activeMap.name,
+                          };
+                        }
+                        return { ...prev, bindMode: 'exact_npc' };
+                      });
                       setLocalDirty(true);
                     }}
                     style={{
                       padding: '9px 10px',
                       borderRadius: 8,
                       border:
-                        draft.bindMode === 'npc'
-                          ? '1.5px solid var(--accent-jade-bright)'
+                        draft.bindMode === 'exact_npc'
+                          ? '1.5px solid #2dd4bf'
                           : '1px solid var(--border-default)',
                       background:
-                        draft.bindMode === 'npc' ? 'var(--bg-active)' : 'var(--bg-input)',
+                        draft.bindMode === 'exact_npc'
+                          ? 'hsla(170, 56%, 22%, 0.34)'
+                          : 'var(--bg-input)',
                       color: 'var(--text-primary)',
                       textAlign: 'left',
                       cursor: 'pointer',
@@ -3400,12 +4440,74 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
                       gap: 4,
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12.5 }}>
-                      <Link2 size={13} color="var(--accent-jade-bright)" />
-                      模式 A（推荐）：自动绑定 NPC 外观
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontWeight: 700,
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <Crosshair size={13} color="#2dd4bf" />
+                      🎯 精确绑定地图单个 NPC
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                      只要跟全游戏任意地图上使用此外观的 NPC 对话，<b>无需写任何脚本自动弹出立绘 + 姓名牌</b>！
+                      仅对此地图这 <b>1 个指定 NPC</b> 生效（含定点宝可梦），不影响同外观路人，<b>最高优先级</b>！
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fallbackGfx =
+                        draftSelectedActiveMapNpc &&
+                        (draftSelectedActiveMapNpc.graphicsId & 0x4000) === 0
+                          ? draftSelectedActiveMapNpc.graphicsId
+                          : defaultSuggestedGfxId;
+                      setDraft((prev) => ({
+                        ...prev,
+                        bindMode: 'npc',
+                        boundGraphicsId: prev.boundGraphicsId ?? fallbackGfx,
+                        boundGraphicsMacro:
+                          prev.boundGraphicsMacro ??
+                          (fallbackGfx !== null ? gfxById.get(fallbackGfx)?.name : undefined),
+                      }));
+                      setLocalDirty(true);
+                    }}
+                    style={{
+                      padding: '9px 10px',
+                      borderRadius: 8,
+                      border:
+                        draft.bindMode === 'npc'
+                          ? '1.5px solid var(--accent-sky)'
+                          : '1px solid var(--border-default)',
+                      background:
+                        draft.bindMode === 'npc'
+                          ? 'hsla(199, 86%, 58%, 0.14)'
+                          : 'var(--bg-input)',
+                      color: 'var(--text-primary)',
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontWeight: 700,
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <Globe size={13} color="var(--accent-sky)" />
+                      🌐 按 NPC 外观全图共享
+                    </div>
+                    <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                      全游戏所有使用相同 <code>OBJ_EVENT_GFX_*</code> 行走图的 NPC 自动共享立绘 + 姓名牌。
                     </div>
                   </button>
 
@@ -3434,18 +4536,351 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
                       gap: 4,
                     }}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 12.5 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontWeight: 700,
+                        fontSize: 12.5,
+                      }}
+                    >
                       <ScrollText size={13} color="var(--accent-amber)" />
-                      模式 B：剧情脚本专用槽
+                      📜 剧情脚本专用槽
                     </div>
                     <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
-                      不自动绑定大地图外观，可在剧情过场 / 脚本积木里按需呼出不同角色或情绪差分立绘。
+                      不自动绑定地图 NPC，可在剧情过场 / 积木中通过 <code>special</code> 按需呼出差分立绘。
                     </div>
                   </button>
                 </div>
 
-                {/* Mode A Details: Searchable Grouped NPC Appearance Picker */}
-                {draft.bindMode === 'npc' ? (
+                {/* Mode 1 Details: Interactive Current-Map NPC Canvas + Quick Avatar Card List */}
+                {draft.bindMode === 'exact_npc' ? (
+                  <div
+                    style={{
+                      padding: '10px 11px',
+                      borderRadius: 8,
+                      background: 'var(--bg-rail)',
+                      border: '1px solid hsla(170, 72%, 48%, 0.32)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 10,
+                    }}
+                  >
+                    {/* Cross-Map Exact Binding Preservation Card */}
+                    {isDraftExactOnOtherMap && (
+                      <div
+                        style={{
+                          padding: '9px 10px',
+                          borderRadius: 7,
+                          background: 'hsla(215, 42%, 16%, 0.72)',
+                          border: '1px solid hsla(199, 86%, 58%, 0.48)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 6,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 700,
+                              color: '#bae6fd',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                            }}
+                          >
+                            <MapIcon size={13} color="#38bdf8" />
+                            已绑定至地图：{draftExactMapDisplayName} · NPC #{draft.boundLocalId}
+                          </span>
+                          <span className="badge mono" style={{ color: '#7dd3fc' }}>
+                            Group {draft.boundMapGroup}, Map {draft.boundMapNum}, LocalID #
+                            {draft.boundLocalId}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                          该槽位绑定在另一张地图上，<b>不会误清空</b>；如果只需修改头像/姓名牌，直接点底部保存即可。若想改绑到当前地图「
+                          {activeMap.label || activeMap.name}」，点击下方地图上的任意 NPC 即可切换。
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Exact-NPC Conflict Warning */}
+                    {duplicateExactBindingSlot && (
+                      <div
+                        style={{
+                          padding: '7px 10px',
+                          borderRadius: 7,
+                          background: 'var(--accent-amber-soft)',
+                          border: '1px solid hsla(38, 92%, 56%, 0.46)',
+                          color: 'var(--accent-amber)',
+                          fontSize: 11.5,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flex: '1 1 200px' }}>
+                          <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+                          <span>
+                            槽位 #{duplicateExactBindingSlot.slotId}
+                            {duplicateExactBindingSlot.speakerName
+                              ? `「${duplicateExactBindingSlot.speakerName}」`
+                              : ''}{' '}
+                            已绑定此 NPC，生效时将按槽位号顺序优先（较小槽位号优先）。
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-amber"
+                          style={{ height: 24, fontSize: 11, padding: '0 8px', flexShrink: 0 }}
+                          onClick={() => handleSelectSlot(duplicateExactBindingSlot.slotId)}
+                        >
+                          跳去编辑槽位 #{duplicateExactBindingSlot.slotId} <ArrowRight size={11} />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Active Map Header & Selected Target Readout */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          fontSize: 12,
+                          fontWeight: 700,
+                          color: '#5eead4',
+                        }}
+                      >
+                        <MapPin size={13} />
+                        🗺️ 在当前地图「{activeMap.label || activeMap.name}」点选 NPC（共{' '}
+                        {activeMap.objectEvents.length} 个）
+                      </div>
+                      {isDraftExactOnActiveMap && draft.boundLocalId !== null && (
+                        <span
+                          className="badge"
+                          style={{
+                            color: '#4ef5a8',
+                            background: 'hsla(156, 74%, 42%, 0.22)',
+                            borderColor: 'hsla(156, 74%, 52%, 0.5)',
+                          }}
+                        >
+                          🎯 当前目标：NPC #{draft.boundLocalId}
+                          {draftSelectedActiveMapNpc
+                            ? ` · ${getNpcEventShortLabel(draftSelectedActiveMapNpc, gfxById)} (${draftSelectedActiveMapNpc.x}, ${draftSelectedActiveMapNpc.y})`
+                            : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    {activeMap.objectEvents.length > 0 ? (
+                      <>
+                        {/* Interactive Minimap Canvas */}
+                        <ActiveMapNpcPickerCanvas
+                          activeMap={activeMap}
+                          engine={engine}
+                          selectedLocalId={draftSelectedLocalIdOnActiveMap}
+                          exactSlotByLocalId={exactSlotByLocalIdOnActiveMap}
+                          gfxById={gfxById}
+                          onPickNpc={handlePickActiveMapNpc}
+                          onEmptyMapClick={() =>
+                            onNotify('请点击地图上有 NPC 行走图的位置，或从下方快捷卡片选择目标 NPC~')
+                          }
+                        />
+
+                        {/* Quick NPC Avatar Cards Grid */}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            ⚡ 本图全部 NPC 快捷头像卡片（手机小屏 / NPC 密集时点卡片 1 秒精准选中）：
+                          </div>
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'repeat(auto-fill, minmax(168px, 1fr))',
+                              gap: 6,
+                              maxHeight: 220,
+                              overflowY: 'auto',
+                              paddingRight: 2,
+                            }}
+                          >
+                            {activeMap.objectEvents.map((ev, idx) => {
+                              const localId = getEffectiveNpcLocalId(ev, idx);
+                              const isTarget =
+                                isDraftExactOnActiveMap && draft.boundLocalId === localId;
+                              const otherExactSlots =
+                                exactSlotByLocalIdOnActiveMap.get(localId) || [];
+                              const globalSlotId =
+                                (ev.graphicsId & 0x4000) === 0
+                                  ? globalSlotByGfxId.get(ev.graphicsId)
+                                  : undefined;
+                              const shortNpcLabel = getNpcEventShortLabel(ev, gfxById);
+
+                              return (
+                                <button
+                                  key={`${localId}-${idx}`}
+                                  type="button"
+                                  onClick={() => handlePickActiveMapNpc(ev, idx)}
+                                  style={{
+                                    padding: '6px 7px',
+                                    borderRadius: 7,
+                                    border: isTarget
+                                      ? '1.5px solid #22d3ee'
+                                      : otherExactSlots.length > 0
+                                        ? '1px solid hsla(262, 76%, 68%, 0.45)'
+                                        : '1px solid var(--border-default)',
+                                    background: isTarget
+                                      ? 'hsla(172, 54%, 19%, 0.5)'
+                                      : 'var(--bg-input)',
+                                    color: 'var(--text-primary)',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 7,
+                                    cursor: 'pointer',
+                                    textAlign: 'left',
+                                    minWidth: 0,
+                                    transition: 'border-color 0.12s ease, background 0.12s ease',
+                                  }}
+                                >
+                                  <NpcMiniSpriteCanvas
+                                    engine={engine}
+                                    graphicsId={ev.graphicsId}
+                                    movementType={ev.movementType}
+                                    size={34}
+                                  />
+                                  <div
+                                    style={{
+                                      minWidth: 0,
+                                      flex: 1,
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: 2,
+                                    }}
+                                  >
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        gap: 4,
+                                      }}
+                                    >
+                                      <span
+                                        className="mono"
+                                        style={{
+                                          fontSize: 11,
+                                          fontWeight: 700,
+                                          color: isTarget ? '#5eead4' : 'var(--text-primary)',
+                                        }}
+                                      >
+                                        #{localId}
+                                      </span>
+                                      <span
+                                        className="mono"
+                                        style={{ fontSize: 10, color: 'var(--text-muted)' }}
+                                      >
+                                        ({ev.x},{ev.y})
+                                      </span>
+                                    </div>
+                                    <div
+                                      style={{
+                                        fontSize: 11,
+                                        color: 'var(--text-secondary)',
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        whiteSpace: 'nowrap',
+                                      }}
+                                      title={shortNpcLabel}
+                                    >
+                                      {shortNpcLabel}
+                                    </div>
+                                    <div style={{ display: 'flex', gap: 3, flexWrap: 'wrap' }}>
+                                      {isTarget ? (
+                                        <span
+                                          className="badge"
+                                          style={{
+                                            fontSize: 9.5,
+                                            padding: '0 4px',
+                                            color: '#22d3ee',
+                                            borderColor: 'hsla(188, 86%, 53%, 0.5)',
+                                          }}
+                                        >
+                                          🎯 当前目标
+                                        </span>
+                                      ) : otherExactSlots.length > 0 ? (
+                                        <span
+                                          className="badge"
+                                          style={{
+                                            fontSize: 9.5,
+                                            padding: '0 4px',
+                                            color: '#d8b4fe',
+                                            borderColor: 'hsla(270, 76%, 68%, 0.45)',
+                                          }}
+                                        >
+                                          🎯 已绑 #{otherExactSlots[0]}
+                                        </span>
+                                      ) : globalSlotId !== undefined ? (
+                                        <span
+                                          className="badge"
+                                          style={{
+                                            fontSize: 9.5,
+                                            padding: '0 4px',
+                                            color: 'var(--accent-sky)',
+                                            borderColor: 'hsla(199, 86%, 58%, 0.4)',
+                                          }}
+                                        >
+                                          🌐 共享 #{globalSlotId}
+                                        </span>
+                                      ) : (
+                                        <span style={{ fontSize: 9.5, color: 'var(--text-muted)' }}>
+                                          未绑定
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <div
+                        style={{
+                          padding: '12px 10px',
+                          borderRadius: 7,
+                          background: 'var(--bg-input)',
+                          border: '1px dashed var(--border-strong)',
+                          fontSize: 11.5,
+                          color: 'var(--text-muted)',
+                          lineHeight: 1.5,
+                        }}
+                      >
+                        当前地图「{activeMap.label || activeMap.name}」暂无 NPC 事件。可先回到主地图编辑器放置 NPC，或切换为「🌐 按 NPC 外观全图共享」/「📜 剧情脚本专用槽」。
+                      </div>
+                    )}
+                  </div>
+                ) : draft.bindMode === 'npc' ? (
+                  /* Mode 2 Details: Searchable Grouped NPC Appearance Picker */
                   <div
                     style={{
                       padding: '9px 10px',
@@ -3644,18 +5079,33 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
                           border: '1px solid hsla(38, 92%, 56%, 0.42)',
                           color: 'var(--accent-amber)',
                           fontSize: 11.5,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          flexWrap: 'wrap',
                         }}
                       >
-                        ⚠️ 提示：槽位 #{duplicateBindingSlot.slotId}
-                        {duplicateBindingSlot.speakerName
-                          ? `「${duplicateBindingSlot.speakerName}」`
-                          : ''}
-                        也绑定了相同 NPC 外观，同一外观在实机上将优先命中编号较小的启用槽位。
+                        <span>
+                          ⚠️ 提示：槽位 #{duplicateBindingSlot.slotId}
+                          {duplicateBindingSlot.speakerName
+                            ? `「${duplicateBindingSlot.speakerName}」`
+                            : ''}
+                          也绑定了相同 NPC 外观，同一外观在实机上将优先命中编号较小的启用槽位。
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-amber"
+                          style={{ height: 24, fontSize: 11, padding: '0 8px', flexShrink: 0 }}
+                          onClick={() => handleSelectSlot(duplicateBindingSlot.slotId)}
+                        >
+                          跳去编辑 #{duplicateBindingSlot.slotId} <ArrowRight size={11} />
+                        </button>
                       </div>
                     )}
                   </div>
                 ) : (
-                  /* Mode B Details: Copyable 2-Line Script Trigger Snippet */
+                  /* Mode 3 Details: Copyable 2-Line Script Trigger Snippet */
                   <div
                     style={{
                       padding: '9px 10px',
@@ -3740,6 +5190,16 @@ export const DialoguePortraitWorkshopModal: React.FC<DialoguePortraitWorkshopMod
             >
               <Trash2 size={13} /> 🗑️ 删除/停用此槽位
             </button>
+            {localDirty && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ whiteSpace: 'normal', height: 'auto', minHeight: 29, padding: '4px 9px' }}
+                onClick={handleRestoreSavedSlot}
+              >
+                <RotateCcw size={13} /> 还原上次保存
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-sm"

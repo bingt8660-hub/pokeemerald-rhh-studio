@@ -786,6 +786,11 @@ export interface DialoguePortraitEntry {
   speakerName: string; // Chinese or English speaker name displayed in nameplate UI beside portrait
   boundGraphicsId: number | null; // null = manual script trigger only; otherwise OBJ_EVENT_GFX_* numeric ID
   boundGraphicsMacro?: string; // e.g. OBJ_EVENT_GFX_MAY_NORMAL or OBJ_EVENT_GFX_STUDIO_CUSTOM_1
+  // v7.1: Optional exact map + NPC localId binding (takes priority over global boundGraphicsId!)
+  boundMapGroup?: number | null; // 0..254 = exact mapGroup; null/undefined = global by graphicsId
+  boundMapNum?: number | null; // 0..254 = exact mapNum
+  boundLocalId?: number | null; // 1..255 = exact NPC localId on that map
+  boundMapLabel?: string; // Human-readable label e.g. "古辰镇 · NPC #2"
   side: DialoguePortraitSide; // 'left' (portrait left, nameplate beside right) or 'right'
   hFlip: boolean; // horizontal mirror flip
   yOffset: number; // -12..+12 px vertical offset above dialogue box

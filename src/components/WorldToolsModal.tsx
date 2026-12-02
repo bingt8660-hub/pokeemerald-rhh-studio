@@ -34,11 +34,12 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { renderMetatileAtlas, unpackBlock } from '../rom/canvasRenderer';
+import { npcBitmapToCanvas, renderMetatileAtlas, unpackBlock } from '../rom/canvasRenderer';
 import { findUnsupportedGbaChars } from '../rom/chineseCharmap';
 import { getObjGfxCnLabel } from '../rom/i18nCn';
 import type { RhhRomEngine } from '../rom/rhhRomEngine';
 import {
+  ALL_NATURES,
   generateStoryScriptBlock,
   pickNextAvailableCoordVar,
   SAFE_COORD_TRIGGER_VARS,
@@ -134,6 +135,16 @@ export interface WorldToolsModalProps {
 
 type WorldToolsTab = 'story' | 'warps' | 'marts' | 'flags';
 type StoryTriggerMode = 'coord' | 'bind_npc' | 'spawn_npc' | 'script_only';
+type StaticShinyMode = 'random' | 'always' | 'never';
+type StaticIvMode = 'random' | '6v' | 'custom';
+type StaticIvsTuple = [
+  number | null,
+  number | null,
+  number | null,
+  number | null,
+  number | null,
+  number | null,
+];
 
 interface FlatMapOption {
   key: string;
@@ -252,7 +263,7 @@ function drawCanvasPillBadge(
   textColor = '#ffffff'
 ) {
   ctx.save();
-  ctx.font = '700 10px JetBrains Mono, monospace';
+  ctx.font = '700 10px Inter, "Noto Sans SC", JetBrains Mono, monospace';
   const textW = ctx.measureText(text).width;
   const boxW = Math.ceil(textW + 8);
   const boxH = 15;
@@ -260,7 +271,7 @@ function drawCanvasPillBadge(
   let by = Math.round(anchorY - boxH - 4);
   if (bx < 2) bx = 2;
   if (bx + boxW > canvasW - 2) bx = Math.max(2, canvasW - boxW - 2);
-  if (by < 2) by = Math.min(canvasH - boxH - 2, Math.round(anchorY + 10));
+  if (by < 2) by = Math.max(2, Math.min(canvasH - boxH - 2, Math.round(anchorY + 10)));
   if (by + boxH > canvasH - 2) by = Math.max(2, canvasH - boxH - 2);
 
   ctx.fillStyle = bgColor;
@@ -279,7 +290,9 @@ const NpcSpriteThumb: React.FC<{
   engine: RhhRomEngine;
   graphicsId: number;
   size?: number;
-}> = ({ engine, graphicsId, size = 40 }) => {
+  borderColor?: string;
+  boxShadow?: string;
+}> = ({ engine, graphicsId, size = 40, borderColor, boxShadow }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -294,20 +307,14 @@ const NpcSpriteThumb: React.FC<{
     try {
       const bmp = engine.decodeNpcSprite(graphicsId, 0);
       if (!bmp || bmp.width <= 0 || bmp.height <= 0) return;
-      const tmp = document.createElement('canvas');
-      tmp.width = bmp.width;
-      tmp.height = bmp.height;
-      const tctx = tmp.getContext('2d');
-      if (!tctx) return;
-      tctx.putImageData(
-        new ImageData(new Uint8ClampedArray(bmp.rgba), bmp.width, bmp.height),
-        0,
-        0
-      );
-      const scale = Math.min((size - 4) / bmp.width, (size - 4) / bmp.height, 2);
+      const spCanvas = npcBitmapToCanvas(bmp);
+      const maxScale = size >= 48 ? 3 : 2;
+      const scale = Math.min((size - 6) / bmp.width, (size - 6) / bmp.height, maxScale);
       const dw = Math.max(1, Math.round(bmp.width * scale));
       const dh = Math.max(1, Math.round(bmp.height * scale));
-      ctx.drawImage(tmp, Math.floor((size - dw) / 2), size - dh - 2, dw, dh);
+      const dx = Math.floor((size - dw) / 2);
+      const dy = bmp.height <= bmp.width ? Math.floor((size - dh) / 2) : size - dh - 2;
+      ctx.drawImage(spCanvas, dx, dy, dw, dh);
     } catch {
       // Gracefully leave blank for unsupported graphics IDs
     }
@@ -323,12 +330,29 @@ const NpcSpriteThumb: React.FC<{
         flexShrink: 0,
         borderRadius: 'var(--radius-xs)',
         background: 'var(--bg-app)',
-        border: '1px solid var(--border-default)',
+        border: `1px solid ${borderColor || 'var(--border-default)'}`,
+        boxShadow,
         display: 'block',
       }}
     />
   );
 };
+
+const STATIC_IV_STAT_LABELS: { label: string; short: string; color: string }[] = [
+  { label: 'HP', short: 'HP', color: '#4ade80' },
+  { label: '物攻', short: 'Atk', color: '#fb923c' },
+  { label: '物防', short: 'Def', color: '#facc15' },
+  { label: '特攻', short: 'SpA', color: '#38bdf8' },
+  { label: '特防', short: 'SpD', color: '#a78bfa' },
+  { label: '速度', short: 'Spe', color: '#f472b6' },
+];
+
+const STATIC_IV_PRESETS: { label: string; values: StaticIvsTuple }[] = [
+  { label: '6V 全满', values: [31, 31, 31, 31, 31, 31] },
+  { label: '5V 0攻', values: [31, 0, 31, 31, 31, 31] },
+  { label: '5V 0速', values: [31, 31, 31, 31, 31, 0] },
+  { label: '全随机', values: [null, null, null, null, null, null] },
+];
 
 const STORY_SCENARIO_CARDS: {
   kind: StoryBlockKind;
@@ -366,7 +390,7 @@ const STORY_SCENARIO_CARDS: {
     kind: 'static_legendary',
     emoji: '✨',
     title: '定点神兽/稀有宠',
-    subtitle: '叫声登场开战 + 战后设 Flag 消失',
+    subtitle: '地图实景精灵按A开战 · 定制闪光/性格/个体',
     labelSuffix: 'StaticEncounter',
     usesFlag: true,
   },
@@ -765,8 +789,11 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
   const getNpcGfxCnText = (graphicsId: number): string => {
     if ((graphicsId & 0x4000) !== 0) {
       const spId = graphicsId & 0x0fff;
+      const isShiny = (graphicsId & 0x2000) !== 0;
       const sp = speciesList.find((s) => s.id === spId);
-      return sp ? `定点宝可梦 #${sp.id} ${sp.cn}` : `定点宝可梦 #${spId}`;
+      return sp
+        ? `${isShiny ? '✨闪光' : ''}定点宝可梦 #${sp.id} ${sp.cn}`
+        : `${isShiny ? '✨闪光' : ''}定点宝可梦 #${spId}`;
     }
     const macro = gfxMacroById.get(graphicsId) || `OBJ_${graphicsId}`;
     return getObjGfxCnLabel(graphicsId, macro);
@@ -830,10 +857,104 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
   const [storySpeciesQuery, setStorySpeciesQuery] = useState<string>('');
   const [storySpecies, setStorySpecies] = useState<string>('SPECIES_RAYQUAZA');
   const [storyLevel, setStoryLevel] = useState<number>(50);
+  const [staticShinyMode, setStaticShinyMode] = useState<StaticShinyMode>('random');
+  const [staticNature, setStaticNature] = useState<string>('random');
+  const [staticIvMode, setStaticIvMode] = useState<StaticIvMode>('random');
+  const [staticIvs, setStaticIvs] = useState<StaticIvsTuple>([
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+  ]);
   const [storyBadgeFlag, setStoryBadgeFlag] = useState<string>(
     flagsCatalog.badges[0]?.name || 'FLAG_BADGE01_GET'
   );
   const [storyFlagOverride, setStoryFlagOverride] = useState<string | null>(null);
+
+  const isStaticLegendary = storyKind === 'static_legendary';
+  const effectiveTriggerMode: StoryTriggerMode =
+    isStaticLegendary && storyTriggerMode === 'coord' ? 'spawn_npc' : storyTriggerMode;
+
+  const validSpeciesList = useMemo(
+    () => speciesList.filter((s) => s.id > 0 && s.macro !== 'SPECIES_NONE'),
+    [speciesList]
+  );
+
+  const filteredStorySpecies = useMemo(() => {
+    const q = storySpeciesQuery.trim().toLowerCase();
+    const base = !q
+      ? validSpeciesList.slice(0, 80)
+      : validSpeciesList
+          .filter(
+            (s) =>
+              s.cn.toLowerCase().includes(q) ||
+              s.en.toLowerCase().includes(q) ||
+              s.macro.toLowerCase().includes(q) ||
+              String(s.id) === q
+          )
+          .slice(0, 80);
+    if (!q) {
+      const selected = validSpeciesList.find((s) => s.macro === storySpecies);
+      if (selected && !base.some((s) => s.macro === selected.macro)) {
+        return [selected, ...base];
+      }
+    }
+    return base;
+  }, [storySpecies, storySpeciesQuery, validSpeciesList]);
+
+  const effectiveStorySpecies = useMemo(() => {
+    if (filteredStorySpecies.length === 0) return storySpecies;
+    return filteredStorySpecies.some((s) => s.macro === storySpecies)
+      ? storySpecies
+      : filteredStorySpecies[0].macro;
+  }, [filteredStorySpecies, storySpecies]);
+
+  const selectedSpeciesEntry = useMemo<SpeciesEntry | null>(() => {
+    return (
+      validSpeciesList.find((s) => s.macro === effectiveStorySpecies) ??
+      validSpeciesList.find((s) => s.macro === storySpecies) ??
+      validSpeciesList.find((s) => s.macro === 'SPECIES_RAYQUAZA') ??
+      validSpeciesList[0] ??
+      null
+    );
+  }, [effectiveStorySpecies, storySpecies, validSpeciesList]);
+
+  const selectedSpeciesId = selectedSpeciesEntry?.id ?? 384;
+  const staticSpeciesGraphicsId =
+    (staticShinyMode === 'always' ? 0x6000 : 0x4000) | (selectedSpeciesId & 0x0fff);
+  const staticSpeciesSuffix = (
+    selectedSpeciesEntry?.macro ||
+    effectiveStorySpecies ||
+    'SPECIES_RAYQUAZA'
+  ).replace(/^SPECIES_/, '');
+  const staticOverworldMacro =
+    staticShinyMode === 'always'
+      ? `OBJ_EVENT_GFX_SPECIES_SHINY(${staticSpeciesSuffix})`
+      : `OBJ_EVENT_GFX_SPECIES(${staticSpeciesSuffix})`;
+
+  const updateStaticIvAt = (idx: number, rawValue: string) => {
+    const trimmed = rawValue.trim();
+    let nextVal: number | null = null;
+    if (trimmed !== '') {
+      const parsed = parseInt(trimmed, 10);
+      if (!Number.isNaN(parsed)) {
+        nextVal = Math.max(0, Math.min(31, parsed));
+      }
+    }
+    setStaticIvs((prev) => {
+      const next: StaticIvsTuple = [...prev] as StaticIvsTuple;
+      next[idx] = nextVal;
+      return next;
+    });
+  };
+
+  const hasCustomStaticConfig =
+    staticShinyMode !== 'random' ||
+    staticNature !== 'random' ||
+    staticIvMode === '6v' ||
+    (staticIvMode === 'custom' && staticIvs.some((v) => v !== null));
 
   // Derived active map trigger coordinates & target NPC
   const triggerX =
@@ -876,11 +997,11 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
 
   const effectiveStoryNpcSymbol = useMemo(() => {
     if (storyNpcSymbolManual) return storyNpcSymbol;
-    if (storyTriggerMode === 'bind_npc' && targetNpcRecommendedSym) {
+    if (effectiveTriggerMode === 'bind_npc' && targetNpcRecommendedSym) {
       return targetNpcRecommendedSym;
     }
     if (
-      storyTriggerMode === 'coord' &&
+      effectiveTriggerMode === 'coord' &&
       storyKind === 'npc_approach' &&
       activeMap.objectEvents.length > 0
     ) {
@@ -889,10 +1010,10 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     return storyNpcSymbol;
   }, [
     activeMap.objectEvents,
+    effectiveTriggerMode,
     storyKind,
     storyNpcSymbol,
     storyNpcSymbolManual,
-    storyTriggerMode,
     targetNpcRecommendedSym,
   ]);
 
@@ -1001,6 +1122,8 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     return spawnGfxCatalog[0]?.id ?? engine.getCustomNpcSlotId(1);
   }, [engine, spawnGfxCatalog, storySpawnGfxId]);
 
+  const effectiveGraphicsId = isStaticLegendary ? staticSpeciesGraphicsId : effectiveSpawnGfxId;
+
   const effectiveStoryPortraitSlotId = useMemo(() => {
     if (
       storyPortraitSlotId > 0 &&
@@ -1012,14 +1135,14 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
   }, [enabledPortraits, storyPortraitSlotId]);
 
   const activeAutoMatchedPortrait = useMemo<DialoguePortraitEntry | null>(() => {
-    if (storyTriggerMode === 'bind_npc' && targetNpc) {
+    if (effectiveTriggerMode === 'bind_npc' && targetNpc) {
       return portraitByGraphicsId.get(targetNpc.graphicsId) ?? null;
     }
-    if (storyTriggerMode === 'spawn_npc') {
+    if (effectiveTriggerMode === 'spawn_npc' && !isStaticLegendary) {
       return portraitByGraphicsId.get(effectiveSpawnGfxId) ?? null;
     }
     return null;
-  }, [effectiveSpawnGfxId, portraitByGraphicsId, storyTriggerMode, targetNpc]);
+  }, [effectiveSpawnGfxId, effectiveTriggerMode, isStaticLegendary, portraitByGraphicsId, targetNpc]);
 
   const tileOverlapWarp = useMemo(
     () => activeMap.warps.some((w) => w.x === triggerX && w.y === triggerY),
@@ -1049,7 +1172,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     storyMapNaturalW < 260 ? Math.min(320, storyMapNaturalW * 2) : undefined;
 
   useEffect(() => {
-    if (tab !== 'story' || storyTriggerMode === 'script_only') return;
+    if (tab !== 'story' || effectiveTriggerMode === 'script_only') return;
     const canvas = storyCanvasRef.current;
     if (!canvas) return;
     const base = getOrRenderBaseMapCanvas(activeMap);
@@ -1066,6 +1189,46 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
       storyKind === 'npc_approach'
         ? findNpcIndexBySymbol(activeMap.objectEvents, effectiveStoryNpcSymbol)
         : -1;
+
+    // Pre-decode existing map NPC/Pokémon sprites once per effect run (cached offscreen canvases)
+    const existingNpcSprites: ({ canvas: HTMLCanvasElement; width: number; height: number } | null)[] =
+      activeMap.objectEvents.map((ev) => {
+        try {
+          let bmp = engine.decodeNpcSprite(ev.graphicsId, ev.movementType);
+          if (!bmp && ev.graphicsId >= 240 && ev.graphicsId < 256) {
+            bmp = engine.decodeNpcSprite(0, ev.movementType);
+          }
+          if (bmp && bmp.width > 0 && bmp.height > 0) {
+            return { canvas: npcBitmapToCanvas(bmp), width: bmp.width, height: bmp.height };
+          }
+        } catch {
+          // Gracefully fall back to marker box
+        }
+        return null;
+      });
+
+    // Sort existing NPC indices by Y ascending so lower sprites naturally overlap upper ones
+    const sortedNpcIndices = activeMap.objectEvents
+      .map((_, idx) => idx)
+      .sort((a, b) => activeMap.objectEvents[a].y - activeMap.objectEvents[b].y);
+
+    // Pre-decode target spawn preview sprite (real Pokémon or new NPC)
+    let spawnPreviewSprite: { canvas: HTMLCanvasElement; width: number; height: number } | null =
+      null;
+    if (effectiveTriggerMode === 'spawn_npc') {
+      try {
+        const bmp = engine.decodeNpcSprite(effectiveGraphicsId, 0);
+        if (bmp && bmp.width > 0 && bmp.height > 0) {
+          spawnPreviewSprite = {
+            canvas: npcBitmapToCanvas(bmp),
+            width: bmp.width,
+            height: bmp.height,
+          };
+        }
+      } catch {
+        spawnPreviewSprite = null;
+      }
+    }
 
     let rafId = 0;
     const drawFrame = (nowMs: number) => {
@@ -1109,35 +1272,77 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
         ctx.fillText(tag, rx + tilePx / 2, ry + tilePx / 2);
       }
 
-      // 3. Existing NPCs: amber boxes + N1, N2...
-      for (let i = 0; i < activeMap.objectEvents.length; i++) {
+      // 3. Existing NPCs & Static Pokémon: real pixel sprites (bottom-centered on tile) + compact N# tag
+      for (let s = 0; s < sortedNpcIndices.length; s++) {
+        const i = sortedNpcIndices[s];
         const ev = activeMap.objectEvents[i];
         const rx = ev.x * tilePx;
         const ry = ev.y * tilePx;
         const isSelectedBindNpc =
-          storyTriggerMode === 'bind_npc' && i === effectiveTargetNpcIdx;
+          effectiveTriggerMode === 'bind_npc' && i === effectiveTargetNpcIdx;
         const isApproachNpc = i === approachingNpcIdx;
+        const sprite = existingNpcSprites[i];
 
-        ctx.fillStyle = isSelectedBindNpc
-          ? 'rgba(16, 185, 129, 0.52)'
-          : 'rgba(245, 158, 11, 0.45)';
-        ctx.fillRect(rx, ry, tilePx, tilePx);
-        ctx.strokeStyle = isSelectedBindNpc
-          ? '#34d399'
-          : isApproachNpc
-            ? '#6ee7b7'
-            : '#fbbf24';
-        ctx.lineWidth = isSelectedBindNpc ? 2 : 1.5;
-        ctx.strokeRect(rx + 0.5, ry + 0.5, tilePx - 1, tilePx - 1);
+        if (sprite) {
+          // Subtle tile anchor outline beneath sprite
+          ctx.fillStyle = isSelectedBindNpc
+            ? 'rgba(16, 185, 129, 0.38)'
+            : 'rgba(245, 158, 11, 0.22)';
+          ctx.fillRect(rx, ry, tilePx, tilePx);
+          ctx.strokeStyle = isSelectedBindNpc
+            ? '#34d399'
+            : isApproachNpc
+              ? '#6ee7b7'
+              : 'rgba(251, 191, 36, 0.85)';
+          ctx.lineWidth = isSelectedBindNpc ? 2 : 1;
+          ctx.strokeRect(rx + 0.5, ry + 0.5, tilePx - 1, tilePx - 1);
 
-        const tag = `N${i + 1}`;
-        ctx.font = `700 ${labelFontSize}px JetBrains Mono, monospace`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.82)';
-        ctx.fillText(tag, rx + tilePx / 2 + 0.8, ry + tilePx / 2 + 0.8);
-        ctx.fillStyle = '#ffffff';
-        ctx.fillText(tag, rx + tilePx / 2, ry + tilePx / 2);
+          const drawScale = Math.max(
+            tilePx / 16,
+            Math.min(1, 12 / Math.max(sprite.width, sprite.height))
+          );
+          const drawW = Math.max(1, Math.round(sprite.width * drawScale));
+          const drawH = Math.max(1, Math.round(sprite.height * drawScale));
+          const dx = Math.round(rx + (tilePx - drawW) / 2);
+          const dy = Math.round(ry + tilePx - drawH);
+          ctx.drawImage(sprite.canvas, dx, dy, drawW, drawH);
+
+          // Compact N# badge in bottom-right of tile so sprite face stays unobstructed
+          const tag = `N${i + 1}`;
+          const microFont = Math.max(6.5, Math.min(8.5, Math.floor(tilePx * 0.52)));
+          ctx.save();
+          ctx.font = `700 ${microFont}px JetBrains Mono, monospace`;
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'bottom';
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
+          ctx.strokeText(tag, rx + tilePx - 0.5, ry + tilePx);
+          ctx.fillStyle = isSelectedBindNpc ? '#a7f3d0' : '#fef08a';
+          ctx.fillText(tag, rx + tilePx - 0.5, ry + tilePx);
+          ctx.restore();
+        } else {
+          // Graceful fallback: amber marker box + N#
+          ctx.fillStyle = isSelectedBindNpc
+            ? 'rgba(16, 185, 129, 0.52)'
+            : 'rgba(245, 158, 11, 0.45)';
+          ctx.fillRect(rx, ry, tilePx, tilePx);
+          ctx.strokeStyle = isSelectedBindNpc
+            ? '#34d399'
+            : isApproachNpc
+              ? '#6ee7b7'
+              : '#fbbf24';
+          ctx.lineWidth = isSelectedBindNpc ? 2 : 1.5;
+          ctx.strokeRect(rx + 0.5, ry + 0.5, tilePx - 1, tilePx - 1);
+
+          const tag = `N${i + 1}`;
+          ctx.font = `700 ${labelFontSize}px JetBrains Mono, monospace`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.82)';
+          ctx.fillText(tag, rx + tilePx / 2 + 0.8, ry + tilePx / 2 + 0.8);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(tag, rx + tilePx / 2, ry + tilePx / 2);
+        }
       }
 
       // 4. Direction Preview Arrow (camera_pan / npc_approach / badge_guard step-back)
@@ -1145,7 +1350,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
         let origX = triggerX;
         let origY = triggerY;
         if (storyKind === 'camera_pan') {
-          if (storyTriggerMode === 'bind_npc' && targetNpc) {
+          if (effectiveTriggerMode === 'bind_npc' && targetNpc) {
             origX = targetNpc.x;
             origY = targetNpc.y;
           }
@@ -1153,7 +1358,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
           if (approachingNpcIdx >= 0) {
             origX = activeMap.objectEvents[approachingNpcIdx].x;
             origY = activeMap.objectEvents[approachingNpcIdx].y;
-          } else if (storyTriggerMode === 'bind_npc' && targetNpc) {
+          } else if (effectiveTriggerMode === 'bind_npc' && targetNpc) {
             origX = targetNpc.x;
             origY = targetNpc.y;
           }
@@ -1220,7 +1425,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
           '#6ee7b7',
           '#ecfdf5'
         );
-      } else if (storyKind === 'badge_guard' && storyTriggerMode === 'coord') {
+      } else if (storyKind === 'badge_guard' && effectiveTriggerMode === 'coord') {
         const rev = REVERSE_MOVE_DIR[storyDirection];
         const [dx, dy] = DIR_DELTA[rev];
         const backX = Math.max(0, Math.min(activeMap.width - 1, triggerX + dx));
@@ -1242,8 +1447,8 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
         }
       }
 
-      // 5. Active Pulsing Marker: selected NPC (bind_npc) OR selected tile crosshair (coord / spawn_npc)
-      if (storyTriggerMode === 'bind_npc' && targetNpc) {
+      // 5. Active Pulsing Marker & Real Sprite Preview at Target Tile
+      if (effectiveTriggerMode === 'bind_npc' && targetNpc) {
         const cx = targetNpc.x * tilePx + tilePx / 2;
         const cy = targetNpc.y * tilePx + tilePx / 2;
         const radius = tilePx * (0.72 + pulse * 0.5);
@@ -1271,17 +1476,130 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
           'rgba(180, 83, 9, 0.94)',
           '#fde68a'
         );
-      } else if (storyTriggerMode === 'coord' || storyTriggerMode === 'spawn_npc') {
+      } else if (effectiveTriggerMode === 'spawn_npc') {
         const rx = triggerX * tilePx;
         const ry = triggerY * tilePx;
         const cx = rx + tilePx / 2;
         const cy = ry + tilePx / 2;
-        const isCoord = storyTriggerMode === 'coord';
-        const mainColor = isCoord ? '#2dd4bf' : '#f87171';
-        const softFill = isCoord ? 'rgba(20, 184, 166, 0.36)' : 'rgba(239, 68, 68, 0.36)';
-        const pulseRgba = isCoord
-          ? `rgba(45, 212, 191, ${0.95 - pulse * 0.45})`
+        const isAlwaysShiny = isStaticLegendary && staticShinyMode === 'always';
+
+        const mainColor = isStaticLegendary
+          ? isAlwaysShiny
+            ? '#fde047'
+            : '#34d399'
+          : '#f87171';
+        const softFill = isStaticLegendary
+          ? isAlwaysShiny
+            ? `rgba(250, 204, 21, ${0.24 + pulse * 0.16})`
+            : `rgba(16, 185, 129, ${0.24 + pulse * 0.16})`
+          : `rgba(239, 68, 68, ${0.24 + pulse * 0.14})`;
+        const pulseRgba = isStaticLegendary
+          ? isAlwaysShiny
+            ? `rgba(253, 224, 71, ${0.95 - pulse * 0.45})`
+            : `rgba(52, 211, 153, ${0.95 - pulse * 0.45})`
           : `rgba(248, 113, 113, ${0.95 - pulse * 0.45})`;
+
+        // Breathing tile selection frame + pulsing halo ring
+        ctx.save();
+        ctx.fillStyle = softFill;
+        ctx.fillRect(rx, ry, tilePx, tilePx);
+        ctx.strokeStyle = mainColor;
+        ctx.lineWidth = 1.6 + pulse * 0.9;
+        ctx.strokeRect(rx + 0.5, ry + 0.5, tilePx - 1, tilePx - 1);
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, tilePx * (0.72 + pulse * 0.52), 0, Math.PI * 2);
+        ctx.strokeStyle = pulseRgba;
+        ctx.lineWidth = Math.max(1.8, tilePx * 0.16);
+        ctx.stroke();
+        ctx.restore();
+
+        let badgeAnchorY = ry - 2;
+        if (spawnPreviewSprite) {
+          const drawScale = Math.max(
+            tilePx / 16,
+            Math.min(1, 14 / Math.max(spawnPreviewSprite.width, spawnPreviewSprite.height))
+          );
+          const drawW = Math.max(1, Math.round(spawnPreviewSprite.width * drawScale));
+          const drawH = Math.max(1, Math.round(spawnPreviewSprite.height * drawScale));
+          const dx = Math.round(rx + (tilePx - drawW) / 2);
+          const dy = Math.round(ry + tilePx - drawH);
+          badgeAnchorY = Math.min(ry, dy) - 2;
+
+          ctx.save();
+          ctx.shadowColor = isStaticLegendary
+            ? isAlwaysShiny
+              ? 'rgba(250, 204, 21, 0.92)'
+              : 'rgba(52, 211, 153, 0.85)'
+            : 'rgba(248, 113, 113, 0.85)';
+          ctx.shadowBlur = 4 + pulse * 5;
+          ctx.drawImage(spawnPreviewSprite.canvas, dx, dy, drawW, drawH);
+          ctx.restore();
+
+          // Twinkling golden sparkle glints when Always Shiny is enabled
+          if (isAlwaysShiny) {
+            ctx.save();
+            const sparkA = 0.45 + 0.55 * Math.sin(nowMs / 160);
+            const sparkB = 0.45 + 0.55 * Math.cos(nowMs / 195);
+            const drawGlint = (sx: number, sy: number, r: number, alpha: number) => {
+              ctx.fillStyle = `rgba(254, 240, 138, ${alpha})`;
+              ctx.fillRect(Math.round(sx - r), Math.round(sy), Math.round(r * 2 + 1), 1);
+              ctx.fillRect(Math.round(sx), Math.round(sy - r), 1, Math.round(r * 2 + 1));
+            };
+            drawGlint(dx + drawW - 1, dy + 2, 2, sparkA);
+            drawGlint(dx + 1, dy + Math.max(2, drawH * 0.35), 1.5, sparkB);
+            ctx.restore();
+          }
+        } else {
+          // Fallback crosshair when sprite bitmap is unavailable
+          ctx.save();
+          const arm = Math.max(5, tilePx * 0.68);
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.moveTo(cx - arm, cy);
+          ctx.lineTo(cx + arm, cy);
+          ctx.moveTo(cx, cy - arm);
+          ctx.lineTo(cx, cy + arm);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        if (isStaticLegendary) {
+          const monName =
+            selectedSpeciesEntry?.cn || effectiveStorySpecies.replace(/^SPECIES_/, '');
+          const pillText = `${isAlwaysShiny ? '✨ ' : ''}${monName} Lv.${storyLevel}`;
+          drawCanvasPillBadge(
+            ctx,
+            pillText,
+            cx,
+            badgeAnchorY,
+            canvas.width,
+            canvas.height,
+            isAlwaysShiny ? 'rgba(161, 98, 7, 0.95)' : 'rgba(6, 95, 70, 0.95)',
+            isAlwaysShiny ? '#fde047' : '#6ee7b7',
+            isAlwaysShiny ? '#fef9c3' : '#ecfdf5'
+          );
+        } else {
+          drawCanvasPillBadge(
+            ctx,
+            `➕ (${triggerX},${triggerY})`,
+            cx,
+            badgeAnchorY,
+            canvas.width,
+            canvas.height,
+            'rgba(185, 28, 28, 0.94)',
+            '#fecaca'
+          );
+        }
+      } else if (effectiveTriggerMode === 'coord') {
+        const rx = triggerX * tilePx;
+        const ry = triggerY * tilePx;
+        const cx = rx + tilePx / 2;
+        const cy = ry + tilePx / 2;
+        const mainColor = '#2dd4bf';
+        const softFill = 'rgba(20, 184, 166, 0.36)';
+        const pulseRgba = `rgba(45, 212, 191, ${0.95 - pulse * 0.45})`;
 
         ctx.save();
         ctx.fillStyle = softFill;
@@ -1311,13 +1629,13 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
 
         drawCanvasPillBadge(
           ctx,
-          `${isCoord ? '🎯' : '➕'} (${triggerX},${triggerY})`,
+          `🎯 (${triggerX},${triggerY})`,
           cx,
           cy - tilePx * 0.6,
           canvas.width,
           canvas.height,
-          isCoord ? 'rgba(13, 148, 136, 0.94)' : 'rgba(185, 28, 28, 0.94)',
-          isCoord ? '#99f6e4' : '#fecaca'
+          'rgba(13, 148, 136, 0.94)',
+          '#99f6e4'
         );
       }
 
@@ -1330,12 +1648,19 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     };
   }, [
     activeMap,
+    effectiveGraphicsId,
     effectiveStoryNpcSymbol,
+    effectiveStorySpecies,
     effectiveTargetNpcIdx,
+    effectiveTriggerMode,
+    engine,
+    isStaticLegendary,
+    selectedSpeciesEntry,
+    staticShinyMode,
     storyDirection,
     storyKind,
+    storyLevel,
     storySteps,
-    storyTriggerMode,
     tab,
     targetNpc,
     triggerX,
@@ -1355,9 +1680,13 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     const tx = Math.max(0, Math.min(Math.max(0, activeMap.width - 1), Math.floor(px / tilePx)));
     const ty = Math.max(0, Math.min(Math.max(0, activeMap.height - 1), Math.floor(py / tilePx)));
 
-    if (storyTriggerMode === 'bind_npc') {
+    if (effectiveTriggerMode === 'bind_npc') {
       if (activeMap.objectEvents.length === 0) {
-        onNotify('当前地图暂无 NPC，可切换为「新放一个 NPC」或「踩格自动触发」模式！');
+        onNotify(
+          isStaticLegendary
+            ? '当前地图暂无已有对象，请切换为「✨ 地图放置实景精灵」模式直接放下定点精灵！'
+            : '当前地图暂无 NPC，可切换为「新放一个 NPC」或「踩格自动触发」模式！'
+        );
         return;
       }
       let hitIdx = activeMap.objectEvents.findIndex((ev) => ev.x === tx && ev.y === ty);
@@ -1377,22 +1706,29 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
       if (hitIdx >= 0) {
         const hitNpc = activeMap.objectEvents[hitIdx];
         setPickedNpcIdx(hitIdx);
-        onNotify(`🧑 已选中 NPC #${hitIdx + 1} (${hitNpc.x}, ${hitNpc.y})`);
+        onNotify(`🧑 已选中对象 #${hitIdx + 1} (${hitNpc.x}, ${hitNpc.y})`);
       } else {
         onNotify(
-          `坐标 (${tx}, ${ty}) 上没有 NPC，请点击黄色 N1/N2 图标（或切换为「踩格触发 / 新放 NPC」）！`
+          isStaticLegendary
+            ? `坐标 (${tx}, ${ty}) 上没有对象，请点击已有角色/精灵（或切换为「✨ 地图放置实景精灵」）！`
+            : `坐标 (${tx}, ${ty}) 上没有 NPC，请点击地图上的角色（或切换为「踩格触发 / 新放 NPC」）！`
         );
       }
       return;
     }
 
-    if (storyTriggerMode === 'coord' || storyTriggerMode === 'spawn_npc') {
+    if (effectiveTriggerMode === 'coord' || effectiveTriggerMode === 'spawn_npc') {
       setTriggerCoord(tx, ty);
-      onNotify(
-        storyTriggerMode === 'coord'
-          ? `🎯 踩格触发点已设为 (${tx}, ${ty})`
-          : `➕ 新 NPC 放置坐标已设为 (${tx}, ${ty})`
-      );
+      if (effectiveTriggerMode === 'coord') {
+        onNotify(`🎯 踩格触发点已设为 (${tx}, ${ty})`);
+      } else if (isStaticLegendary) {
+        const monName = selectedSpeciesEntry?.cn || effectiveStorySpecies.replace(/^SPECIES_/, '');
+        onNotify(
+          `${staticShinyMode === 'always' ? '✨ 闪光' : '🐾 '}${monName} Lv.${storyLevel} 实景站位已移至 (${tx}, ${ty})`
+        );
+      } else {
+        onNotify(`➕ 新 NPC 放置坐标已设为 (${tx}, ${ty})`);
+      }
     }
   };
 
@@ -1414,35 +1750,6 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
 
   const effectiveStoryLabel =
     storyLabelOverride !== null ? storyLabelOverride : defaultStoryLabel;
-
-  const filteredStorySpecies = useMemo(() => {
-    const q = storySpeciesQuery.trim().toLowerCase();
-    const base = !q
-      ? speciesList.slice(0, 80)
-      : speciesList
-          .filter(
-            (s) =>
-              s.cn.toLowerCase().includes(q) ||
-              s.en.toLowerCase().includes(q) ||
-              s.macro.toLowerCase().includes(q) ||
-              String(s.id) === q
-          )
-          .slice(0, 80);
-    if (!q) {
-      const selected = speciesList.find((s) => s.macro === storySpecies);
-      if (selected && !base.some((s) => s.macro === selected.macro)) {
-        return [selected, ...base];
-      }
-    }
-    return base;
-  }, [speciesList, storySpecies, storySpeciesQuery]);
-
-  const effectiveStorySpecies = useMemo(() => {
-    if (filteredStorySpecies.length === 0) return storySpecies;
-    return filteredStorySpecies.some((s) => s.macro === storySpecies)
-      ? storySpecies
-      : filteredStorySpecies[0].macro;
-  }, [filteredStorySpecies, storySpecies]);
 
   const filteredYesNoItems = useMemo(() => {
     const q = storyYesNoItemQuery.trim().toLowerCase();
@@ -1512,7 +1819,11 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
       badgeFlag: storyBadgeFlag,
       portraitSlotId:
         effectiveStoryPortraitSlotId > 0 ? effectiveStoryPortraitSlotId : undefined,
-      oneTimeCoordVar: storyTriggerMode === 'coord' ? selectedCoordVar.name : undefined,
+      oneTimeCoordVar: effectiveTriggerMode === 'coord' ? selectedCoordVar.name : undefined,
+      staticShinyMode: storyKind === 'static_legendary' ? staticShinyMode : undefined,
+      staticNature: storyKind === 'static_legendary' ? staticNature : undefined,
+      staticIvMode: storyKind === 'static_legendary' ? staticIvMode : undefined,
+      staticIvs: storyKind === 'static_legendary' ? staticIvs : undefined,
     });
   }, [
     activeMap.name,
@@ -1522,7 +1833,12 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     effectiveStoryNpcSymbol,
     effectiveStoryPortraitSlotId,
     effectiveStorySpecies,
+    effectiveTriggerMode,
     selectedCoordVar.name,
+    staticIvMode,
+    staticIvs,
+    staticNature,
+    staticShinyMode,
     storyAfterText,
     storyAlreadyDoneText,
     storyBadgeFlag,
@@ -1535,7 +1851,6 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     storyLevel,
     storyNoText,
     storySteps,
-    storyTriggerMode,
     storyYesNoItem,
     storyYesNoItemQty,
     storyYesText,
@@ -1580,6 +1895,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
       setStoryYesText('太好了！愿你的冒险一路顺风！');
       setStoryNoText('没关系，随时需要再回来找我吧！');
     } else if (nextKind === 'static_legendary') {
+      setStoryTriggerMode((prev) => (prev === 'bind_npc' ? 'bind_npc' : 'spawn_npc'));
       setStoryIntroText('咕嗷嗷嗷——！传说中的宝可梦发出了震天怒吼！');
     } else if (nextKind === 'badge_guard') {
       setStoryBlockedText('前方非常危险！请先拿到道馆徽章再来挑战吧！');
@@ -1606,7 +1922,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     const shouldSetNpcFlag =
       storyKind === 'static_legendary' || (storyKind === 'one_time_gift' && storyHideGiftNpc);
 
-    if (storyTriggerMode === 'coord') {
+    if (effectiveTriggerMode === 'coord') {
       const desc = `在 (${triggerX}, ${triggerY}) 放置踩点剧情「${currentScenarioMeta.title}」(${cleanLbl})`;
       if (onPlaceCoordTriggerOnActiveMap) {
         onPlaceCoordTriggerOnActiveMap({
@@ -1633,9 +1949,13 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
       return;
     }
 
-    if (storyTriggerMode === 'bind_npc') {
+    if (effectiveTriggerMode === 'bind_npc') {
       if (effectiveTargetNpcIdx < 0 || !targetNpc) {
-        onNotify('当前地图暂无可绑定的 NPC，请切换为「新放一个 NPC」或「踩格自动触发」模式！');
+        onNotify(
+          isStaticLegendary
+            ? '当前地图暂无可绑定的对象，请切换为「✨ 地图放置实景精灵」模式直接放下定点精灵！'
+            : '当前地图暂无可绑定的 NPC，请切换为「新放一个 NPC」或「踩格自动触发」模式！'
+        );
         return;
       }
       const desc = `写入剧情「${currentScenarioMeta.title}」并绑定至 NPC #${effectiveTargetNpcIdx + 1} (${cleanLbl})`;
@@ -1661,15 +1981,24 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
       return;
     }
 
-    if (storyTriggerMode === 'spawn_npc') {
-      const desc = `在 (${triggerX}, ${triggerY}) 新建 NPC 并绑定剧情「${currentScenarioMeta.title}」(${cleanLbl})`;
+    if (effectiveTriggerMode === 'spawn_npc') {
+      const commitGraphicsId =
+        storyKind === 'static_legendary'
+          ? (staticShinyMode === 'always' ? 0x6000 : 0x4000) | (selectedSpeciesId & 0x0fff)
+          : effectiveSpawnGfxId;
+      const monName = selectedSpeciesEntry?.cn || effectiveStorySpecies.replace(/^SPECIES_/, '');
+      const shinyTag = staticShinyMode === 'always' ? '✨闪光' : '';
+      const desc =
+        storyKind === 'static_legendary'
+          ? `在 (${triggerX}, ${triggerY}) 放置定点精灵「${shinyTag}${monName} Lv.${storyLevel}」(${cleanLbl})`
+          : `在 (${triggerX}, ${triggerY}) 新建 NPC 并绑定剧情「${currentScenarioMeta.title}」(${cleanLbl})`;
       if (onSpawnNpcWithScriptOnActiveMap) {
         onSpawnNpcWithScriptOnActiveMap({
           scriptSnippet: generatedStoryCode,
           scriptLabel: cleanLbl,
           x: triggerX,
           y: triggerY,
-          graphicsId: effectiveSpawnGfxId,
+          graphicsId: commitGraphicsId,
           flagSymbol: shouldSetNpcFlag ? effectiveStoryFlag : undefined,
           description: desc,
         });
@@ -2622,36 +2951,62 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                     [
                       {
                         mode: 'coord' as StoryTriggerMode,
+                        disabled: isStaticLegendary,
                         icon: <Crosshair size={13} style={{ flexShrink: 0 }} />,
-                        title: '🎯 踩格自动触发 (Coord)',
-                        sub: '走到 (x, y) 立即自动触发',
+                        title: isStaticLegendary
+                          ? '🚫 踩格自动触发 (定点禁用)'
+                          : '🎯 踩格自动触发 (Coord)',
+                        sub: isStaticLegendary
+                          ? '定点精灵不踩格，改用实体精灵按 A 对话'
+                          : '走到 (x, y) 立即自动触发',
                       },
                       {
                         mode: 'bind_npc' as StoryTriggerMode,
+                        disabled: false,
                         icon: <Users size={13} style={{ flexShrink: 0 }} />,
-                        title: '🧑 绑定本图已有 NPC',
-                        sub: `点选黄色 NPC 绑定 (${activeMap.objectEvents.length}个)`,
+                        title: isStaticLegendary ? '🧑 绑定本图已有对象' : '🧑 绑定本图已有 NPC',
+                        sub: isStaticLegendary
+                          ? `给已有 NPC/精灵绑定定点战 (${activeMap.objectEvents.length}个)`
+                          : `点选地图 NPC 绑定 (${activeMap.objectEvents.length}个)`,
                       },
                       {
                         mode: 'spawn_npc' as StoryTriggerMode,
-                        icon: <UserPlus size={13} style={{ flexShrink: 0 }} />,
-                        title: '➕ 新放 NPC 并绑定',
-                        sub: '选格放新人物 + 自动绑脚本',
+                        disabled: false,
+                        icon: isStaticLegendary ? (
+                          <Sparkles
+                            size={13}
+                            color={staticShinyMode === 'always' ? '#fde047' : '#34d399'}
+                            style={{ flexShrink: 0 }}
+                          />
+                        ) : (
+                          <UserPlus size={13} style={{ flexShrink: 0 }} />
+                        ),
+                        title: isStaticLegendary
+                          ? '🐾 地图放置实景精灵（推荐）'
+                          : '➕ 新放 NPC 并绑定',
+                        sub: isStaticLegendary
+                          ? `放下${selectedSpeciesEntry?.cn || '宝可梦'}像素行走图 · 按 A 开战`
+                          : '选格放新人物 + 自动绑脚本',
                       },
                       {
                         mode: 'script_only' as StoryTriggerMode,
+                        disabled: false,
                         icon: <Code2 size={13} style={{ flexShrink: 0 }} />,
                         title: '📄 仅写 scripts.inc',
                         sub: '高级模式，不改动地图事件',
                       },
                     ] as const
                   ).map((item) => {
-                    const active = storyTriggerMode === item.mode;
+                    const active = effectiveTriggerMode === item.mode;
                     return (
                       <button
                         key={item.mode}
                         type="button"
-                        onClick={() => setStoryTriggerMode(item.mode)}
+                        disabled={item.disabled}
+                        onClick={() => {
+                          if (item.disabled) return;
+                          setStoryTriggerMode(item.mode);
+                        }}
                         style={{
                           textAlign: 'left',
                           padding: '8px 9px',
@@ -2659,9 +3014,14 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           border: active
                             ? '1.5px solid var(--accent-jade-bright)'
                             : '1px solid var(--border-default)',
-                          background: active ? 'var(--bg-active)' : 'var(--bg-elevated)',
-                          color: 'var(--text-primary)',
-                          cursor: 'pointer',
+                          background: item.disabled
+                            ? 'var(--bg-app)'
+                            : active
+                              ? 'var(--bg-active)'
+                              : 'var(--bg-elevated)',
+                          color: item.disabled ? 'var(--text-muted)' : 'var(--text-primary)',
+                          opacity: item.disabled ? 0.48 : 1,
+                          cursor: item.disabled ? 'not-allowed' : 'pointer',
                           display: 'flex',
                           flexDirection: 'column',
                           gap: 3,
@@ -2684,7 +3044,11 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                         <span
                           style={{
                             fontSize: 10.5,
-                            color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            color: item.disabled
+                              ? 'var(--text-muted)'
+                              : active
+                                ? 'var(--text-primary)'
+                                : 'var(--text-secondary)',
                             lineHeight: 1.3,
                           }}
                         >
@@ -2695,8 +3059,39 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                   })}
                 </div>
 
+                {/* Prominent Static Legendary Overworld Notice Banner */}
+                {isStaticLegendary && (
+                  <div
+                    style={{
+                      padding: '8px 11px',
+                      borderRadius: 'var(--radius-xs)',
+                      background:
+                        'linear-gradient(135deg, hsla(156, 68%, 41%, 0.16), hsla(45, 93%, 54%, 0.12))',
+                      border:
+                        staticShinyMode === 'always'
+                          ? '1px solid hsla(45, 93%, 58%, 0.48)'
+                          : '1px solid hsla(156, 74%, 52%, 0.42)',
+                      color: 'var(--text-primary)',
+                      fontSize: 12,
+                      lineHeight: 1.45,
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 8,
+                    }}
+                  >
+                    <Sparkles
+                      size={15}
+                      color={staticShinyMode === 'always' ? '#fde047' : '#34d399'}
+                      style={{ flexShrink: 0, marginTop: 2 }}
+                    />
+                    <div style={{ minWidth: 0 }}>
+                      🐾 定点精灵采用「地图实体精灵 · 按 A 对话触发」（不会踩格子隐形触发），精灵的真实像素行走图会直接出现在地图指定坐标！
+                    </div>
+                  </div>
+                )}
+
                 {/* Live Interactive Map Canvas + Mode Controls */}
-                {storyTriggerMode === 'script_only' ? (
+                {effectiveTriggerMode === 'script_only' ? (
                   <div
                     style={{
                       padding: '10px 12px',
@@ -2716,21 +3111,32 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                       ，不会修改本图的 NPC 或踩格触发器。
                     </span>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        style={WRAP_BTN_STYLE}
-                        onClick={() => setStoryTriggerMode('coord')}
-                      >
-                        🎯 改用踩格触发
-                      </button>
+                      {isStaticLegendary ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          style={WRAP_BTN_STYLE}
+                          onClick={() => setStoryTriggerMode('spawn_npc')}
+                        >
+                          🐾 改用地图放置实景精灵
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          style={WRAP_BTN_STYLE}
+                          onClick={() => setStoryTriggerMode('coord')}
+                        >
+                          🎯 改用踩格触发
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-sm"
                         style={WRAP_BTN_STYLE}
                         onClick={() => setStoryTriggerMode('bind_npc')}
                       >
-                        🧑 改绑已有 NPC
+                        🧑 {isStaticLegendary ? '改绑本图已有对象' : '改绑已有 NPC'}
                       </button>
                     </div>
                   </div>
@@ -2765,19 +3171,27 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           <MapPin
                             size={13}
                             color={
-                              storyTriggerMode === 'coord'
+                              effectiveTriggerMode === 'coord'
                                 ? '#2dd4bf'
-                                : storyTriggerMode === 'spawn_npc'
-                                  ? '#f87171'
+                                : effectiveTriggerMode === 'spawn_npc'
+                                  ? isStaticLegendary
+                                    ? staticShinyMode === 'always'
+                                      ? '#fde047'
+                                      : '#34d399'
+                                    : '#f87171'
                                   : '#fbbf24'
                             }
                             style={{ verticalAlign: -2, marginRight: 4 }}
                           />
-                          {storyTriggerMode === 'coord'
+                          {effectiveTriggerMode === 'coord'
                             ? '实景选点：点击地图任意格子放置踩格触发器'
-                            : storyTriggerMode === 'spawn_npc'
-                              ? '实景选点：点击地图任意格子放置新 NPC'
-                              : '实景选人：点击地图黄色 N1/N2 图标选中 NPC'}
+                            : effectiveTriggerMode === 'spawn_npc'
+                              ? isStaticLegendary
+                                ? `实景放宠：点击地图任意格子移动「${staticShinyMode === 'always' ? '✨闪光 ' : ''}${selectedSpeciesEntry?.cn || '定点精灵'}」`
+                                : '实景选点：点击地图任意格子放置新 NPC'
+                              : isStaticLegendary
+                                ? '实景选人：点击地图已有 NPC/精灵 绑定定点开战脚本'
+                                : '实景选人：点击地图上的 NPC 图标选中角色'}
                         </span>
                       </div>
 
@@ -2821,17 +3235,31 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           alignItems: 'center',
                         }}
                       >
-                        <span>🟨 N# 已有NPC</span>
+                        <span>🧑 N# 已有NPC/精灵实景</span>
                         <span>🟪 T# 已有踩点</span>
                         <span>🟦 传送门</span>
-                        {(storyTriggerMode === 'coord' || storyTriggerMode === 'spawn_npc') && (
+                        {(effectiveTriggerMode === 'coord' ||
+                          effectiveTriggerMode === 'spawn_npc') && (
                           <span
                             style={{
-                              color: storyTriggerMode === 'coord' ? '#2dd4bf' : '#f87171',
+                              color:
+                                effectiveTriggerMode === 'coord'
+                                  ? '#2dd4bf'
+                                  : isStaticLegendary
+                                    ? staticShinyMode === 'always'
+                                      ? '#fde047'
+                                      : '#34d399'
+                                    : '#f87171',
                               fontWeight: 600,
                             }}
                           >
-                            {storyTriggerMode === 'coord' ? '🎯 选中踩格' : '➕ 新NPC站位'}
+                            {effectiveTriggerMode === 'coord'
+                              ? '🎯 选中踩格'
+                              : isStaticLegendary
+                                ? staticShinyMode === 'always'
+                                  ? '✨ 闪光定点精灵实景'
+                                  : '🐾 定点精灵实景站位'
+                                : '➕ 新NPC实景预览'}
                           </span>
                         )}
                         {(storyKind === 'camera_pan' || storyKind === 'npc_approach') && (
@@ -2844,7 +3272,8 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                       </div>
 
                       {/* X / Y Precision Micro-Adjust Controls (great for mobile touch!) */}
-                      {(storyTriggerMode === 'coord' || storyTriggerMode === 'spawn_npc') && (
+                      {(effectiveTriggerMode === 'coord' ||
+                        effectiveTriggerMode === 'spawn_npc') && (
                         <div
                           style={{
                             display: 'flex',
@@ -2865,7 +3294,10 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           >
                             <div>
                               <label className="field-lbl">
-                                触发坐标 X（0 ~ {Math.max(0, activeMap.width - 1)}）
+                                {isStaticLegendary && effectiveTriggerMode === 'spawn_npc'
+                                  ? '精灵站位 X'
+                                  : '触发坐标 X'}
+                                （0 ~ {Math.max(0, activeMap.width - 1)}）
                               </label>
                               <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
                                 <button
@@ -2901,7 +3333,10 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                             </div>
                             <div>
                               <label className="field-lbl">
-                                触发坐标 Y（0 ~ {Math.max(0, activeMap.height - 1)}）
+                                {isStaticLegendary && effectiveTriggerMode === 'spawn_npc'
+                                  ? '精灵站位 Y'
+                                  : '触发坐标 Y'}
+                                （0 ~ {Math.max(0, activeMap.height - 1)}）
                               </label>
                               <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
                                 <button
@@ -2942,16 +3377,16 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                               ⚠️ 坐标 ({triggerX}, {triggerY}) 已有传送门，建议微调到旁边一格避免冲突！
                             </div>
                           )}
-                          {storyTriggerMode === 'coord' && tileOverlapCoordCount > 0 && (
+                          {effectiveTriggerMode === 'coord' && tileOverlapCoordCount > 0 && (
                             <div style={{ fontSize: 11.5, color: 'var(--accent-sky)' }}>
                               ℹ️ 坐标 ({triggerX}, {triggerY}) 已有 {tileOverlapCoordCount}{' '}
                               个踩格触发器，叠加放置时请确认触发变量不同。
                             </div>
                           )}
-                          {storyTriggerMode === 'spawn_npc' && tileOverlapNpcIdx >= 0 && (
+                          {effectiveTriggerMode === 'spawn_npc' && tileOverlapNpcIdx >= 0 && (
                             <div style={{ fontSize: 11.5, color: 'var(--accent-amber)' }}>
-                              ⚠️ 坐标 ({triggerX}, {triggerY}) 上已有 NPC #{tileOverlapNpcIdx + 1}
-                              ，建议点选旁边空地放置新 NPC！
+                              ⚠️ 坐标 ({triggerX}, {triggerY}) 上已有对象 #{tileOverlapNpcIdx + 1}
+                              ，建议点选旁边空地放置{isStaticLegendary ? '定点精灵' : '新 NPC'}！
                             </div>
                           )}
                         </div>
@@ -2968,7 +3403,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                       }}
                     >
                       {/* Mode 1: Coord Trigger Rule + Safe Variable */}
-                      {storyTriggerMode === 'coord' && (
+                      {effectiveTriggerMode === 'coord' && (
                         <>
                           <div
                             style={{
@@ -3123,8 +3558,28 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                       )}
 
                       {/* Mode 2: Bind Existing Map NPC */}
-                      {storyTriggerMode === 'bind_npc' && (
+                      {effectiveTriggerMode === 'bind_npc' && (
                         <>
+                          {isStaticLegendary && (
+                            <div
+                              style={{
+                                padding: '8px 10px',
+                                borderRadius: 'var(--radius-xs)',
+                                background: 'hsla(38, 92%, 56%, 0.1)',
+                                border: '1px solid hsla(38, 92%, 56%, 0.36)',
+                                fontSize: 11.5,
+                                color: 'var(--text-primary)',
+                                lineHeight: 1.45,
+                              }}
+                            >
+                              <strong>🐾 绑定已有对象 · 定点战斗脚本：</strong>
+                              将把「{staticShinyMode === 'always' ? '✨闪光 ' : ''}
+                              {selectedSpeciesEntry?.cn || '定点精灵'} Lv.{storyLevel}
+                              」的定点开战脚本直接绑定给选中的地图对象（按 A 对话开战），并同步把它的隐藏旗标设为{' '}
+                              <code className="mono">{effectiveStoryFlag}</code>
+                              （击败/收服后自动消失）。若想在地图空地直接放置该精灵像素行走图，请切回「🐾 地图放置实景精灵」。
+                            </div>
+                          )}
                           {activeMap.objectEvents.length === 0 ? (
                             <div
                               style={{
@@ -3138,7 +3593,9 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                               }}
                             >
                               <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                                当前地图暂时还没有任何 NPC 事件，可以直接切到「新放 NPC」或「踩格触发」！
+                                {isStaticLegendary
+                                  ? '当前地图暂时还没有任何已有对象，推荐直接切到「🐾 地图放置实景精灵」在空地放下定点宝可梦！'
+                                  : '当前地图暂时还没有任何 NPC 事件，可以直接切到「新放 NPC」或「踩格触发」！'}
                               </span>
                               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                                 <button
@@ -3147,23 +3604,28 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                                   style={WRAP_BTN_STYLE}
                                   onClick={() => setStoryTriggerMode('spawn_npc')}
                                 >
-                                  ➕ 去地图上新放一个 NPC
+                                  {isStaticLegendary
+                                    ? '🐾 去地图上放置实景定点精灵'
+                                    : '➕ 去地图上新放一个 NPC'}
                                 </button>
-                                <button
-                                  type="button"
-                                  className="btn btn-sm"
-                                  style={WRAP_BTN_STYLE}
-                                  onClick={() => setStoryTriggerMode('coord')}
-                                >
-                                  🎯 改为踩格自动触发
-                                </button>
+                                {!isStaticLegendary && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    style={WRAP_BTN_STYLE}
+                                    onClick={() => setStoryTriggerMode('coord')}
+                                  >
+                                    🎯 改为踩格自动触发
+                                  </button>
+                                )}
                               </div>
                             </div>
                           ) : (
                             <>
                               <div>
                                 <label className="field-lbl">
-                                  选择本图已有 NPC（共 {activeMap.objectEvents.length} 个，也可直点左侧小地图）
+                                  选择本图已有{isStaticLegendary ? '对象' : ' NPC'}（共{' '}
+                                  {activeMap.objectEvents.length} 个，也可直点左侧小地图）
                                 </label>
                                 <select
                                   className="select"
@@ -3299,8 +3761,189 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                         </>
                       )}
 
-                      {/* Mode 3: Spawn New NPC on Map Tile + Bind */}
-                      {storyTriggerMode === 'spawn_npc' && (
+                      {/* Mode 3: Spawn Static Overworld Pokémon OR Spawn New Human NPC */}
+                      {effectiveTriggerMode === 'spawn_npc' && isStaticLegendary && (
+                        <div
+                          style={{
+                            padding: '11px',
+                            borderRadius: 'var(--radius-sm)',
+                            background:
+                              staticShinyMode === 'always'
+                                ? 'linear-gradient(155deg, hsla(45, 55%, 16%, 0.72), hsla(168, 16%, 10%, 0.92))'
+                                : 'linear-gradient(155deg, hsla(156, 38%, 14%, 0.72), hsla(168, 16%, 10%, 0.92))',
+                            border:
+                              staticShinyMode === 'always'
+                                ? '1px solid hsla(45, 93%, 58%, 0.52)'
+                                : '1px solid hsla(156, 74%, 52%, 0.42)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 9,
+                            minWidth: 0,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 12,
+                              minWidth: 0,
+                            }}
+                          >
+                            <NpcSpriteThumb
+                              engine={engine}
+                              graphicsId={staticSpeciesGraphicsId}
+                              size={56}
+                              borderColor={
+                                staticShinyMode === 'always'
+                                  ? '#facc15'
+                                  : 'hsla(156, 74%, 52%, 0.55)'
+                              }
+                              boxShadow={
+                                staticShinyMode === 'always'
+                                  ? '0 0 14px hsla(45, 93%, 56%, 0.35)'
+                                  : '0 0 10px hsla(156, 74%, 52%, 0.2)'
+                              }
+                            />
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 4,
+                                minWidth: 0,
+                                flex: 1,
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <strong
+                                  style={{
+                                    fontSize: 12.5,
+                                    color:
+                                      staticShinyMode === 'always'
+                                        ? '#fde047'
+                                        : 'var(--accent-jade-bright)',
+                                  }}
+                                >
+                                  {staticShinyMode === 'always'
+                                    ? '✨ 闪光定点精灵实时行走图'
+                                    : '🐾 定点精灵实时行走图'}
+                                </strong>
+                                <span className="badge mono">
+                                  ({triggerX}, {triggerY})
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  color: 'var(--text-primary)',
+                                  overflowWrap: 'anywhere',
+                                }}
+                              >
+                                #{selectedSpeciesId}{' '}
+                                {selectedSpeciesEntry?.cn || staticSpeciesSuffix}
+                                {selectedSpeciesEntry?.en ? ` · ${selectedSpeciesEntry.en}` : ''}{' '}
+                                <span className="mono" style={{ color: 'var(--accent-amber)' }}>
+                                  Lv.{storyLevel}
+                                </span>
+                              </div>
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 5,
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <span
+                                  className="badge mono"
+                                  style={{
+                                    color:
+                                      staticShinyMode === 'always'
+                                        ? '#fef08a'
+                                        : 'var(--accent-jade-bright)',
+                                    borderColor:
+                                      staticShinyMode === 'always'
+                                        ? 'hsla(45, 93%, 58%, 0.5)'
+                                        : 'hsla(156, 74%, 52%, 0.4)',
+                                    maxWidth: '100%',
+                                    overflowWrap: 'anywhere',
+                                  }}
+                                >
+                                  {staticOverworldMacro}
+                                </span>
+                                <span className="badge mono">
+                                  0x{staticSpeciesGraphicsId.toString(16).toUpperCase()}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              color: 'var(--text-secondary)',
+                              lineHeight: 1.48,
+                              padding: '7px 9px',
+                              borderRadius: 'var(--radius-xs)',
+                              background: 'hsla(168, 16%, 7%, 0.65)',
+                              border: '1px solid var(--border-subtle)',
+                            }}
+                          >
+                            已自动绑定原生 <code className="mono">OBJ_EVENT_GFX_SPECIES(_SHINY)</code>{' '}
+                            外观（无需手选人类 NPC 头像）并绑定战后隐藏旗标{' '}
+                            <code className="mono">{effectiveStoryFlag}</code>
+                            。玩家在地图上可直接看到宝可梦并面对面按 A 键触发战斗，击败或收服后永久消失！
+                          </div>
+
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 6,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                              {staticShinyMode === 'always'
+                                ? '✨ 必定闪光已开启：地图精灵与对战均同步闪光！'
+                                : '可在下方第三步自由切换精灵、闪光、性格与个体值'}
+                            </span>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${staticShinyMode === 'always' ? 'active' : ''}`}
+                              style={{
+                                height: 26,
+                                fontSize: 11,
+                                padding: '0 9px',
+                                borderColor:
+                                  staticShinyMode === 'always'
+                                    ? '#facc15'
+                                    : 'var(--border-default)',
+                                color:
+                                  staticShinyMode === 'always' ? '#fef08a' : 'var(--text-primary)',
+                              }}
+                              onClick={() =>
+                                setStaticShinyMode((prev) =>
+                                  prev === 'always' ? 'random' : 'always'
+                                )
+                              }
+                            >
+                              <Sparkles size={12} />{' '}
+                              {staticShinyMode === 'always' ? '✨ 闪光开启中' : '预览闪光外观'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {effectiveTriggerMode === 'spawn_npc' && !isStaticLegendary && (
                         <div
                           style={{
                             padding: '10px',
@@ -3755,7 +4398,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                         <label className="field-lbl" style={{ margin: 0 }}>
                           走过来的目标 NPC（当前图共 {activeMap.objectEvents.length} 个 NPC）
                         </label>
-                        {storyTriggerMode === 'bind_npc' &&
+                        {effectiveTriggerMode === 'bind_npc' &&
                           targetNpcRecommendedSym &&
                           effectiveStoryNpcSymbol !== targetNpcRecommendedSym && (
                             <button
@@ -3796,7 +4439,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           );
                         })}
                       </select>
-                      {storyTriggerMode === 'bind_npc' &&
+                      {effectiveTriggerMode === 'bind_npc' &&
                         targetNpcRecommendedSym &&
                         effectiveStoryNpcSymbol === targetNpcRecommendedSym && (
                           <span style={{ fontSize: 11, color: 'var(--accent-jade-bright)' }}>
@@ -3804,7 +4447,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                             {targetNpcRecommendedSym})
                           </span>
                         )}
-                      {storyTriggerMode === 'coord' &&
+                      {effectiveTriggerMode === 'coord' &&
                         effectiveStoryNpcSymbol === 'VAR_LAST_TALKED' && (
                           <span style={{ fontSize: 11, color: 'var(--accent-amber)' }}>
                             ⚠️ 踩格自动触发时没有“当前对话 NPC”，请从上方下拉选中具体 NPC 编号！
@@ -3967,11 +4610,11 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                     <>
                       <div>
                         <label className="field-lbl">
-                          选择 1~9 世代宝可梦（共 {speciesList.length} 种）
+                          选择 1~9 世代宝可梦（共 {validSpeciesList.length} 种）
                         </label>
                         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 6 }}>
                           {POPULAR_LEGENDARIES.filter((p) =>
-                            speciesList.some((s) => s.macro === p.macro)
+                            validSpeciesList.some((s) => s.macro === p.macro)
                           ).map((p) => (
                             <button
                               key={p.macro}
@@ -3987,8 +4630,31 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                             </button>
                           ))}
                         </div>
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
-                          <div style={{ position: 'relative', flex: 1, minWidth: 150 }}>
+                        <div
+                          style={{
+                            display: 'flex',
+                            gap: 8,
+                            alignItems: 'center',
+                            marginBottom: 6,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <NpcSpriteThumb
+                            engine={engine}
+                            graphicsId={staticSpeciesGraphicsId}
+                            size={40}
+                            borderColor={
+                              staticShinyMode === 'always'
+                                ? '#facc15'
+                                : 'hsla(156, 74%, 52%, 0.45)'
+                            }
+                            boxShadow={
+                              staticShinyMode === 'always'
+                                ? '0 0 10px hsla(45, 93%, 56%, 0.3)'
+                                : undefined
+                            }
+                          />
+                          <div style={{ position: 'relative', flex: 1, minWidth: 140 }}>
                             <Search
                               size={13}
                               style={{
@@ -4014,7 +4680,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                             <input
                               type="number"
                               className="input mono"
-                              style={{ width: 66 }}
+                              style={{ width: 64 }}
                               min={1}
                               max={100}
                               value={storyLevel}
@@ -4039,6 +4705,312 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           ))}
                         </select>
                       </div>
+
+                      {/* v7.1 Dark-Glass Static Pokémon Customizer (Shiny / Nature / IVs) */}
+                      <div
+                        style={{
+                          padding: 10,
+                          borderRadius: 'var(--radius-sm)',
+                          background:
+                            'linear-gradient(175deg, hsla(168, 18%, 13%, 0.9), hsla(168, 16%, 8.5%, 0.96))',
+                          backdropFilter: 'blur(10px)',
+                          border:
+                            staticShinyMode === 'always'
+                              ? '1px solid hsla(45, 93%, 58%, 0.45)'
+                              : '1px solid hsla(156, 68%, 48%, 0.34)',
+                          boxShadow: 'inset 0 1px 0 hsla(160, 40%, 92%, 0.06)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 10,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 6,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 700,
+                              color:
+                                staticShinyMode === 'always'
+                                  ? '#fde047'
+                                  : 'var(--accent-jade-bright)',
+                            }}
+                          >
+                            🧬 定点精灵定制（闪光 / 性格 / 个体值）
+                          </span>
+                          <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
+                            <span
+                              className="badge mono"
+                              style={{
+                                color: hasCustomStaticConfig
+                                  ? staticShinyMode === 'always'
+                                    ? '#fef08a'
+                                    : 'var(--accent-jade-bright)'
+                                  : 'var(--text-secondary)',
+                                borderColor: hasCustomStaticConfig
+                                  ? staticShinyMode === 'always'
+                                    ? 'hsla(45, 93%, 58%, 0.48)'
+                                    : 'hsla(156, 74%, 52%, 0.42)'
+                                  : 'var(--border-default)',
+                              }}
+                            >
+                              {hasCustomStaticConfig ? '✨ createmon 定制生效' : '🎲 默认全随机'}
+                            </span>
+                            {hasCustomStaticConfig && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                style={{ height: 22, fontSize: 10.5, padding: '0 7px' }}
+                                onClick={() => {
+                                  setStaticShinyMode('random');
+                                  setStaticNature('random');
+                                  setStaticIvMode('random');
+                                  setStaticIvs([null, null, null, null, null, null]);
+                                }}
+                              >
+                                <RotateCcw size={11} /> 全部随机
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* 1. Shiny Mode */}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                          <label className="field-lbl" style={{ margin: 0 }}>
+                            ✨ 闪光设定
+                          </label>
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'repeat(auto-fit, minmax(92px, 1fr))',
+                              gap: 6,
+                            }}
+                          >
+                            {(
+                              [
+                                { value: 'random' as StaticShinyMode, label: '🎲 随机闪光' },
+                                { value: 'always' as StaticShinyMode, label: '✨ 必定闪光' },
+                                { value: 'never' as StaticShinyMode, label: '🚫 锁定不闪' },
+                              ] as const
+                            ).map((opt) => {
+                              const isSel = staticShinyMode === opt.value;
+                              const isGold = opt.value === 'always' && isSel;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  className={`btn btn-sm ${isSel ? 'active' : ''}`}
+                                  style={{
+                                    ...WRAP_BTN_STYLE,
+                                    minHeight: 30,
+                                    fontSize: 11.5,
+                                    fontWeight: isSel ? 700 : 500,
+                                    background: isGold
+                                      ? 'hsla(45, 93%, 52%, 0.2)'
+                                      : undefined,
+                                    borderColor: isGold ? '#facc15' : undefined,
+                                    color: isGold ? '#fef08a' : undefined,
+                                  }}
+                                  onClick={() => setStaticShinyMode(opt.value)}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          {staticShinyMode === 'always' && (
+                            <span style={{ fontSize: 11, color: '#fde047', lineHeight: 1.4 }}>
+                              ✨ 提示：地图精灵与对战均强制闪光（地图行走图同步切换为{' '}
+                              <code className="mono">{staticOverworldMacro}</code>）
+                            </span>
+                          )}
+                          {staticShinyMode === 'never' && (
+                            <span style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                              🚫 对战已注入 <code className="mono">shinyMode=SHINY_MODE_NEVER</code>
+                              ，固定为普通异色不闪。
+                            </span>
+                          )}
+                        </div>
+
+                        {/* 2. Nature */}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                          <label className="field-lbl" style={{ margin: 0 }}>
+                            🧠 性格设定
+                          </label>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <select
+                              className="select"
+                              style={{ flex: 1, minWidth: 165, maxWidth: '100%' }}
+                              value={staticNature}
+                              onChange={(e) => setStaticNature(e.target.value)}
+                            >
+                              <option value="random">🎲 随机性格 (Random)</option>
+                              {ALL_NATURES.map((n) => (
+                                <option key={n.macro} value={n.macro}>
+                                  {n.cn} ({n.en}) · {n.effect}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              style={{ height: 32, padding: '0 9px', flexShrink: 0 }}
+                              disabled={staticNature === 'random'}
+                              onClick={() => setStaticNature('random')}
+                              title="恢复为随机性格"
+                            >
+                              <RotateCcw size={12} /> 重置随机
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* 3. IVs */}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          <label className="field-lbl" style={{ margin: 0 }}>
+                            💎 个体值 (IVs) 设定
+                          </label>
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'repeat(auto-fit, minmax(96px, 1fr))',
+                              gap: 6,
+                            }}
+                          >
+                            {(
+                              [
+                                { value: 'random' as StaticIvMode, label: '🎲 全随机' },
+                                { value: '6v' as StaticIvMode, label: '👑 6V 全满 (31)' },
+                                { value: 'custom' as StaticIvMode, label: '🛠️ 自定义 6 项' },
+                              ] as const
+                            ).map((opt) => {
+                              const isSel = staticIvMode === opt.value;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  className={`btn btn-sm ${isSel ? 'active' : ''}`}
+                                  style={{
+                                    ...WRAP_BTN_STYLE,
+                                    minHeight: 30,
+                                    fontSize: 11.5,
+                                    fontWeight: isSel ? 700 : 500,
+                                  }}
+                                  onClick={() => setStaticIvMode(opt.value)}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {staticIvMode === '6v' && (
+                            <span style={{ fontSize: 11, color: 'var(--accent-jade-bright)' }}>
+                              👑 已自动锁定 HP / 物攻 / 物防 / 特攻 / 特防 / 速度 全部 31 满个体！
+                            </span>
+                          )}
+
+                          {staticIvMode === 'custom' && (
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 7,
+                                padding: 8,
+                                borderRadius: 'var(--radius-xs)',
+                                background: 'hsla(168, 16%, 7%, 0.72)',
+                                border: '1px solid var(--border-subtle)',
+                              }}
+                            >
+                              {/* 4 Quick IV Preset Buttons */}
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  gap: 5,
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                }}
+                              >
+                                <span style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                                  一键预设：
+                                </span>
+                                {STATIC_IV_PRESETS.map((preset) => (
+                                  <button
+                                    key={preset.label}
+                                    type="button"
+                                    className="btn btn-sm"
+                                    style={{ height: 23, fontSize: 10.5, padding: '0 7px' }}
+                                    onClick={() =>
+                                      setStaticIvs([...preset.values] as StaticIvsTuple)
+                                    }
+                                  >
+                                    {preset.label}
+                                  </button>
+                                ))}
+                              </div>
+
+                              {/* 6-Stat Compact Grid */}
+                              <div
+                                style={{
+                                  display: 'grid',
+                                  gridTemplateColumns: 'repeat(auto-fit, minmax(72px, 1fr))',
+                                  gap: 6,
+                                }}
+                              >
+                                {STATIC_IV_STAT_LABELS.map((stat, idx) => (
+                                  <div
+                                    key={stat.short}
+                                    style={{
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: 3,
+                                      minWidth: 0,
+                                    }}
+                                  >
+                                    <span
+                                      style={{
+                                        fontSize: 10.5,
+                                        fontWeight: 700,
+                                        color: stat.color,
+                                        textAlign: 'center',
+                                      }}
+                                    >
+                                      {stat.label}
+                                    </span>
+                                    <input
+                                      type="number"
+                                      className="input mono"
+                                      style={{
+                                        width: '100%',
+                                        minWidth: 0,
+                                        textAlign: 'center',
+                                        padding: '4px 4px',
+                                        fontSize: 12,
+                                      }}
+                                      min={0}
+                                      max={31}
+                                      placeholder="随机"
+                                      value={staticIvs[idx] ?? ''}
+                                      onChange={(e) => updateStaticIvAt(idx, e.target.value)}
+                                      aria-label={`${stat.label}个体值`}
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                              <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                输入 0 ~ 31 锁定该项个体值，留空（显示「随机」）表示该项随机生成。
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
                       <div>
                         <label className="field-lbl">神兽登场吼叫台词</label>
                         <textarea
@@ -4069,7 +5041,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           ))}
                         </select>
                       </div>
-                      {storyTriggerMode === 'coord' && (
+                      {effectiveTriggerMode === 'coord' && (
                         <div>
                           <label className="field-lbl">
                             玩家前进方向（没徽章时自动向反方向退后 1 格）
@@ -4192,7 +5164,8 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           />
                         </div>
                       </div>
-                      {(storyTriggerMode === 'bind_npc' || storyTriggerMode === 'spawn_npc') && (
+                      {(effectiveTriggerMode === 'bind_npc' ||
+                        effectiveTriggerMode === 'spawn_npc') && (
                         <label
                           style={{
                             display: 'flex',
@@ -4294,7 +5267,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                       📜 实时生成的 RHH 标准汇编源码
                     </span>
                     <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
-                      {storyTriggerMode === 'coord' && (
+                      {effectiveTriggerMode === 'coord' && (
                         <span
                           className="badge mono"
                           style={{ color: '#2dd4bf', borderColor: 'hsla(172, 66%, 50%, 0.4)' }}
@@ -4302,7 +5275,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           🎯 Coord ({triggerX},{triggerY})
                         </span>
                       )}
-                      {storyTriggerMode === 'bind_npc' && targetNpc && (
+                      {effectiveTriggerMode === 'bind_npc' && targetNpc && (
                         <span
                           className="badge mono"
                           style={{
@@ -4310,15 +5283,41 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                             borderColor: 'hsla(38, 92%, 56%, 0.4)',
                           }}
                         >
-                          🧑 NPC #{effectiveTargetNpcIdx + 1}
+                          🧑 {isStaticLegendary ? '对象' : 'NPC'} #{effectiveTargetNpcIdx + 1}
                         </span>
                       )}
-                      {storyTriggerMode === 'spawn_npc' && (
+                      {effectiveTriggerMode === 'spawn_npc' && (
                         <span
                           className="badge mono"
-                          style={{ color: '#f87171', borderColor: 'hsla(4, 78%, 58%, 0.4)' }}
+                          style={
+                            isStaticLegendary
+                              ? {
+                                  color:
+                                    staticShinyMode === 'always'
+                                      ? '#fde047'
+                                      : 'var(--accent-jade-bright)',
+                                  borderColor:
+                                    staticShinyMode === 'always'
+                                      ? 'hsla(45, 93%, 58%, 0.48)'
+                                      : 'hsla(156, 74%, 52%, 0.42)',
+                                }
+                              : { color: '#f87171', borderColor: 'hsla(4, 78%, 58%, 0.4)' }
+                          }
                         >
-                          ➕ 新NPC ({triggerX},{triggerY})
+                          {isStaticLegendary
+                            ? `🐾 ${staticShinyMode === 'always' ? '✨' : ''}${selectedSpeciesEntry?.cn || '精灵'} (${triggerX},${triggerY})`
+                            : `➕ 新NPC (${triggerX},${triggerY})`}
+                        </span>
+                      )}
+                      {isStaticLegendary && hasCustomStaticConfig && (
+                        <span
+                          className="badge mono"
+                          style={{
+                            color: '#fde047',
+                            borderColor: 'hsla(45, 93%, 58%, 0.45)',
+                          }}
+                        >
+                          🧬 createmon
                         </span>
                       )}
                       <span className="badge mono">
@@ -4377,10 +5376,10 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                       type="button"
                       className="btn btn-primary"
                       style={{ ...WRAP_BTN_STYLE, width: '100%', fontWeight: 700 }}
-                      disabled={storyTriggerMode === 'bind_npc' && !targetNpc}
+                      disabled={effectiveTriggerMode === 'bind_npc' && !targetNpc}
                       onClick={handleCommitStory}
                     >
-                      {storyTriggerMode === 'coord' && (
+                      {effectiveTriggerMode === 'coord' && (
                         <>
                           <Crosshair size={14} style={{ flexShrink: 0 }} />
                           <span>
@@ -4388,25 +5387,33 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           </span>
                         </>
                       )}
-                      {storyTriggerMode === 'bind_npc' && (
+                      {effectiveTriggerMode === 'bind_npc' && (
                         <>
                           <Link2 size={14} style={{ flexShrink: 0 }} />
                           <span>
                             {targetNpc
-                              ? `🔗 写入脚本并绑定到 NPC #${effectiveTargetNpcIdx + 1} (${targetNpc.x}, ${targetNpc.y})`
-                              : '🔗 当前地图暂无可绑定 NPC（请切换上方模式）'}
+                              ? isStaticLegendary
+                                ? `🔗 写入定点精灵脚本并绑定到对象 #${effectiveTargetNpcIdx + 1} (${targetNpc.x}, ${targetNpc.y})`
+                                : `🔗 写入脚本并绑定到 NPC #${effectiveTargetNpcIdx + 1} (${targetNpc.x}, ${targetNpc.y})`
+                              : '🔗 当前地图暂无可绑定对象（请切换上方模式）'}
                           </span>
                         </>
                       )}
-                      {storyTriggerMode === 'spawn_npc' && (
+                      {effectiveTriggerMode === 'spawn_npc' && (
                         <>
-                          <UserPlus size={14} style={{ flexShrink: 0 }} />
+                          {isStaticLegendary ? (
+                            <Sparkles size={14} style={{ flexShrink: 0 }} />
+                          ) : (
+                            <UserPlus size={14} style={{ flexShrink: 0 }} />
+                          )}
                           <span>
-                            ➕ 在 ({triggerX}, {triggerY}) 新建 NPC 并绑定此剧情脚本
+                            {isStaticLegendary
+                              ? `🐾 在 (${triggerX}, ${triggerY}) 放置实景精灵「${staticShinyMode === 'always' ? '✨闪光 ' : ''}${selectedSpeciesEntry?.cn || staticSpeciesSuffix} Lv.${storyLevel}」并写入脚本`
+                              : `➕ 在 (${triggerX}, ${triggerY}) 新建 NPC 并绑定此剧情脚本`}
                           </span>
                         </>
                       )}
-                      {storyTriggerMode === 'script_only' && (
+                      {effectiveTriggerMode === 'script_only' && (
                         <>
                           <Sparkles size={14} style={{ flexShrink: 0 }} />
                           <span>✨ 仅写入当前地图脚本 ({activeMap.label})</span>
