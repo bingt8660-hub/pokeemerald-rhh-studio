@@ -124,8 +124,15 @@ export function attachDecompMetadataToMap(
     }),
     coordEvents: map.coordEvents.map((ce, idx) => {
       const mIdx = typeof ce.origIndex === 'number' ? ce.origIndex : idx;
-      const meta = decomp.coordEventsMeta[mIdx];
-      return meta ? { ...ce, origIndex: mIdx, scriptSymbol: ce.scriptSymbol ?? meta.scriptSymbol } : ce;
+      const meta = mIdx >= 0 ? decomp.coordEventsMeta[mIdx] : undefined;
+      return meta
+        ? {
+            ...ce,
+            origIndex: mIdx,
+            varSymbol: ce.varSymbol ?? meta.varSymbol,
+            scriptSymbol: ce.scriptSymbol ?? meta.scriptSymbol,
+          }
+        : ce;
     }),
     bgEvents: map.bgEvents.map((bg, idx) => {
       const mIdx = typeof bg.origIndex === 'number' ? bg.origIndex : idx;

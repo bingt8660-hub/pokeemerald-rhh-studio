@@ -33,6 +33,7 @@ import {
   Swords,
   Trash2,
   Undo2,
+  User,
   X,
   ZoomIn,
   ZoomOut,
@@ -40,6 +41,7 @@ import {
 import { AddNpcWizardModal } from './components/AddNpcWizardModal';
 import { ArtStudioModal } from './components/ArtStudioModal';
 import { DecompSyncModal } from './components/DecompSyncModal';
+import { DialoguePortraitWorkshopModal } from './components/DialoguePortraitWorkshopModal';
 import { EmulatorModal } from './components/EmulatorModal';
 import { GlobalBackupModal } from './components/GlobalBackupModal';
 import { ItemWorkshopModal } from './components/ItemWorkshopModal';
@@ -116,6 +118,7 @@ import type { MultiTileStamp } from './rom/tileImporter';
 import type {
   CustomSourceFile,
   DecompScriptsBundle,
+  DialoguePortraitEntry,
   EditableMapState,
   EditableMovePatch,
   EditableSpeciesPatch,
@@ -212,6 +215,8 @@ export function App() {
   const [editedSpecies, setEditedSpecies] = useState<Record<string, EditableSpeciesPatch>>({});
   const [editedMoves, setEditedMoves] = useState<Record<string, EditableMovePatch>>({});
   const [editedMarts, setEditedMarts] = useState<Record<string, PokemartPatchEntry>>({});
+  const [dialoguePortraits, setDialoguePortraits] = useState<Record<number, DialoguePortraitEntry>>({});
+  const [deletedPortraitSlotIds, setDeletedPortraitSlotIds] = useState<number[]>([]);
 
   // Map Working States & Per-Map Undo/Redo History
   const [activeMap, setActiveMap] = useState<EditableMapState | null>(null);
@@ -266,6 +271,7 @@ export function App() {
   const [showItemWorkshopModal, setShowItemWorkshopModal] = useState<boolean>(false);
   const [showTrainerWorkshopModal, setShowTrainerWorkshopModal] = useState<boolean>(false);
   const [showUiThemeWorkshopModal, setShowUiThemeWorkshopModal] = useState<boolean>(false);
+  const [showPortraitWorkshopModal, setShowPortraitWorkshopModal] = useState<boolean>(false);
   const [showSpeciesMoveModal, setShowSpeciesMoveModal] = useState<boolean>(false);
   const [worldToolsSnapshot, setWorldToolsSnapshot] = useState<{
     modifiedMaps: Map<string, EditableMapState>;
@@ -315,6 +321,7 @@ export function App() {
     modifiedSpecies: number;
     modifiedMoves: number;
     modifiedMarts: number;
+    modifiedPortraits: number;
     changedConfigCount: number;
   }>({
     modifiedMaps: [],
@@ -332,6 +339,7 @@ export function App() {
     modifiedSpecies: 0,
     modifiedMoves: 0,
     modifiedMarts: 0,
+    modifiedPortraits: 0,
     changedConfigCount: 0,
   });
   const [scriptEditorNpcIdx, setScriptEditorNpcIdx] = useState<number | null | undefined>(undefined);
@@ -512,6 +520,8 @@ export function App() {
                 setEditedSpecies(replayed.restoredSpeciesEdits || {});
                 setEditedMoves(replayed.restoredMoveEdits || {});
                 setEditedMarts(replayed.restoredMarts || {});
+                setDialoguePortraits(replayed.restoredDialoguePortraits || {});
+                setDeletedPortraitSlotIds([]);
                 modifiedMapsRef.current = replayed.restoredMaps;
                 sessionTouchedMapKeysRef.current = replayed.touchedKeys;
                 dirtyMapKeysRef.current = new Set();
@@ -569,6 +579,8 @@ export function App() {
               setEditedSpecies({});
               setEditedMoves({});
               setEditedMarts({});
+              setDialoguePortraits({});
+              setDeletedPortraitSlotIds([]);
               eng = new RhhRomEngine(cached.bytes, activeMf);
               setManifest(eng.manifest);
               const rawMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
@@ -643,12 +655,14 @@ export function App() {
         editedSpecies,
         editedMoves,
         editedMarts,
+        dialoguePortraits,
       });
     },
     [
       activeMap,
       configFlags,
       customFiles,
+      dialoguePortraits,
       editedMarts,
       editedMoves,
       editedSpecies,
@@ -703,6 +717,7 @@ export function App() {
     buildCurrentBackupSnapshot,
     configFlags,
     customFiles,
+    dialoguePortraits,
     editedMarts,
     editedMoves,
     editedSpecies,
@@ -770,6 +785,8 @@ export function App() {
       setEditedSpecies({});
       setEditedMoves({});
       setEditedMarts({});
+      setDialoguePortraits({});
+      setDeletedPortraitSlotIds([]);
       decompScriptsRef.current = targetScr;
 
       modifiedMapsRef.current.clear();
@@ -1063,6 +1080,7 @@ export function App() {
         showItemWorkshopModal ||
         showTrainerWorkshopModal ||
         showUiThemeWorkshopModal ||
+        showPortraitWorkshopModal ||
         showSpeciesMoveModal ||
         worldToolsSnapshot !== null ||
         showGlobalBackupModal ||
@@ -1098,6 +1116,7 @@ export function App() {
     showItemWorkshopModal,
     showTrainerWorkshopModal,
     showUiThemeWorkshopModal,
+    showPortraitWorkshopModal,
     showSpeciesMoveModal,
     worldToolsSnapshot,
     showGlobalBackupModal,
@@ -1234,6 +1253,8 @@ export function App() {
       setEditedSpecies(restored.restoredSpeciesEdits || {});
       setEditedMoves(restored.restoredMoveEdits || {});
       setEditedMarts(restored.restoredMarts || {});
+      setDialoguePortraits(restored.restoredDialoguePortraits || {});
+      setDeletedPortraitSlotIds([]);
       setActiveMap(nextActiveMap);
       setResizeW(nextActiveMap.width);
       setResizeH(nextActiveMap.height);
@@ -1262,6 +1283,7 @@ export function App() {
         editedSpecies: restored.restoredSpeciesEdits,
         editedMoves: restored.restoredMoveEdits,
         editedMarts: restored.restoredMarts,
+        dialoguePortraits: restored.restoredDialoguePortraits,
       });
       setCurrentBackupSummary(restoredSessionSnap.summary);
 
@@ -1321,6 +1343,7 @@ export function App() {
     const speciesEditsCount = Object.keys(editedSpecies).length;
     const moveEditsCount = Object.keys(editedMoves).length;
     const martsCount = Object.keys(editedMarts).length;
+    const dialoguePortraitsCount = Object.values(dialoguePortraits).filter((p) => p?.enabled).length;
     setCurrentBackupSummary({
       mapsCount: mapNames.length,
       tilesetsCount: tiles.size,
@@ -1338,6 +1361,7 @@ export function App() {
       speciesEditsCount,
       moveEditsCount,
       martsCount,
+      dialoguePortraitsCount,
       hasAnyChanges:
         mapNames.length > 0 ||
         itemsCount > 0 ||
@@ -1351,13 +1375,15 @@ export function App() {
         startersDirty ||
         speciesEditsCount > 0 ||
         moveEditsCount > 0 ||
-        martsCount > 0,
+        martsCount > 0 ||
+        dialoguePortraitsCount > 0,
       mapNames,
     });
     setShowGlobalBackupModal(true);
   }, [
     configFlags,
     customFiles.length,
+    dialoguePortraits,
     editedMarts,
     editedMoves,
     editedSpecies,
@@ -1418,11 +1444,13 @@ export function App() {
       modifiedSpecies: Object.keys(editedSpecies).length,
       modifiedMoves: Object.keys(editedMoves).length,
       modifiedMarts: Object.keys(editedMarts).length,
+      modifiedPortraits: Object.values(dialoguePortraits).filter((p) => p?.enabled).length,
       changedConfigCount: changedCfg,
     });
     setShowDecompSyncModal(true);
   }, [
     configFlags,
+    dialoguePortraits,
     editedMarts,
     editedMoves,
     editedSpecies,
@@ -2545,10 +2573,34 @@ export function App() {
             className="btn btn-sm btn-amber"
             id="btn-open-world-tools"
             onClick={openWorldToolsModal}
-            title="剧情与世界工坊：6套中文零代码剧情积木（移镜头/NPC走近/二选一/神兽/徽章检查/一次性赠礼）+ 传送门缩略图可视化配对与地图无缝连接 + 27家丰缘商店货架编辑 + 全局Flag冲突检测"
+            title="剧情与世界工坊：可视化地图点选踩格触发/绑定NPC/新放NPC的6套中文剧情积木 + 传送门缩略图可视化配对与地图无缝连接 + 27家丰缘商店货架编辑 + 全局Flag冲突检测"
           >
             <Compass size={14} /> 剧情与世界
             {Object.keys(editedMarts).length > 0 ? ` (${Object.keys(editedMarts).length})` : ''}
+          </button>
+
+          {/* Borderless Character PNG Portrait & Speaker Nameplate Workshop */}
+          <button
+            className="btn btn-sm"
+            id="btn-open-portrait-workshop"
+            onClick={() => setShowPortraitWorkshopModal(true)}
+            title="立绘与姓名牌工坊：上传64×64无边框透明PNG角色头像悬浮于对话框上方，旁边自动紧贴显示中文人物姓名小UI，支持绑定NPC外观全游戏自动触发或剧情积木切人！"
+            style={{
+              borderColor:
+                Object.values(dialoguePortraits).some((p) => p?.enabled)
+                  ? 'var(--accent-jade-bright)'
+                  : 'hsla(38, 92%, 56%, 0.45)',
+              color:
+                Object.values(dialoguePortraits).some((p) => p?.enabled)
+                  ? 'var(--accent-jade-bright)'
+                  : 'var(--accent-amber)',
+            }}
+          >
+            <User size={14} /> 立绘与姓名
+            {(() => {
+              const cnt = Object.values(dialoguePortraits).filter((p) => p?.enabled).length;
+              return cnt > 0 ? ` (${cnt})` : '';
+            })()}
           </button>
 
           {/* SwSh Icon Start Menu & Dialogue Box UI Theme Workshop */}
@@ -2627,12 +2679,12 @@ export function App() {
             <RotateCcw size={14} /> 恢复原版
           </button>
 
-          {/* Unified Decomp Sync & Cloud Build (Maps + Tilesets + Scripts + Wilds + Sprites + Items + Trainers + UI + Species/Moves/Marts + Followers/C Systems) */}
+          {/* Unified Decomp Sync & Cloud Build (Maps + Tilesets + Scripts + Wilds + Sprites + Items + Trainers + UI + Portraits + Species/Moves/Marts + Followers/C Systems) */}
           <button
             className="btn btn-sm btn-primary"
             id="btn-decomp-sync"
             onClick={openDecompSyncModal}
-            title="将地图、图块、NPC脚本、全局道具、人物四向图、宝可梦贴图、野生精灵、训练家、UI主题、御三家、精灵数值/进化/招式、城镇商店与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
+            title="将地图、图块、NPC脚本、全局道具、人物四向图、宝可梦贴图、野生精灵、训练家、立绘与姓名牌、UI主题、御三家、精灵数值/进化/招式、城镇商店与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
           >
             <GitBranch size={14} /> 源码合体
             {hasGhToken && (
@@ -2658,7 +2710,8 @@ export function App() {
                 (startersDirty ? 1 : 0) +
                 Object.keys(editedSpecies).length +
                 Object.keys(editedMoves).length +
-                Object.keys(editedMarts).length;
+                Object.keys(editedMarts).length +
+                Object.values(dialoguePortraits).filter((p) => p?.enabled).length;
               return pendingSyncCount > 0 ? ` (${pendingSyncCount})` : '';
             })()}
           </button>
@@ -3497,10 +3550,103 @@ export function App() {
                     </div>
                   )}
 
+                  {selectedEvent?.kind === 'coord' && activeMap.coordEvents[selectedEvent.index] && (
+                    <div className="card-box">
+                      {(() => {
+                        const idx = selectedEvent.index;
+                        const ce = activeMap.coordEvents[idx];
+                        return (
+                          <>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                              <span style={{ fontWeight: 600, color: '#38bdf8' }}>
+                                🎯 踩点剧情触发 #{idx + 1} ({ce.x}, {ce.y})
+                              </span>
+                              <button
+                                className="btn btn-sm btn-danger"
+                                onClick={() => {
+                                  applyAtomicMutation('删除踩点剧情触发器', (d) => {
+                                    d.coordEvents.splice(idx, 1);
+                                  });
+                                  setSelectedEvent(null);
+                                }}
+                              >
+                                <Trash2 size={12} /> 删除
+                              </button>
+                            </div>
+
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                              <div>
+                                <label className="field-lbl">触发格 X</label>
+                                <input
+                                  type="number"
+                                  className="input mono"
+                                  min={0}
+                                  max={Math.max(0, activeMap.width - 1)}
+                                  value={ce.x}
+                                  onChange={(e) => {
+                                    const nx = Math.max(0, Math.min(activeMap.width - 1, parseInt(e.target.value, 10) || 0));
+                                    applyAtomicMutation('调整踩点触发器 X 坐标', (d) => {
+                                      d.coordEvents[idx].x = nx;
+                                    });
+                                  }}
+                                />
+                              </div>
+                              <div>
+                                <label className="field-lbl">触发格 Y</label>
+                                <input
+                                  type="number"
+                                  className="input mono"
+                                  min={0}
+                                  max={Math.max(0, activeMap.height - 1)}
+                                  value={ce.y}
+                                  onChange={(e) => {
+                                    const ny = Math.max(0, Math.min(activeMap.height - 1, parseInt(e.target.value, 10) || 0));
+                                    applyAtomicMutation('调整踩点触发器 Y 坐标', (d) => {
+                                      d.coordEvents[idx].y = ny;
+                                    });
+                                  }}
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="field-lbl">触发判断变量 & 触发值</label>
+                              <div className="badge mono" style={{ display: 'inline-block', maxWidth: '100%', wordBreak: 'break-all' }}>
+                                {ce.varSymbol || `0x${ce.triggerVar.toString(16)}`} == {ce.triggerValue}
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="field-lbl">绑定脚本入口 (Script)</label>
+                              <div className="badge mono" style={{ display: 'inline-block', maxWidth: '100%', wordBreak: 'break-all' }}>
+                                {ce.scriptSymbol || `0x${ce.scriptPtr.toString(16)}`}
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              <button
+                                className="btn btn-sm btn-primary"
+                                onClick={() => setScriptEditorNpcIdx(null)}
+                              >
+                                <Code2 size={13} /> 编辑本图脚本
+                              </button>
+                              <button
+                                className="btn btn-sm"
+                                onClick={() => setSelectedEvent(null)}
+                              >
+                                返回列表
+                              </button>
+                            </div>
+                          </>
+                        );
+                      })()}
+                    </div>
+                  )}
+
                   {!selectedEvent && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                       <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '2px 4px' }}>
-                        在地图上直接点击/拖动 NPC，或直接点下方列表快速选中并删除/改脚本：
+                        在地图上直接点击/拖动 NPC 或踩点触发器，或点下方列表快速选中：
                       </div>
                       {activeMap.objectEvents.map((ev, idx) => {
                         let roleCn: string;
@@ -3531,6 +3677,27 @@ export function App() {
                           </button>
                         );
                       })}
+                      {activeMap.coordEvents.length > 0 && (
+                        <>
+                          <div style={{ fontSize: 11.5, color: '#38bdf8', padding: '6px 4px 2px', fontWeight: 600 }}>
+                            🎯 踩点自动触发剧情 ({activeMap.coordEvents.length})
+                          </div>
+                          {activeMap.coordEvents.map((ce, idx) => (
+                            <button
+                              key={`coord-${idx}`}
+                              className="map-tree-btn"
+                              onClick={() => setSelectedEvent({ kind: 'coord', index: idx })}
+                            >
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                踩点 #{idx + 1} · {ce.scriptSymbol || ce.varSymbol || `Var 0x${ce.triggerVar.toString(16)}`}
+                              </span>
+                              <span className="badge">
+                                ({ce.x},{ce.y})
+                              </span>
+                            </button>
+                          ))}
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3885,6 +4052,34 @@ export function App() {
         />
       )}
 
+      {showPortraitWorkshopModal && (
+        <DialoguePortraitWorkshopModal
+          manifest={manifest}
+          activeMap={activeMap}
+          uiDefaults={uiDefaults}
+          uiTheme={uiTheme}
+          portraits={dialoguePortraits}
+          onSavePortrait={(entry) => {
+            setDialoguePortraits((prev) => ({ ...prev, [entry.slotId]: entry }));
+            setDeletedPortraitSlotIds((prev) => prev.filter((id) => id !== entry.slotId));
+          }}
+          onDeletePortrait={(slotId) => {
+            setDialoguePortraits((prev) => {
+              const next = { ...prev };
+              delete next[slotId];
+              return next;
+            });
+            setDeletedPortraitSlotIds((prev) => (prev.includes(slotId) ? prev : [...prev, slotId]));
+          }}
+          onOpenSourceIde={(filePath, searchQuery) => {
+            setShowPortraitWorkshopModal(false);
+            setSourceIdeLaunch({ filePath, searchQuery });
+          }}
+          onNotify={notify}
+          onClose={() => setShowPortraitWorkshopModal(false)}
+        />
+      )}
+
       {worldToolsSnapshot && martsCatalog && flagsCatalog && (
         <WorldToolsModal
           engine={engine}
@@ -3899,6 +4094,126 @@ export function App() {
           flagsCatalog={flagsCatalog}
           editedMarts={editedMarts}
           selectedNpcIndex={selectedEvent?.kind === 'npc' ? selectedEvent.index : null}
+          dialoguePortraits={dialoguePortraits}
+          onOpenPortraitWorkshop={() => {
+            setWorldToolsSnapshot(null);
+            setShowPortraitWorkshopModal(true);
+          }}
+          onPlaceCoordTriggerOnActiveMap={({
+            scriptSnippet,
+            scriptLabel,
+            x,
+            y,
+            varSymbol,
+            triggerVar,
+            triggerValue,
+            description,
+          }) => {
+            const nextCoordIdx = activeMap.coordEvents.length;
+            applyAtomicMutation(description, (draft) => {
+              const existing = (draft.scriptsInc || '').trimEnd();
+              draft.scriptsInc = existing
+                ? `${existing}\n\n${scriptSnippet}\n`
+                : `${scriptSnippet}\n`;
+              draft.scriptsDirty = true;
+              draft.coordEvents.push({
+                x: Math.max(0, Math.min(draft.width - 1, x)),
+                y: Math.max(0, Math.min(draft.height - 1, y)),
+                elevation: 0,
+                triggerVar,
+                triggerValue,
+                scriptPtr: 0,
+                origIndex: -1,
+                varSymbol,
+                scriptSymbol: scriptLabel,
+              });
+            });
+            setLayer('events');
+            setSelectedEvent({ kind: 'coord', index: nextCoordIdx });
+            setWorldToolsSnapshot((prev) =>
+              prev ? { ...prev, modifiedMaps: new Map(modifiedMapsRef.current) } : prev
+            );
+          }}
+          onSpawnNpcWithScriptOnActiveMap={({
+            scriptSnippet,
+            scriptLabel,
+            x,
+            y,
+            graphicsId,
+            flagSymbol,
+            description,
+          }) => {
+            const nextNpcIdx = activeMap.objectEvents.length;
+            applyAtomicMutation(description, (draft) => {
+              const existing = (draft.scriptsInc || '').trimEnd();
+              draft.scriptsInc = existing
+                ? `${existing}\n\n${scriptSnippet}\n`
+                : `${scriptSnippet}\n`;
+              draft.scriptsDirty = true;
+              const maxLocalId = draft.objectEvents.reduce(
+                (mx, ev) => (ev.localId > mx ? ev.localId : mx),
+                0
+              );
+              const matchedFlag = flagSymbol
+                ? flagsCatalog.unusedFlags.find((f) => f.name === flagSymbol)
+                : undefined;
+              draft.objectEvents.push({
+                localId: maxLocalId + 1,
+                graphicsId,
+                kind: 0,
+                x: Math.max(0, Math.min(draft.width - 1, x)),
+                y: Math.max(0, Math.min(draft.height - 1, y)),
+                elevation: 3,
+                movementType: 8, // MOVEMENT_TYPE_FACE_DOWN
+                movementRangeX: 0,
+                movementRangeY: 0,
+                trainerType: 0,
+                trainerRangeOrBerryId: 0,
+                scriptPtr: 0,
+                flagId: matchedFlag ? matchedFlag.id : 0,
+                origIndex: -1,
+                scriptSymbol: scriptLabel,
+                flagSymbol: flagSymbol || undefined,
+              });
+            });
+            setLayer('events');
+            setSelectedEvent({ kind: 'npc', index: nextNpcIdx });
+            setWorldToolsSnapshot((prev) =>
+              prev ? { ...prev, modifiedMaps: new Map(modifiedMapsRef.current) } : prev
+            );
+          }}
+          onBindScriptToMapNpc={({
+            scriptSnippet,
+            scriptLabel,
+            npcIndex,
+            npcFlagToSet,
+            description,
+          }) => {
+            applyAtomicMutation(description, (draft) => {
+              const existing = (draft.scriptsInc || '').trimEnd();
+              draft.scriptsInc = existing
+                ? `${existing}\n\n${scriptSnippet}\n`
+                : `${scriptSnippet}\n`;
+              draft.scriptsDirty = true;
+              if (draft.objectEvents[npcIndex]) {
+                draft.objectEvents[npcIndex].scriptSymbol = scriptLabel;
+                if (npcFlagToSet) {
+                  draft.objectEvents[npcIndex].flagSymbol = npcFlagToSet;
+                  const matchedFlag = flagsCatalog.unusedFlags.find(
+                    (f) => f.name === npcFlagToSet
+                  );
+                  if (matchedFlag) {
+                    draft.objectEvents[npcIndex].flagId = matchedFlag.id;
+                  }
+                }
+              }
+            });
+            setLayer('events');
+            setSelectedEvent({ kind: 'npc', index: npcIndex });
+            setWorldToolsSnapshot((prev) =>
+              prev ? { ...prev, modifiedMaps: new Map(modifiedMapsRef.current) } : prev
+            );
+          }}
           onAppendScriptToActiveMap={({
             scriptSnippet,
             scriptLabel,
@@ -4025,6 +4340,21 @@ export function App() {
               const m = modifiedMapsRef.current.get(key);
               if (m) touched.push(m);
             }
+            const portraitPatchList: DialoguePortraitEntry[] = Object.values(dialoguePortraits);
+            for (const deletedId of deletedPortraitSlotIds) {
+              if (!dialoguePortraits[deletedId]) {
+                portraitPatchList.push({
+                  slotId: deletedId,
+                  enabled: false,
+                  speakerName: '',
+                  boundGraphicsId: null,
+                  side: 'left',
+                  hFlip: false,
+                  yOffset: 0,
+                  hasPortrait: false,
+                });
+              }
+            }
             return buildUnifiedStudioPatch({
               mapsToExport: touched,
               manifest,
@@ -4042,6 +4372,7 @@ export function App() {
               speciesEdits: Object.values(editedSpecies),
               moveEdits: Object.values(editedMoves),
               marts: Object.values(editedMarts),
+              dialoguePortraits: portraitPatchList.length > 0 ? portraitPatchList : undefined,
               monIconPalettes: engine.readMonIconPalettes(),
             });
           }}

@@ -9,10 +9,12 @@ import {
   Code2,
   Compass,
   Copy,
+  Crosshair,
   DoorOpen,
   ExternalLink,
   Flag,
   Gift,
+  Image,
   Link2,
   MapPin,
   Navigation,
@@ -27,24 +29,32 @@ import {
   Sparkles,
   Store,
   Trash2,
+  UserPlus,
+  Users,
   Wand2,
   X,
 } from 'lucide-react';
 import { renderMetatileAtlas, unpackBlock } from '../rom/canvasRenderer';
 import { findUnsupportedGbaChars } from '../rom/chineseCharmap';
+import { getObjGfxCnLabel } from '../rom/i18nCn';
 import type { RhhRomEngine } from '../rom/rhhRomEngine';
 import {
   generateStoryScriptBlock,
+  pickNextAvailableCoordVar,
+  SAFE_COORD_TRIGGER_VARS,
   scanGlobalFlagUsage,
   type MoveDirection,
+  type SafeCoordTriggerVar,
   type StoryBlockKind,
 } from '../rom/storyScriptBlocks';
 import type {
   DecompScriptsBundle,
+  DialoguePortraitEntry,
   EditableMapState,
   FlagsCatalogData,
   MapConnectionData,
   MartsCatalogData,
+  ObjectEventData,
   PokemartEntry,
   PokemartPatchEntry,
   RhhItemOption,
@@ -68,6 +78,34 @@ export interface WorldToolsModalProps {
   flagsCatalog: FlagsCatalogData;
   editedMarts: Record<string, PokemartPatchEntry>; // key: `${mapName}::${label}`
   selectedNpcIndex?: number | null;
+  dialoguePortraits?: Record<number, DialoguePortraitEntry>; // v7.0: 角色立绘槽位(1..24)供剧情积木直接绑定！
+  onOpenPortraitWorkshop?: () => void; // 快捷跳转去上传/配置角色立绘与姓名牌
+  onPlaceCoordTriggerOnActiveMap?: (args: {
+    scriptSnippet: string;
+    scriptLabel: string;
+    x: number;
+    y: number;
+    varSymbol: string;
+    triggerVar: number;
+    triggerValue: number;
+    description: string;
+  }) => void;
+  onSpawnNpcWithScriptOnActiveMap?: (args: {
+    scriptSnippet: string;
+    scriptLabel: string;
+    x: number;
+    y: number;
+    graphicsId: number;
+    flagSymbol?: string;
+    description: string;
+  }) => void;
+  onBindScriptToMapNpc?: (args: {
+    scriptSnippet: string;
+    scriptLabel: string;
+    npcIndex: number;
+    npcFlagToSet?: string;
+    description: string;
+  }) => void;
   onAppendScriptToActiveMap: (args: {
     scriptSnippet: string;
     scriptLabel: string;
@@ -95,6 +133,7 @@ export interface WorldToolsModalProps {
 }
 
 type WorldToolsTab = 'story' | 'warps' | 'marts' | 'flags';
+type StoryTriggerMode = 'coord' | 'bind_npc' | 'spawn_npc' | 'script_only';
 
 interface FlatMapOption {
   key: string;
@@ -111,6 +150,185 @@ interface DestMapReadResult {
   warpsOverride: WarpEventData[] | null;
   error: string | null;
 }
+
+interface SpawnGfxOption {
+  id: number;
+  name: string;
+  label: string;
+  category: 'custom' | 'legendary_item' | 'people';
+}
+
+const FEATURED_LEGENDARY_GFX_PRIORITY = [
+  'OBJ_EVENT_GFX_RAYQUAZA',
+  'OBJ_EVENT_GFX_RAYQUAZA_STILL',
+  'OBJ_EVENT_GFX_KYOGRE_FRONT',
+  'OBJ_EVENT_GFX_GROUDON_FRONT',
+  'OBJ_EVENT_GFX_MEW',
+  'OBJ_EVENT_GFX_DEOXYS',
+  'OBJ_EVENT_GFX_LUGIA',
+  'OBJ_EVENT_GFX_HO_OH',
+  'OBJ_EVENT_GFX_LATIAS',
+  'OBJ_EVENT_GFX_LATIOS',
+  'OBJ_EVENT_GFX_REGIROCK',
+  'OBJ_EVENT_GFX_REGICE',
+  'OBJ_EVENT_GFX_REGISTEEL',
+  'OBJ_EVENT_GFX_ITEM_BALL',
+  'OBJ_EVENT_GFX_PIKACHU',
+  'OBJ_EVENT_GFX_KECLEON',
+];
+
+const FEATURED_PEOPLE_GFX_PRIORITY = [
+  'OBJ_EVENT_GFX_MAY_NORMAL',
+  'OBJ_EVENT_GFX_BRENDAN_NORMAL',
+  'OBJ_EVENT_GFX_PROF_BIRCH',
+  'OBJ_EVENT_GFX_WALLY',
+  'OBJ_EVENT_GFX_STEVEN',
+  'OBJ_EVENT_GFX_NURSE',
+  'OBJ_EVENT_GFX_WALLACE',
+  'OBJ_EVENT_GFX_ARCHIE',
+  'OBJ_EVENT_GFX_MAXIE',
+  'OBJ_EVENT_GFX_SCOTT',
+  'OBJ_EVENT_GFX_GIRL_1',
+  'OBJ_EVENT_GFX_BOY_1',
+  'OBJ_EVENT_GFX_LASS',
+  'OBJ_EVENT_GFX_SCIENTIST_1',
+  'OBJ_EVENT_GFX_GENTLEMAN',
+];
+
+const QUICK_SPAWN_PRESETS: { macro: string; shortLabel: string }[] = [
+  { macro: 'OBJ_EVENT_GFX_STUDIO_CUSTOM_1', shortLabel: '★原创#1' },
+  { macro: 'OBJ_EVENT_GFX_MAY_NORMAL', shortLabel: '小遥' },
+  { macro: 'OBJ_EVENT_GFX_BRENDAN_NORMAL', shortLabel: '祐树' },
+  { macro: 'OBJ_EVENT_GFX_PROF_BIRCH', shortLabel: '博士' },
+  { macro: 'OBJ_EVENT_GFX_STEVEN', shortLabel: '大吾' },
+  { macro: 'OBJ_EVENT_GFX_RAYQUAZA', shortLabel: '烈空坐' },
+  { macro: 'OBJ_EVENT_GFX_KYOGRE_FRONT', shortLabel: '盖欧卡' },
+  { macro: 'OBJ_EVENT_GFX_GROUDON_FRONT', shortLabel: '固拉多' },
+  { macro: 'OBJ_EVENT_GFX_ITEM_BALL', shortLabel: '精灵球箱' },
+];
+
+const DIR_DELTA: Record<MoveDirection, [number, number]> = {
+  up: [0, -1],
+  down: [0, 1],
+  left: [-1, 0],
+  right: [1, 0],
+};
+
+const REVERSE_MOVE_DIR: Record<MoveDirection, MoveDirection> = {
+  up: 'down',
+  down: 'up',
+  left: 'right',
+  right: 'left',
+};
+
+function getNpcLocalIdSymbol(ev: ObjectEventData, idx: number): string {
+  const hasNamed = Boolean(ev.localIdSymbol) && /^[A-Za-z_]/.test(ev.localIdSymbol || '');
+  return hasNamed ? ev.localIdSymbol! : String(ev.localId || idx + 1);
+}
+
+function findNpcIndexBySymbol(objectEvents: ObjectEventData[], symbol: string): number {
+  const sym = symbol.trim();
+  if (!sym || sym === 'VAR_LAST_TALKED') return -1;
+  const byName = objectEvents.findIndex((ev) => ev.localIdSymbol === sym);
+  if (byName >= 0) return byName;
+  if (/^\d+$/.test(sym)) {
+    const num = parseInt(sym, 10);
+    const byLocalId = objectEvents.findIndex((ev) => ev.localId === num);
+    if (byLocalId >= 0) return byLocalId;
+    if (num >= 1 && num <= objectEvents.length) return num - 1;
+  }
+  return -1;
+}
+
+function drawCanvasPillBadge(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  anchorX: number,
+  anchorY: number,
+  canvasW: number,
+  canvasH: number,
+  bgColor: string,
+  borderColor: string,
+  textColor = '#ffffff'
+) {
+  ctx.save();
+  ctx.font = '700 10px JetBrains Mono, monospace';
+  const textW = ctx.measureText(text).width;
+  const boxW = Math.ceil(textW + 8);
+  const boxH = 15;
+  let bx = Math.round(anchorX - boxW / 2);
+  let by = Math.round(anchorY - boxH - 4);
+  if (bx < 2) bx = 2;
+  if (bx + boxW > canvasW - 2) bx = Math.max(2, canvasW - boxW - 2);
+  if (by < 2) by = Math.min(canvasH - boxH - 2, Math.round(anchorY + 10));
+  if (by + boxH > canvasH - 2) by = Math.max(2, canvasH - boxH - 2);
+
+  ctx.fillStyle = bgColor;
+  ctx.fillRect(bx, by, boxW, boxH);
+  ctx.strokeStyle = borderColor;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx + 0.5, by + 0.5, boxW - 1, boxH - 1);
+  ctx.fillStyle = textColor;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, bx + 4, by + boxH / 2 + 0.5);
+  ctx.restore();
+}
+
+const NpcSpriteThumb: React.FC<{
+  engine: RhhRomEngine;
+  graphicsId: number;
+  size?: number;
+}> = ({ engine, graphicsId, size = 40 }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, size, size);
+    try {
+      const bmp = engine.decodeNpcSprite(graphicsId, 0);
+      if (!bmp || bmp.width <= 0 || bmp.height <= 0) return;
+      const tmp = document.createElement('canvas');
+      tmp.width = bmp.width;
+      tmp.height = bmp.height;
+      const tctx = tmp.getContext('2d');
+      if (!tctx) return;
+      tctx.putImageData(
+        new ImageData(new Uint8ClampedArray(bmp.rgba), bmp.width, bmp.height),
+        0,
+        0
+      );
+      const scale = Math.min((size - 4) / bmp.width, (size - 4) / bmp.height, 2);
+      const dw = Math.max(1, Math.round(bmp.width * scale));
+      const dh = Math.max(1, Math.round(bmp.height * scale));
+      ctx.drawImage(tmp, Math.floor((size - dw) / 2), size - dh - 2, dw, dh);
+    } catch {
+      // Gracefully leave blank for unsupported graphics IDs
+    }
+  }, [engine, graphicsId, size]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="pixelated"
+      style={{
+        width: size,
+        height: size,
+        flexShrink: 0,
+        borderRadius: 'var(--radius-xs)',
+        background: 'var(--bg-app)',
+        border: '1px solid var(--border-default)',
+        display: 'block',
+      }}
+    />
+  );
+};
 
 const STORY_SCENARIO_CARDS: {
   kind: StoryBlockKind;
@@ -345,6 +563,11 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
   flagsCatalog,
   editedMarts,
   selectedNpcIndex,
+  dialoguePortraits,
+  onOpenPortraitWorkshop,
+  onPlaceCoordTriggerOnActiveMap,
+  onSpawnNpcWithScriptOnActiveMap,
+  onBindScriptToMapNpc,
   onAppendScriptToActiveMap,
   onUpdateActiveMapWarps,
   onCreatePairedReturnWarp,
@@ -431,16 +654,20 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     return m;
   }, [flagsCatalog.unusedFlags]);
 
-  const flagAudit = useMemo(() => {
+  const mergedMapsForAudit = useMemo(() => {
     const merged = new Map<string, EditableMapState>(modifiedMaps);
     merged.set(activeMap.key, activeMap);
+    return Array.from(merged.values());
+  }, [activeMap, modifiedMaps]);
+
+  const flagAudit = useMemo(() => {
     return scanGlobalFlagUsage({
       flagsCatalog,
       decompScripts,
-      modifiedMaps: merged.values(),
+      modifiedMaps: mergedMapsForAudit,
       itemConfigFlags,
     });
-  }, [activeMap, decompScripts, flagsCatalog, itemConfigFlags, modifiedMaps]);
+  }, [decompScripts, flagsCatalog, itemConfigFlags, mergedMapsForAudit]);
 
   const cleanPermanentFlags = useMemo(() => {
     const preferred = flagAudit.availableFlags.filter(
@@ -455,12 +682,129 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     return s;
   }, [flagAudit.usedFlags]);
 
+  // v7.0 Dialogue Portraits catalog & graphicsId auto-match map
+  const enabledPortraits = useMemo<DialoguePortraitEntry[]>(() => {
+    if (!dialoguePortraits) return [];
+    return Object.values(dialoguePortraits)
+      .filter((p) => p && p.enabled && p.slotId >= 1 && p.slotId <= 24)
+      .sort((a, b) => a.slotId - b.slotId);
+  }, [dialoguePortraits]);
+
+  const portraitByGraphicsId = useMemo(() => {
+    const m = new Map<number, DialoguePortraitEntry>();
+    for (const p of enabledPortraits) {
+      if (p.boundGraphicsId != null && !m.has(p.boundGraphicsId)) {
+        m.set(p.boundGraphicsId, p);
+      }
+    }
+    return m;
+  }, [enabledPortraits]);
+
+  // NPC graphics catalog: 16 custom character slots (#500..#515) pinned at top + legendaries/items + people
+  const { spawnGfxCatalog, gfxMacroById, spawnGfxIdByMacro } = useMemo(() => {
+    const customList: SpawnGfxOption[] = [];
+    const customIds = new Set<number>();
+    const macroById = new Map<number, string>();
+    const idByMacro = new Map<string, number>();
+
+    for (let s = 1; s <= 16; s++) {
+      const id = engine.getCustomNpcSlotId(s);
+      const name = `OBJ_EVENT_GFX_STUDIO_CUSTOM_${s}`;
+      customIds.add(id);
+      macroById.set(id, name);
+      idByMacro.set(name, id);
+      customList.push({
+        id,
+        name,
+        label: getObjGfxCnLabel(id, name),
+        category: 'custom',
+      });
+    }
+
+    const legList: SpawnGfxOption[] = [];
+    const peopleList: SpawnGfxOption[] = [];
+    for (const g of manifest.constants.objectGfx) {
+      if (!macroById.has(g.id)) macroById.set(g.id, g.name);
+      if (!idByMacro.has(g.name)) idByMacro.set(g.name, g.id);
+      if (
+        customIds.has(g.id) ||
+        g.name.includes('STUDIO_CUSTOM_') ||
+        g.name.startsWith('OBJ_EVENT_GFX_VAR_')
+      ) {
+        continue;
+      }
+      const isLegOrItem =
+        /(BALL|DOLL|CUSHION|FOSSIL|TREE|ROCK|TRUCK|SS_TIDAL|CABLE_CAR|BERRY|POKE|PIKACHU|AZUMARILL|RAYQUAZA|KYOGRE|GROUDON|MEW|DEOXYS|LUGIA|HO_OH|LATIAS|LATIOS|REGI|SUDOWOODO|ZIGZAGOON|POOCHYENA|WINGULL|KECLEON|VIGOROTH|SKITTY|AZURILL|KIRLIA|DUSCLOPS|MACHOK)/.test(
+          g.name
+        );
+      const entry: SpawnGfxOption = {
+        id: g.id,
+        name: g.name,
+        label: getObjGfxCnLabel(g.id, g.name),
+        category: isLegOrItem ? 'legendary_item' : 'people',
+      };
+      if (isLegOrItem) {
+        legList.push(entry);
+      } else {
+        peopleList.push(entry);
+      }
+    }
+
+    const legOrder = new Map(FEATURED_LEGENDARY_GFX_PRIORITY.map((m, i) => [m, i]));
+    const pplOrder = new Map(FEATURED_PEOPLE_GFX_PRIORITY.map((m, i) => [m, i]));
+    legList.sort((a, b) => (legOrder.get(a.name) ?? 999) - (legOrder.get(b.name) ?? 999));
+    peopleList.sort((a, b) => (pplOrder.get(a.name) ?? 999) - (pplOrder.get(b.name) ?? 999));
+
+    return {
+      spawnGfxCatalog: [...customList, ...legList, ...peopleList],
+      gfxMacroById: macroById,
+      spawnGfxIdByMacro: idByMacro,
+    };
+  }, [engine, manifest.constants.objectGfx]);
+
+  const getNpcGfxCnText = (graphicsId: number): string => {
+    if ((graphicsId & 0x4000) !== 0) {
+      const spId = graphicsId & 0x0fff;
+      const sp = speciesList.find((s) => s.id === spId);
+      return sp ? `定点宝可梦 #${sp.id} ${sp.cn}` : `定点宝可梦 #${spId}`;
+    }
+    const macro = gfxMacroById.get(graphicsId) || `OBJ_${graphicsId}`;
+    return getObjGfxCnLabel(graphicsId, macro);
+  };
+
   // ==================== TAB 1: STORY SCRIPT BLOCKS STATE ====================
+  const hasInitialSelectedNpc =
+    selectedNpcIndex != null &&
+    selectedNpcIndex >= 0 &&
+    selectedNpcIndex < activeMap.objectEvents.length;
+  const [storyTriggerMode, setStoryTriggerMode] = useState<StoryTriggerMode>(
+    hasInitialSelectedNpc ? 'bind_npc' : 'coord'
+  );
+  const [pickedStoryCoord, setPickedStoryCoord] = useState<{
+    mapKey: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [pickedNpcIdx, setPickedNpcIdx] = useState<number | null>(() =>
+    hasInitialSelectedNpc ? selectedNpcIndex! : null
+  );
+  const [storyCoordPersistent, setStoryCoordPersistent] = useState<boolean>(true);
+  const [storyCoordVarOverride, setStoryCoordVarOverride] = useState<string | null>(null);
+  const [storySpawnGfxQuery, setStorySpawnGfxQuery] = useState<string>('');
+  const [storySpawnGfxId, setStorySpawnGfxId] = useState<number>(() => {
+    return (
+      spawnGfxIdByMacro.get('OBJ_EVENT_GFX_MAY_NORMAL') ??
+      engine.getCustomNpcSlotId(1)
+    );
+  });
+  const [storyPortraitSlotId, setStoryPortraitSlotId] = useState<number>(0);
+
   const [storyKind, setStoryKind] = useState<StoryBlockKind>('camera_pan');
   const [storyLabelOverride, setStoryLabelOverride] = useState<string | null>(null);
   const [storyDirection, setStoryDirection] = useState<MoveDirection>('up');
   const [storySteps, setStorySteps] = useState<number>(4);
   const [storyNpcSymbol, setStoryNpcSymbol] = useState<string>('VAR_LAST_TALKED');
+  const [storyNpcSymbolManual, setStoryNpcSymbolManual] = useState<boolean>(false);
   const [storyIntroText, setStoryIntroText] = useState<string>(
     '看那边！前面好像发生了什么特别的事情！'
   );
@@ -490,6 +834,567 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     flagsCatalog.badges[0]?.name || 'FLAG_BADGE01_GET'
   );
   const [storyFlagOverride, setStoryFlagOverride] = useState<string | null>(null);
+
+  // Derived active map trigger coordinates & target NPC
+  const triggerX =
+    pickedStoryCoord && pickedStoryCoord.mapKey === activeMap.key
+      ? Math.max(0, Math.min(Math.max(0, activeMap.width - 1), pickedStoryCoord.x))
+      : Math.max(0, Math.min(Math.max(0, activeMap.width - 1), Math.floor(activeMap.width / 2)));
+  const triggerY =
+    pickedStoryCoord && pickedStoryCoord.mapKey === activeMap.key
+      ? Math.max(0, Math.min(Math.max(0, activeMap.height - 1), pickedStoryCoord.y))
+      : Math.max(0, Math.min(Math.max(0, activeMap.height - 1), Math.floor(activeMap.height / 2)));
+
+  const setTriggerCoord = (x: number, y: number) => {
+    const cx = Math.max(0, Math.min(Math.max(0, activeMap.width - 1), x));
+    const cy = Math.max(0, Math.min(Math.max(0, activeMap.height - 1), y));
+    setPickedStoryCoord({ mapKey: activeMap.key, x: cx, y: cy });
+  };
+
+  const effectiveTargetNpcIdx = useMemo(() => {
+    if (activeMap.objectEvents.length === 0) return -1;
+    if (pickedNpcIdx !== null && pickedNpcIdx >= 0 && pickedNpcIdx < activeMap.objectEvents.length) {
+      return pickedNpcIdx;
+    }
+    if (
+      selectedNpcIndex != null &&
+      selectedNpcIndex >= 0 &&
+      selectedNpcIndex < activeMap.objectEvents.length
+    ) {
+      return selectedNpcIndex;
+    }
+    return 0;
+  }, [activeMap.objectEvents.length, pickedNpcIdx, selectedNpcIndex]);
+
+  const targetNpc =
+    effectiveTargetNpcIdx >= 0 ? activeMap.objectEvents[effectiveTargetNpcIdx] ?? null : null;
+
+  const targetNpcRecommendedSym =
+    targetNpc && effectiveTargetNpcIdx >= 0
+      ? getNpcLocalIdSymbol(targetNpc, effectiveTargetNpcIdx)
+      : null;
+
+  const effectiveStoryNpcSymbol = useMemo(() => {
+    if (storyNpcSymbolManual) return storyNpcSymbol;
+    if (storyTriggerMode === 'bind_npc' && targetNpcRecommendedSym) {
+      return targetNpcRecommendedSym;
+    }
+    if (
+      storyTriggerMode === 'coord' &&
+      storyKind === 'npc_approach' &&
+      activeMap.objectEvents.length > 0
+    ) {
+      return getNpcLocalIdSymbol(activeMap.objectEvents[0], 0);
+    }
+    return storyNpcSymbol;
+  }, [
+    activeMap.objectEvents,
+    storyKind,
+    storyNpcSymbol,
+    storyNpcSymbolManual,
+    storyTriggerMode,
+    targetNpcRecommendedSym,
+  ]);
+
+  // Safe coord trigger variable audit & selector
+  const usedCoordVarSet = useMemo(() => {
+    const used = new Set<string>();
+    const varRe = /\b(VAR_UNUSED_0x[0-9A-Fa-f]+|VAR_TEMP_[0-9A-F])\b/g;
+    for (const map of mergedMapsForAudit) {
+      for (const ce of map.coordEvents) {
+        if (ce.varSymbol) used.add(ce.varSymbol);
+        if (ce.triggerVar) {
+          const matched = SAFE_COORD_TRIGGER_VARS.find((v) => v.id === ce.triggerVar);
+          if (matched) used.add(matched.name);
+        }
+      }
+      if (map.scriptsInc) {
+        let m: RegExpExecArray | null;
+        varRe.lastIndex = 0;
+        while ((m = varRe.exec(map.scriptsInc)) !== null) used.add(m[1]);
+      }
+    }
+    if (decompScripts) {
+      for (const entry of Object.values(decompScripts)) {
+        if (Array.isArray(entry.coordEventsMeta)) {
+          for (const ce of entry.coordEventsMeta) {
+            if (ce.varSymbol) used.add(ce.varSymbol);
+          }
+        }
+        if (entry.scriptsInc) {
+          let m: RegExpExecArray | null;
+          varRe.lastIndex = 0;
+          while ((m = varRe.exec(entry.scriptsInc)) !== null) used.add(m[1]);
+        }
+      }
+    }
+    return used;
+  }, [decompScripts, mergedMapsForAudit]);
+
+  const coordVarsForRule = useMemo(
+    () => SAFE_COORD_TRIGGER_VARS.filter((v) => v.persistent === storyCoordPersistent),
+    [storyCoordPersistent]
+  );
+
+  const autoPickedCoordVar = useMemo<SafeCoordTriggerVar>(() => {
+    return pickNextAvailableCoordVar({
+      decompScripts,
+      modifiedMaps: mergedMapsForAudit,
+      persistent: storyCoordPersistent,
+    });
+  }, [decompScripts, mergedMapsForAudit, storyCoordPersistent]);
+
+  const selectedCoordVar = useMemo<SafeCoordTriggerVar>(() => {
+    if (storyCoordVarOverride) {
+      const found = SAFE_COORD_TRIGGER_VARS.find(
+        (v) => v.name === storyCoordVarOverride && v.persistent === storyCoordPersistent
+      );
+      if (found) return found;
+    }
+    return autoPickedCoordVar;
+  }, [autoPickedCoordVar, storyCoordPersistent, storyCoordVarOverride]);
+
+  const cycleNextFreeCoordVar = () => {
+    const freePool = coordVarsForRule.filter((v) => !usedCoordVarSet.has(v.name));
+    const pool = freePool.length > 0 ? freePool : coordVarsForRule;
+    if (pool.length === 0) return;
+    const idx = pool.findIndex((v) => v.name === selectedCoordVar.name);
+    const next = pool[(idx + 1) % pool.length];
+    setStoryCoordVarOverride(next.name);
+    onNotify(`🎲 已切换触发变量：${next.name}`);
+  };
+
+  // Filtered NPC appearance list for 'spawn_npc' mode
+  const filteredSpawnGfx = useMemo(() => {
+    const q = storySpawnGfxQuery.trim().toLowerCase();
+    const list = !q
+      ? spawnGfxCatalog
+      : spawnGfxCatalog.filter(
+          (item) =>
+            item.label.toLowerCase().includes(q) ||
+            item.name.toLowerCase().includes(q) ||
+            String(item.id) === q
+        );
+    if (!q) return list;
+    const current = spawnGfxCatalog.find((item) => item.id === storySpawnGfxId);
+    if (current && !list.some((item) => item.id === current.id)) {
+      return [current, ...list];
+    }
+    return list;
+  }, [spawnGfxCatalog, storySpawnGfxId, storySpawnGfxQuery]);
+
+  const filteredSpawnCustom = useMemo(
+    () => filteredSpawnGfx.filter((g) => g.category === 'custom'),
+    [filteredSpawnGfx]
+  );
+  const filteredSpawnLegendary = useMemo(
+    () => filteredSpawnGfx.filter((g) => g.category === 'legendary_item').slice(0, 60),
+    [filteredSpawnGfx]
+  );
+  const filteredSpawnPeople = useMemo(
+    () => filteredSpawnGfx.filter((g) => g.category === 'people').slice(0, 90),
+    [filteredSpawnGfx]
+  );
+
+  const effectiveSpawnGfxId = useMemo(() => {
+    if (spawnGfxCatalog.some((g) => g.id === storySpawnGfxId)) return storySpawnGfxId;
+    return spawnGfxCatalog[0]?.id ?? engine.getCustomNpcSlotId(1);
+  }, [engine, spawnGfxCatalog, storySpawnGfxId]);
+
+  const effectiveStoryPortraitSlotId = useMemo(() => {
+    if (
+      storyPortraitSlotId > 0 &&
+      enabledPortraits.some((p) => p.slotId === storyPortraitSlotId)
+    ) {
+      return storyPortraitSlotId;
+    }
+    return 0;
+  }, [enabledPortraits, storyPortraitSlotId]);
+
+  const activeAutoMatchedPortrait = useMemo<DialoguePortraitEntry | null>(() => {
+    if (storyTriggerMode === 'bind_npc' && targetNpc) {
+      return portraitByGraphicsId.get(targetNpc.graphicsId) ?? null;
+    }
+    if (storyTriggerMode === 'spawn_npc') {
+      return portraitByGraphicsId.get(effectiveSpawnGfxId) ?? null;
+    }
+    return null;
+  }, [effectiveSpawnGfxId, portraitByGraphicsId, storyTriggerMode, targetNpc]);
+
+  const tileOverlapWarp = useMemo(
+    () => activeMap.warps.some((w) => w.x === triggerX && w.y === triggerY),
+    [activeMap.warps, triggerX, triggerY]
+  );
+  const tileOverlapCoordCount = useMemo(
+    () => activeMap.coordEvents.filter((c) => c.x === triggerX && c.y === triggerY).length,
+    [activeMap.coordEvents, triggerX, triggerY]
+  );
+  const tileOverlapNpcIdx = useMemo(
+    () => activeMap.objectEvents.findIndex((o) => o.x === triggerX && o.y === triggerY),
+    [activeMap.objectEvents, triggerX, triggerY]
+  );
+
+  // Live Interactive Current Map Canvas for Tab 1 (zero setState inside useEffect!)
+  const storyCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const storyTilePxRef = useRef<number>(12);
+
+  const storyMapTilePxEst =
+    Math.max(activeMap.width, activeMap.height) <= 24
+      ? 16
+      : Math.max(activeMap.width, activeMap.height) <= 48
+        ? 10
+        : 8;
+  const storyMapNaturalW = Math.max(1, activeMap.width) * storyMapTilePxEst;
+  const storyCanvasStyleWidth =
+    storyMapNaturalW < 260 ? Math.min(320, storyMapNaturalW * 2) : undefined;
+
+  useEffect(() => {
+    if (tab !== 'story' || storyTriggerMode === 'script_only') return;
+    const canvas = storyCanvasRef.current;
+    if (!canvas) return;
+    const base = getOrRenderBaseMapCanvas(activeMap);
+    if (!base) return;
+
+    const { canvas: baseCanvas, tilePx } = base;
+    storyTilePxRef.current = tilePx;
+    canvas.width = baseCanvas.width;
+    canvas.height = baseCanvas.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const approachingNpcIdx =
+      storyKind === 'npc_approach'
+        ? findNpcIndexBySymbol(activeMap.objectEvents, effectiveStoryNpcSymbol)
+        : -1;
+
+    let rafId = 0;
+    const drawFrame = (nowMs: number) => {
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(baseCanvas, 0, 0);
+
+      const pulse = 0.5 + 0.5 * Math.sin(nowMs / 220);
+      const labelFontSize = Math.max(7, Math.min(10, Math.floor(tilePx * 0.62)));
+
+      // 1. Warps: pale blue thin boxes so user avoids overlapping doorways
+      for (let i = 0; i < activeMap.warps.length; i++) {
+        const wp = activeMap.warps[i];
+        const rx = wp.x * tilePx;
+        const ry = wp.y * tilePx;
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.24)';
+        ctx.fillRect(rx, ry, tilePx, tilePx);
+        ctx.strokeStyle = 'rgba(125, 211, 252, 0.82)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(rx + 0.5, ry + 0.5, tilePx - 1, tilePx - 1);
+      }
+
+      // 2. Existing Coord Triggers: cyan-purple boxes + T1, T2...
+      for (let i = 0; i < activeMap.coordEvents.length; i++) {
+        const ce = activeMap.coordEvents[i];
+        const rx = ce.x * tilePx;
+        const ry = ce.y * tilePx;
+        ctx.fillStyle = 'rgba(168, 85, 247, 0.36)';
+        ctx.fillRect(rx, ry, tilePx, tilePx);
+        ctx.strokeStyle = '#c084fc';
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect(rx + 0.5, ry + 0.5, tilePx - 1, tilePx - 1);
+
+        const tag = `T${i + 1}`;
+        ctx.font = `700 ${labelFontSize}px JetBrains Mono, monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.78)';
+        ctx.fillText(tag, rx + tilePx / 2 + 0.8, ry + tilePx / 2 + 0.8);
+        ctx.fillStyle = '#f3e8ff';
+        ctx.fillText(tag, rx + tilePx / 2, ry + tilePx / 2);
+      }
+
+      // 3. Existing NPCs: amber boxes + N1, N2...
+      for (let i = 0; i < activeMap.objectEvents.length; i++) {
+        const ev = activeMap.objectEvents[i];
+        const rx = ev.x * tilePx;
+        const ry = ev.y * tilePx;
+        const isSelectedBindNpc =
+          storyTriggerMode === 'bind_npc' && i === effectiveTargetNpcIdx;
+        const isApproachNpc = i === approachingNpcIdx;
+
+        ctx.fillStyle = isSelectedBindNpc
+          ? 'rgba(16, 185, 129, 0.52)'
+          : 'rgba(245, 158, 11, 0.45)';
+        ctx.fillRect(rx, ry, tilePx, tilePx);
+        ctx.strokeStyle = isSelectedBindNpc
+          ? '#34d399'
+          : isApproachNpc
+            ? '#6ee7b7'
+            : '#fbbf24';
+        ctx.lineWidth = isSelectedBindNpc ? 2 : 1.5;
+        ctx.strokeRect(rx + 0.5, ry + 0.5, tilePx - 1, tilePx - 1);
+
+        const tag = `N${i + 1}`;
+        ctx.font = `700 ${labelFontSize}px JetBrains Mono, monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.82)';
+        ctx.fillText(tag, rx + tilePx / 2 + 0.8, ry + tilePx / 2 + 0.8);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(tag, rx + tilePx / 2, ry + tilePx / 2);
+      }
+
+      // 4. Direction Preview Arrow (camera_pan / npc_approach / badge_guard step-back)
+      if (storyKind === 'camera_pan' || storyKind === 'npc_approach') {
+        let origX = triggerX;
+        let origY = triggerY;
+        if (storyKind === 'camera_pan') {
+          if (storyTriggerMode === 'bind_npc' && targetNpc) {
+            origX = targetNpc.x;
+            origY = targetNpc.y;
+          }
+        } else if (storyKind === 'npc_approach') {
+          if (approachingNpcIdx >= 0) {
+            origX = activeMap.objectEvents[approachingNpcIdx].x;
+            origY = activeMap.objectEvents[approachingNpcIdx].y;
+          } else if (storyTriggerMode === 'bind_npc' && targetNpc) {
+            origX = targetNpc.x;
+            origY = targetNpc.y;
+          }
+        }
+        const [dx, dy] = DIR_DELTA[storyDirection];
+        const destX = Math.max(0, Math.min(activeMap.width - 1, origX + dx * storySteps));
+        const destY = Math.max(0, Math.min(activeMap.height - 1, origY + dy * storySteps));
+
+        // Destination tile highlight
+        ctx.save();
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.28)';
+        ctx.fillRect(destX * tilePx, destY * tilePx, tilePx, tilePx);
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(destX * tilePx + 0.5, destY * tilePx + 0.5, tilePx - 1, tilePx - 1);
+
+        const x1 = origX * tilePx + tilePx / 2;
+        const y1 = origY * tilePx + tilePx / 2;
+        const x2 = destX * tilePx + tilePx / 2;
+        const y2 = destY * tilePx + tilePx / 2;
+        const dist = Math.hypot(x2 - x1, y2 - y1);
+
+        if (dist > 2) {
+          ctx.shadowColor = '#10b981';
+          ctx.shadowBlur = 6;
+          ctx.strokeStyle = '#34d399';
+          ctx.lineWidth = Math.max(2, tilePx * 0.2);
+          ctx.setLineDash([6, 4]);
+          ctx.lineDashOffset = -(nowMs / 45) % 10;
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+
+          // Arrowhead
+          ctx.setLineDash([]);
+          const angle = Math.atan2(y2 - y1, x2 - x1);
+          const headLen = Math.max(6, tilePx * 0.65);
+          ctx.fillStyle = '#6ee7b7';
+          ctx.beginPath();
+          ctx.moveTo(x2, y2);
+          ctx.lineTo(
+            x2 - headLen * Math.cos(angle - Math.PI / 6),
+            y2 - headLen * Math.sin(angle - Math.PI / 6)
+          );
+          ctx.lineTo(
+            x2 - headLen * Math.cos(angle + Math.PI / 6),
+            y2 - headLen * Math.sin(angle + Math.PI / 6)
+          );
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+
+        const arrowTag = `${storyKind === 'camera_pan' ? '🎥' : '🚶'}${storySteps}格`;
+        drawCanvasPillBadge(
+          ctx,
+          arrowTag,
+          (x1 + x2) / 2,
+          (y1 + y2) / 2 - 4,
+          canvas.width,
+          canvas.height,
+          'rgba(6, 78, 59, 0.92)',
+          '#6ee7b7',
+          '#ecfdf5'
+        );
+      } else if (storyKind === 'badge_guard' && storyTriggerMode === 'coord') {
+        const rev = REVERSE_MOVE_DIR[storyDirection];
+        const [dx, dy] = DIR_DELTA[rev];
+        const backX = Math.max(0, Math.min(activeMap.width - 1, triggerX + dx));
+        const backY = Math.max(0, Math.min(activeMap.height - 1, triggerY + dy));
+        const x1 = triggerX * tilePx + tilePx / 2;
+        const y1 = triggerY * tilePx + tilePx / 2;
+        const x2 = backX * tilePx + tilePx / 2;
+        const y2 = backY * tilePx + tilePx / 2;
+        if (Math.hypot(x2 - x1, y2 - y1) > 2) {
+          ctx.save();
+          ctx.strokeStyle = '#fbbf24';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // 5. Active Pulsing Marker: selected NPC (bind_npc) OR selected tile crosshair (coord / spawn_npc)
+      if (storyTriggerMode === 'bind_npc' && targetNpc) {
+        const cx = targetNpc.x * tilePx + tilePx / 2;
+        const cy = targetNpc.y * tilePx + tilePx / 2;
+        const radius = tilePx * (0.72 + pulse * 0.5);
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(52, 211, 153, ${0.95 - pulse * 0.45})`;
+        ctx.lineWidth = Math.max(2, tilePx * 0.2);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, tilePx * 0.65, 0, Math.PI * 2);
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.restore();
+
+        drawCanvasPillBadge(
+          ctx,
+          `N${effectiveTargetNpcIdx + 1} (${targetNpc.x},${targetNpc.y})`,
+          cx,
+          cy - tilePx * 0.6,
+          canvas.width,
+          canvas.height,
+          'rgba(180, 83, 9, 0.94)',
+          '#fde68a'
+        );
+      } else if (storyTriggerMode === 'coord' || storyTriggerMode === 'spawn_npc') {
+        const rx = triggerX * tilePx;
+        const ry = triggerY * tilePx;
+        const cx = rx + tilePx / 2;
+        const cy = ry + tilePx / 2;
+        const isCoord = storyTriggerMode === 'coord';
+        const mainColor = isCoord ? '#2dd4bf' : '#f87171';
+        const softFill = isCoord ? 'rgba(20, 184, 166, 0.36)' : 'rgba(239, 68, 68, 0.36)';
+        const pulseRgba = isCoord
+          ? `rgba(45, 212, 191, ${0.95 - pulse * 0.45})`
+          : `rgba(248, 113, 113, ${0.95 - pulse * 0.45})`;
+
+        ctx.save();
+        ctx.fillStyle = softFill;
+        ctx.fillRect(rx, ry, tilePx, tilePx);
+        ctx.strokeStyle = mainColor;
+        ctx.lineWidth = 2;
+        ctx.strokeRect(rx + 0.5, ry + 0.5, tilePx - 1, tilePx - 1);
+
+        // Pulsing outer ring
+        ctx.beginPath();
+        ctx.arc(cx, cy, tilePx * (0.72 + pulse * 0.5), 0, Math.PI * 2);
+        ctx.strokeStyle = pulseRgba;
+        ctx.lineWidth = Math.max(2, tilePx * 0.18);
+        ctx.stroke();
+
+        // Crisp crosshair
+        const arm = Math.max(5, tilePx * 0.72);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(cx - arm, cy);
+        ctx.lineTo(cx + arm, cy);
+        ctx.moveTo(cx, cy - arm);
+        ctx.lineTo(cx, cy + arm);
+        ctx.stroke();
+        ctx.restore();
+
+        drawCanvasPillBadge(
+          ctx,
+          `${isCoord ? '🎯' : '➕'} (${triggerX},${triggerY})`,
+          cx,
+          cy - tilePx * 0.6,
+          canvas.width,
+          canvas.height,
+          isCoord ? 'rgba(13, 148, 136, 0.94)' : 'rgba(185, 28, 28, 0.94)',
+          isCoord ? '#99f6e4' : '#fecaca'
+        );
+      }
+
+      rafId = window.requestAnimationFrame(drawFrame);
+    };
+
+    rafId = window.requestAnimationFrame(drawFrame);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [
+    activeMap,
+    effectiveStoryNpcSymbol,
+    effectiveTargetNpcIdx,
+    storyDirection,
+    storyKind,
+    storySteps,
+    storyTriggerMode,
+    tab,
+    targetNpc,
+    triggerX,
+    triggerY,
+  ]);
+
+  const handleStoryCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = storyCanvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    const px = (e.clientX - rect.left) * scaleX;
+    const py = (e.clientY - rect.top) * scaleY;
+    const tilePx = storyTilePxRef.current || 12;
+    const tx = Math.max(0, Math.min(Math.max(0, activeMap.width - 1), Math.floor(px / tilePx)));
+    const ty = Math.max(0, Math.min(Math.max(0, activeMap.height - 1), Math.floor(py / tilePx)));
+
+    if (storyTriggerMode === 'bind_npc') {
+      if (activeMap.objectEvents.length === 0) {
+        onNotify('当前地图暂无 NPC，可切换为「新放一个 NPC」或「踩格自动触发」模式！');
+        return;
+      }
+      let hitIdx = activeMap.objectEvents.findIndex((ev) => ev.x === tx && ev.y === ty);
+      if (hitIdx < 0) {
+        let bestDist = 1.65;
+        const cx = px / tilePx;
+        const cy = py / tilePx;
+        for (let i = 0; i < activeMap.objectEvents.length; i++) {
+          const ev = activeMap.objectEvents[i];
+          const d = Math.hypot(ev.x + 0.5 - cx, ev.y + 0.5 - cy);
+          if (d < bestDist) {
+            bestDist = d;
+            hitIdx = i;
+          }
+        }
+      }
+      if (hitIdx >= 0) {
+        const hitNpc = activeMap.objectEvents[hitIdx];
+        setPickedNpcIdx(hitIdx);
+        onNotify(`🧑 已选中 NPC #${hitIdx + 1} (${hitNpc.x}, ${hitNpc.y})`);
+      } else {
+        onNotify(
+          `坐标 (${tx}, ${ty}) 上没有 NPC，请点击黄色 N1/N2 图标（或切换为「踩格触发 / 新放 NPC」）！`
+        );
+      }
+      return;
+    }
+
+    if (storyTriggerMode === 'coord' || storyTriggerMode === 'spawn_npc') {
+      setTriggerCoord(tx, ty);
+      onNotify(
+        storyTriggerMode === 'coord'
+          ? `🎯 踩格触发点已设为 (${tx}, ${ty})`
+          : `➕ 新 NPC 放置坐标已设为 (${tx}, ${ty})`
+      );
+    }
+  };
 
   const effectiveStoryFlag = storyFlagOverride ?? flagAudit.nextRecommendedFlag;
   const currentScenarioMeta =
@@ -591,7 +1496,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
       scriptLabel: effectiveStoryLabel,
       direction: storyDirection,
       steps: storySteps,
-      npcLocalIdSymbol: storyNpcSymbol,
+      npcLocalIdSymbol: effectiveStoryNpcSymbol,
       introText: storyIntroText,
       afterText: storyAfterText,
       yesText: storyYesText,
@@ -605,13 +1510,19 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
       level: storyLevel,
       flagName: effectiveStoryFlag,
       badgeFlag: storyBadgeFlag,
+      portraitSlotId:
+        effectiveStoryPortraitSlotId > 0 ? effectiveStoryPortraitSlotId : undefined,
+      oneTimeCoordVar: storyTriggerMode === 'coord' ? selectedCoordVar.name : undefined,
     });
   }, [
     activeMap.name,
     effectiveGiftItem,
     effectiveStoryFlag,
     effectiveStoryLabel,
+    effectiveStoryNpcSymbol,
+    effectiveStoryPortraitSlotId,
     effectiveStorySpecies,
+    selectedCoordVar.name,
     storyAfterText,
     storyAlreadyDoneText,
     storyBadgeFlag,
@@ -623,8 +1534,8 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     storyKind,
     storyLevel,
     storyNoText,
-    storyNpcSymbol,
     storySteps,
+    storyTriggerMode,
     storyYesNoItem,
     storyYesNoItemQty,
     storyYesText,
@@ -690,21 +1601,96 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
     onNotify(`🎲 已切换为空闲 Flag：${next.name}`);
   };
 
-  const selectedNpc =
-    selectedNpcIndex != null && selectedNpcIndex >= 0
-      ? activeMap.objectEvents[selectedNpcIndex] ?? null
-      : null;
-
-  const handleAppendStory = (bindToNpc: boolean) => {
+  const handleCommitStory = () => {
     const cleanLbl = cleanIdentifier(effectiveStoryLabel.trim(), defaultStoryLabel);
     const shouldSetNpcFlag =
-      bindToNpc &&
-      (storyKind === 'static_legendary' || (storyKind === 'one_time_gift' && storyHideGiftNpc));
+      storyKind === 'static_legendary' || (storyKind === 'one_time_gift' && storyHideGiftNpc);
+
+    if (storyTriggerMode === 'coord') {
+      const desc = `在 (${triggerX}, ${triggerY}) 放置踩点剧情「${currentScenarioMeta.title}」(${cleanLbl})`;
+      if (onPlaceCoordTriggerOnActiveMap) {
+        onPlaceCoordTriggerOnActiveMap({
+          scriptSnippet: generatedStoryCode,
+          scriptLabel: cleanLbl,
+          x: triggerX,
+          y: triggerY,
+          varSymbol: selectedCoordVar.name,
+          triggerVar: selectedCoordVar.id,
+          triggerValue: 0,
+          description: desc,
+        });
+      } else {
+        onAppendScriptToActiveMap({
+          scriptSnippet: generatedStoryCode,
+          scriptLabel: cleanLbl,
+          bindToSelectedNpc: false,
+          description: desc,
+        });
+      }
+      setStoryLabelOverride(null);
+      setStoryCoordVarOverride(null);
+      if (currentScenarioMeta.usesFlag) setStoryFlagOverride(null);
+      return;
+    }
+
+    if (storyTriggerMode === 'bind_npc') {
+      if (effectiveTargetNpcIdx < 0 || !targetNpc) {
+        onNotify('当前地图暂无可绑定的 NPC，请切换为「新放一个 NPC」或「踩格自动触发」模式！');
+        return;
+      }
+      const desc = `写入剧情「${currentScenarioMeta.title}」并绑定至 NPC #${effectiveTargetNpcIdx + 1} (${cleanLbl})`;
+      if (onBindScriptToMapNpc) {
+        onBindScriptToMapNpc({
+          scriptSnippet: generatedStoryCode,
+          scriptLabel: cleanLbl,
+          npcIndex: effectiveTargetNpcIdx,
+          npcFlagToSet: shouldSetNpcFlag ? effectiveStoryFlag : undefined,
+          description: desc,
+        });
+      } else {
+        onAppendScriptToActiveMap({
+          scriptSnippet: generatedStoryCode,
+          scriptLabel: cleanLbl,
+          bindToSelectedNpc: effectiveTargetNpcIdx === selectedNpcIndex,
+          npcFlagToSet: shouldSetNpcFlag ? effectiveStoryFlag : undefined,
+          description: desc,
+        });
+      }
+      setStoryLabelOverride(null);
+      if (currentScenarioMeta.usesFlag) setStoryFlagOverride(null);
+      return;
+    }
+
+    if (storyTriggerMode === 'spawn_npc') {
+      const desc = `在 (${triggerX}, ${triggerY}) 新建 NPC 并绑定剧情「${currentScenarioMeta.title}」(${cleanLbl})`;
+      if (onSpawnNpcWithScriptOnActiveMap) {
+        onSpawnNpcWithScriptOnActiveMap({
+          scriptSnippet: generatedStoryCode,
+          scriptLabel: cleanLbl,
+          x: triggerX,
+          y: triggerY,
+          graphicsId: effectiveSpawnGfxId,
+          flagSymbol: shouldSetNpcFlag ? effectiveStoryFlag : undefined,
+          description: desc,
+        });
+      } else {
+        onAppendScriptToActiveMap({
+          scriptSnippet: generatedStoryCode,
+          scriptLabel: cleanLbl,
+          bindToSelectedNpc: false,
+          description: desc,
+        });
+      }
+      setStoryLabelOverride(null);
+      if (currentScenarioMeta.usesFlag) setStoryFlagOverride(null);
+      return;
+    }
+
+    // script_only mode
     onAppendScriptToActiveMap({
       scriptSnippet: generatedStoryCode,
       scriptLabel: cleanLbl,
-      bindToSelectedNpc: bindToNpc,
-      npcFlagToSet: shouldSetNpcFlag ? effectiveStoryFlag : undefined,
+      bindToSelectedNpc: false,
       description: `写入剧情积木「${currentScenarioMeta.title}」(${cleanLbl})`,
     });
     setStoryLabelOverride(null);
@@ -1593,34 +2579,176 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
           {/* ==================== TAB 1: STORY SCRIPT BLOCKS ==================== */}
           {tab === 'story' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
-              {/* 6 Scenario Cards */}
+              {/* STEP 1: Live Interactive Map Trigger Picker & Mode Selector */}
               <div
+                className="card-box"
                 style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 155px), 1fr))',
-                  gap: 8,
+                  minWidth: 0,
+                  border: '1px solid hsla(156, 68%, 48%, 0.32)',
                 }}
               >
-                {STORY_SCENARIO_CARDS.map((card) => {
-                  const isActive = storyKind === card.kind;
-                  return (
-                    <button
-                      key={card.kind}
-                      type="button"
-                      onClick={() => handleSelectStoryKind(card.kind)}
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span style={{ fontWeight: 700, fontSize: 13 }}>
+                    🗺️ 第一步：在当前地图上选择触发方式与位置
+                  </span>
+                  <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <span className="badge mono">
+                      {activeMap.label} ({activeMap.width}×{activeMap.height})
+                    </span>
+                    <span className="badge">
+                      NPC {activeMap.objectEvents.length} · 踩点 {activeMap.coordEvents.length} ·
+                      传送门 {activeMap.warps.length}
+                    </span>
+                  </div>
+                </div>
+
+                {/* 4-in-1 Trigger Mode Switcher */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 155px), 1fr))',
+                    gap: 6,
+                  }}
+                >
+                  {(
+                    [
+                      {
+                        mode: 'coord' as StoryTriggerMode,
+                        icon: <Crosshair size={13} style={{ flexShrink: 0 }} />,
+                        title: '🎯 踩格自动触发 (Coord)',
+                        sub: '走到 (x, y) 立即自动触发',
+                      },
+                      {
+                        mode: 'bind_npc' as StoryTriggerMode,
+                        icon: <Users size={13} style={{ flexShrink: 0 }} />,
+                        title: '🧑 绑定本图已有 NPC',
+                        sub: `点选黄色 NPC 绑定 (${activeMap.objectEvents.length}个)`,
+                      },
+                      {
+                        mode: 'spawn_npc' as StoryTriggerMode,
+                        icon: <UserPlus size={13} style={{ flexShrink: 0 }} />,
+                        title: '➕ 新放 NPC 并绑定',
+                        sub: '选格放新人物 + 自动绑脚本',
+                      },
+                      {
+                        mode: 'script_only' as StoryTriggerMode,
+                        icon: <Code2 size={13} style={{ flexShrink: 0 }} />,
+                        title: '📄 仅写 scripts.inc',
+                        sub: '高级模式，不改动地图事件',
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const active = storyTriggerMode === item.mode;
+                    return (
+                      <button
+                        key={item.mode}
+                        type="button"
+                        onClick={() => setStoryTriggerMode(item.mode)}
+                        style={{
+                          textAlign: 'left',
+                          padding: '8px 9px',
+                          borderRadius: 'var(--radius-sm)',
+                          border: active
+                            ? '1.5px solid var(--accent-jade-bright)'
+                            : '1px solid var(--border-default)',
+                          background: active ? 'var(--bg-active)' : 'var(--bg-elevated)',
+                          color: 'var(--text-primary)',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 3,
+                          minWidth: 0,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            fontWeight: 700,
+                            fontSize: 12,
+                            lineHeight: 1.3,
+                          }}
+                        >
+                          {item.icon}
+                          <span>{item.title}</span>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            lineHeight: 1.3,
+                          }}
+                        >
+                          {item.sub}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Live Interactive Map Canvas + Mode Controls */}
+                {storyTriggerMode === 'script_only' ? (
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 'var(--radius-xs)',
+                      background: 'var(--bg-input)',
+                      border: '1px solid var(--border-default)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                      📄 高级模式：只把下方生成的 RHH 汇编代码追加到{' '}
+                      <code className="mono">data/maps/{activeMap.name}/scripts.inc</code>
+                      ，不会修改本图的 NPC 或踩格触发器。
+                    </span>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={WRAP_BTN_STYLE}
+                        onClick={() => setStoryTriggerMode('coord')}
+                      >
+                        🎯 改用踩格触发
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={WRAP_BTN_STYLE}
+                        onClick={() => setStoryTriggerMode('bind_npc')}
+                      >
+                        🧑 改绑已有 NPC
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
+                      gap: 12,
+                      alignItems: 'start',
+                    }}
+                  >
+                    {/* Left: Live Interactive Map Canvas */}
+                    <div
                       style={{
-                        textAlign: 'left',
-                        padding: '10px 10px',
-                        borderRadius: 'var(--radius-sm)',
-                        border: isActive
-                          ? '1.5px solid var(--accent-jade-bright)'
-                          : '1px solid var(--border-default)',
-                        background: isActive ? 'var(--bg-active)' : 'var(--bg-elevated)',
-                        color: 'var(--text-primary)',
-                        cursor: 'pointer',
                         display: 'flex',
                         flexDirection: 'column',
-                        gap: 4,
+                        gap: 6,
                         minWidth: 0,
                       }}
                     >
@@ -1629,40 +2757,803 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'space-between',
-                          gap: 4,
+                          gap: 6,
+                          flexWrap: 'wrap',
                         }}
                       >
-                        <span style={{ fontWeight: 700, fontSize: 12.5 }}>
-                          {card.emoji} {card.title}
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>
+                          <MapPin
+                            size={13}
+                            color={
+                              storyTriggerMode === 'coord'
+                                ? '#2dd4bf'
+                                : storyTriggerMode === 'spawn_npc'
+                                  ? '#f87171'
+                                  : '#fbbf24'
+                            }
+                            style={{ verticalAlign: -2, marginRight: 4 }}
+                          />
+                          {storyTriggerMode === 'coord'
+                            ? '实景选点：点击地图任意格子放置踩格触发器'
+                            : storyTriggerMode === 'spawn_npc'
+                              ? '实景选点：点击地图任意格子放置新 NPC'
+                              : '实景选人：点击地图黄色 N1/N2 图标选中 NPC'}
                         </span>
-                        {card.usesFlag && (
+                      </div>
+
+                      <div
+                        style={{
+                          width: '100%',
+                          maxHeight: 280,
+                          overflow: 'auto',
+                          display: 'flex',
+                          justifyContent: 'center',
+                          alignItems: 'flex-start',
+                          background: '#050807',
+                          borderRadius: 6,
+                          padding: 6,
+                          border: '1px solid var(--border-subtle)',
+                        }}
+                      >
+                        <canvas
+                          ref={storyCanvasRef}
+                          className="pixelated"
+                          onClick={handleStoryCanvasClick}
+                          style={{
+                            width: storyCanvasStyleWidth,
+                            maxWidth: '100%',
+                            height: 'auto',
+                            cursor: 'crosshair',
+                            display: 'block',
+                            touchAction: 'manipulation',
+                          }}
+                        />
+                      </div>
+
+                      {/* Compact Canvas Color Legend */}
+                      <div
+                        style={{
+                          display: 'flex',
+                          gap: 6,
+                          flexWrap: 'wrap',
+                          fontSize: 11,
+                          color: 'var(--text-secondary)',
+                          alignItems: 'center',
+                        }}
+                      >
+                        <span>🟨 N# 已有NPC</span>
+                        <span>🟪 T# 已有踩点</span>
+                        <span>🟦 传送门</span>
+                        {(storyTriggerMode === 'coord' || storyTriggerMode === 'spawn_npc') && (
                           <span
-                            className="badge"
                             style={{
-                              fontSize: 9.5,
-                              color: 'var(--accent-amber)',
-                              flexShrink: 0,
+                              color: storyTriggerMode === 'coord' ? '#2dd4bf' : '#f87171',
+                              fontWeight: 600,
                             }}
                           >
-                            自动Flag
+                            {storyTriggerMode === 'coord' ? '🎯 选中踩格' : '➕ 新NPC站位'}
+                          </span>
+                        )}
+                        {(storyKind === 'camera_pan' || storyKind === 'npc_approach') && (
+                          <span style={{ color: '#34d399', fontWeight: 600 }}>
+                            🟢 虚线箭头：
+                            {storyKind === 'camera_pan' ? '镜头移动预览' : 'NPC走近路线'}(
+                            {storySteps}格)
                           </span>
                         )}
                       </div>
-                      <span
-                        style={{
-                          fontSize: 11,
-                          color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
-                          lineHeight: 1.35,
-                        }}
-                      >
-                        {card.subtitle}
-                      </span>
-                    </button>
-                  );
-                })}
+
+                      {/* X / Y Precision Micro-Adjust Controls (great for mobile touch!) */}
+                      {(storyTriggerMode === 'coord' || storyTriggerMode === 'spawn_npc') && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 6,
+                            padding: '8px 10px',
+                            borderRadius: 'var(--radius-xs)',
+                            background: 'var(--bg-input)',
+                            border: '1px solid var(--border-default)',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 125px), 1fr))',
+                              gap: 8,
+                            }}
+                          >
+                            <div>
+                              <label className="field-lbl">
+                                触发坐标 X（0 ~ {Math.max(0, activeMap.width - 1)}）
+                              </label>
+                              <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm mono"
+                                  style={{ padding: '0 8px' }}
+                                  onClick={() => setTriggerCoord(triggerX - 1, triggerY)}
+                                  aria-label="X减1"
+                                >
+                                  −
+                                </button>
+                                <input
+                                  type="number"
+                                  className="input mono"
+                                  style={{ flex: 1, minWidth: 48, textAlign: 'center' }}
+                                  min={0}
+                                  max={Math.max(0, activeMap.width - 1)}
+                                  value={triggerX}
+                                  onChange={(e) =>
+                                    setTriggerCoord(parseInt(e.target.value, 10) || 0, triggerY)
+                                  }
+                                />
+                                <button
+                                  type="button"
+                                  className="btn btn-sm mono"
+                                  style={{ padding: '0 8px' }}
+                                  onClick={() => setTriggerCoord(triggerX + 1, triggerY)}
+                                  aria-label="X加1"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            </div>
+                            <div>
+                              <label className="field-lbl">
+                                触发坐标 Y（0 ~ {Math.max(0, activeMap.height - 1)}）
+                              </label>
+                              <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm mono"
+                                  style={{ padding: '0 8px' }}
+                                  onClick={() => setTriggerCoord(triggerX, triggerY - 1)}
+                                  aria-label="Y减1"
+                                >
+                                  −
+                                </button>
+                                <input
+                                  type="number"
+                                  className="input mono"
+                                  style={{ flex: 1, minWidth: 48, textAlign: 'center' }}
+                                  min={0}
+                                  max={Math.max(0, activeMap.height - 1)}
+                                  value={triggerY}
+                                  onChange={(e) =>
+                                    setTriggerCoord(triggerX, parseInt(e.target.value, 10) || 0)
+                                  }
+                                />
+                                <button
+                                  type="button"
+                                  className="btn btn-sm mono"
+                                  style={{ padding: '0 8px' }}
+                                  onClick={() => setTriggerCoord(triggerX, triggerY + 1)}
+                                  aria-label="Y加1"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+
+                          {tileOverlapWarp && (
+                            <div style={{ fontSize: 11.5, color: 'var(--accent-amber)' }}>
+                              ⚠️ 坐标 ({triggerX}, {triggerY}) 已有传送门，建议微调到旁边一格避免冲突！
+                            </div>
+                          )}
+                          {storyTriggerMode === 'coord' && tileOverlapCoordCount > 0 && (
+                            <div style={{ fontSize: 11.5, color: 'var(--accent-sky)' }}>
+                              ℹ️ 坐标 ({triggerX}, {triggerY}) 已有 {tileOverlapCoordCount}{' '}
+                              个踩格触发器，叠加放置时请确认触发变量不同。
+                            </div>
+                          )}
+                          {storyTriggerMode === 'spawn_npc' && tileOverlapNpcIdx >= 0 && (
+                            <div style={{ fontSize: 11.5, color: 'var(--accent-amber)' }}>
+                              ⚠️ 坐标 ({triggerX}, {triggerY}) 上已有 NPC #{tileOverlapNpcIdx + 1}
+                              ，建议点选旁边空地放置新 NPC！
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Right: Mode-Specific Trigger Configuration */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      {/* Mode 1: Coord Trigger Rule + Safe Variable */}
+                      {storyTriggerMode === 'coord' && (
+                        <>
+                          <div
+                            style={{
+                              padding: '9px 10px',
+                              borderRadius: 'var(--radius-xs)',
+                              background: 'var(--bg-input)',
+                              border: '1px solid hsla(172, 66%, 50%, 0.35)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 8,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 6,
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <span style={{ fontSize: 12, fontWeight: 700, color: '#2dd4bf' }}>
+                                🎯 踩格触发规则
+                              </span>
+                              <span className="badge mono">
+                                坐标 ({triggerX}, {triggerY})
+                              </span>
+                            </div>
+                            <div
+                              style={{
+                                display: 'grid',
+                                gridTemplateColumns:
+                                  'repeat(auto-fit, minmax(min(100%, 130px), 1fr))',
+                                gap: 6,
+                              }}
+                            >
+                              <button
+                                type="button"
+                                className={`btn btn-sm ${storyCoordPersistent ? 'active' : ''}`}
+                                style={WRAP_BTN_STYLE}
+                                onClick={() => {
+                                  setStoryCoordPersistent(true);
+                                  setStoryCoordVarOverride(null);
+                                }}
+                              >
+                                🔒 只触发一次（永久）
+                              </button>
+                              <button
+                                type="button"
+                                className={`btn btn-sm ${!storyCoordPersistent ? 'active' : ''}`}
+                                style={WRAP_BTN_STYLE}
+                                onClick={() => {
+                                  setStoryCoordPersistent(false);
+                                  setStoryCoordVarOverride(null);
+                                }}
+                              >
+                                🔁 每次进图可触发
+                              </button>
+                            </div>
+                            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.4 }}>
+                              {storyCoordPersistent
+                                ? '自动分配安全空闲 VAR_UNUSED_0x40*，脚本末尾写入 setvar VAR, 1，永久仅触发一次不死循环！'
+                                : '使用临时变量 VAR_TEMP_0..3，本次在图内不重复触发，离开再进图后重置可再触发。'}
+                            </div>
+                          </div>
+
+                          <div
+                            style={{
+                              padding: '9px 10px',
+                              borderRadius: 'var(--radius-xs)',
+                              background: 'var(--bg-input)',
+                              border: usedCoordVarSet.has(selectedCoordVar.name)
+                                ? '1px solid var(--accent-amber)'
+                                : '1px solid hsla(156, 68%, 48%, 0.35)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 6,
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  color: usedCoordVarSet.has(selectedCoordVar.name)
+                                    ? 'var(--accent-amber)'
+                                    : 'var(--accent-jade-bright)',
+                                }}
+                              >
+                                {usedCoordVarSet.has(selectedCoordVar.name)
+                                  ? `⚠️ ${selectedCoordVar.name} 已被其他脚本引用`
+                                  : `🟢 空闲安全变量：${selectedCoordVar.name}`}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={cycleNextFreeCoordVar}
+                              >
+                                <Shuffle size={12} /> 换一个空闲变量
+                              </button>
+                            </div>
+                            <select
+                              className="select mono"
+                              style={{ minWidth: 0, maxWidth: '100%' }}
+                              value={selectedCoordVar.name}
+                              onChange={(e) => setStoryCoordVarOverride(e.target.value)}
+                            >
+                              {coordVarsForRule.map((v) => {
+                                const isUsed = usedCoordVarSet.has(v.name);
+                                return (
+                                  <option key={v.name} value={v.name}>
+                                    {isUsed ? '⚠️ [已用] ' : '🟢 [空闲] '}
+                                    {v.name} · {v.label}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              触发条件：<code className="mono">{selectedCoordVar.name} == 0</code>
+                              ，完成后自动 <code className="mono">setvar {selectedCoordVar.name}, 1</code>
+                            </div>
+                          </div>
+
+                          {activeMap.coordEvents.length > 0 && (
+                            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+                              <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                本图已有踩点：
+                              </span>
+                              {activeMap.coordEvents.slice(0, 12).map((ce, idx) => (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  className="btn btn-sm mono"
+                                  style={{ height: 22, fontSize: 10.5, padding: '0 6px' }}
+                                  onClick={() => setTriggerCoord(ce.x, ce.y)}
+                                  title={ce.scriptSymbol || ce.varSymbol || ''}
+                                >
+                                  T{idx + 1} ({ce.x},{ce.y})
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {/* Mode 2: Bind Existing Map NPC */}
+                      {storyTriggerMode === 'bind_npc' && (
+                        <>
+                          {activeMap.objectEvents.length === 0 ? (
+                            <div
+                              style={{
+                                padding: 12,
+                                borderRadius: 'var(--radius-xs)',
+                                background: 'var(--bg-input)',
+                                border: '1px solid var(--border-default)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 8,
+                              }}
+                            >
+                              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                                当前地图暂时还没有任何 NPC 事件，可以直接切到「新放 NPC」或「踩格触发」！
+                              </span>
+                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  style={WRAP_BTN_STYLE}
+                                  onClick={() => setStoryTriggerMode('spawn_npc')}
+                                >
+                                  ➕ 去地图上新放一个 NPC
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  style={WRAP_BTN_STYLE}
+                                  onClick={() => setStoryTriggerMode('coord')}
+                                >
+                                  🎯 改为踩格自动触发
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              <div>
+                                <label className="field-lbl">
+                                  选择本图已有 NPC（共 {activeMap.objectEvents.length} 个，也可直点左侧小地图）
+                                </label>
+                                <select
+                                  className="select"
+                                  style={{ minWidth: 0, maxWidth: '100%' }}
+                                  value={effectiveTargetNpcIdx}
+                                  onChange={(e) => setPickedNpcIdx(parseInt(e.target.value, 10) || 0)}
+                                >
+                                  {activeMap.objectEvents.map((ev, idx) => (
+                                    <option key={`${idx}-${ev.localId}`} value={idx}>
+                                      N{idx + 1} ({ev.x}, {ev.y}) · {getNpcGfxCnText(ev.graphicsId)}{' '}
+                                      · {ev.scriptSymbol || '未绑脚本'}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              {targetNpc && effectiveTargetNpcIdx >= 0 && (
+                                <div
+                                  style={{
+                                    padding: '10px',
+                                    borderRadius: 'var(--radius-xs)',
+                                    background: 'var(--bg-input)',
+                                    border: '1px solid hsla(38, 92%, 56%, 0.4)',
+                                    display: 'flex',
+                                    gap: 10,
+                                    alignItems: 'center',
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  <NpcSpriteThumb
+                                    engine={engine}
+                                    graphicsId={targetNpc.graphicsId}
+                                    size={44}
+                                  />
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: 3,
+                                      minWidth: 0,
+                                      flex: 1,
+                                    }}
+                                  >
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: 6,
+                                        flexWrap: 'wrap',
+                                      }}
+                                    >
+                                      <strong style={{ fontSize: 12.5, color: 'var(--accent-amber)' }}>
+                                        NPC #{effectiveTargetNpcIdx + 1}
+                                      </strong>
+                                      <span className="badge mono">
+                                        ({targetNpc.x}, {targetNpc.y})
+                                      </span>
+                                      <span className="badge mono">
+                                        {targetNpc.localIdSymbol || `LocalId #${targetNpc.localId}`}
+                                      </span>
+                                    </div>
+                                    <div
+                                      style={{
+                                        fontSize: 11.5,
+                                        color: 'var(--text-primary)',
+                                        overflowWrap: 'anywhere',
+                                      }}
+                                    >
+                                      外观：{getNpcGfxCnText(targetNpc.graphicsId)}
+                                    </div>
+                                    <div
+                                      className="mono"
+                                      style={{
+                                        fontSize: 11,
+                                        color: 'var(--text-secondary)',
+                                        overflowWrap: 'anywhere',
+                                      }}
+                                    >
+                                      当前脚本：
+                                      {targetNpc.scriptSymbol ||
+                                        (targetNpc.scriptPtr
+                                          ? `0x${targetNpc.scriptPtr.toString(16).toUpperCase()}`
+                                          : '无脚本 (NULL)')}
+                                    </div>
+                                    {portraitByGraphicsId.has(targetNpc.graphicsId) && (
+                                      <div
+                                        style={{
+                                          fontSize: 11,
+                                          color: 'var(--accent-jade-bright)',
+                                          fontWeight: 600,
+                                        }}
+                                      >
+                                        🎭 该外观已自动绑定立绘 #
+                                        {portraitByGraphicsId.get(targetNpc.graphicsId)!.slotId} ·{' '}
+                                        {portraitByGraphicsId.get(targetNpc.graphicsId)!
+                                          .speakerName || '角色立绘'}
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Touch-friendly quick NPC chips */}
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  gap: 4,
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                  maxHeight: 82,
+                                  overflowY: 'auto',
+                                }}
+                              >
+                                <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                  快捷点选：
+                                </span>
+                                {activeMap.objectEvents.map((ev, idx) => (
+                                  <button
+                                    key={`${idx}-${ev.localId}`}
+                                    type="button"
+                                    className={`btn btn-sm mono ${
+                                      idx === effectiveTargetNpcIdx ? 'active' : ''
+                                    }`}
+                                    style={{ height: 24, fontSize: 11, padding: '0 7px' }}
+                                    onClick={() => setPickedNpcIdx(idx)}
+                                  >
+                                    N{idx + 1} ({ev.x},{ev.y})
+                                  </button>
+                                ))}
+                              </div>
+                            </>
+                          )}
+                        </>
+                      )}
+
+                      {/* Mode 3: Spawn New NPC on Map Tile + Bind */}
+                      {storyTriggerMode === 'spawn_npc' && (
+                        <div
+                          style={{
+                            padding: '10px',
+                            borderRadius: 'var(--radius-xs)',
+                            background: 'var(--bg-input)',
+                            border: '1px solid hsla(4, 78%, 58%, 0.35)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 8,
+                            minWidth: 0,
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 10,
+                              minWidth: 0,
+                            }}
+                          >
+                            <NpcSpriteThumb
+                              engine={engine}
+                              graphicsId={effectiveSpawnGfxId}
+                              size={44}
+                            />
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 3,
+                                minWidth: 0,
+                                flex: 1,
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  flexWrap: 'wrap',
+                                }}
+                              >
+                                <strong style={{ fontSize: 12, color: '#f87171' }}>
+                                  ➕ 新 NPC 外观与站位
+                                </strong>
+                                <span className="badge mono">
+                                  ({triggerX}, {triggerY})
+                                </span>
+                              </div>
+                              <span
+                                style={{
+                                  fontSize: 11.5,
+                                  color: 'var(--text-primary)',
+                                  overflowWrap: 'anywhere',
+                                }}
+                              >
+                                {getNpcGfxCnText(effectiveSpawnGfxId)}
+                              </span>
+                              {portraitByGraphicsId.has(effectiveSpawnGfxId) && (
+                                <span
+                                  style={{
+                                    fontSize: 11,
+                                    color: 'var(--accent-jade-bright)',
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  🎭 已自动关联立绘 #
+                                  {portraitByGraphicsId.get(effectiveSpawnGfxId)!.slotId} ·{' '}
+                                  {portraitByGraphicsId.get(effectiveSpawnGfxId)!.speakerName ||
+                                    '角色立绘'}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Quick preset appearance chips */}
+                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                            {QUICK_SPAWN_PRESETS.map((preset) => {
+                              const pid = spawnGfxIdByMacro.get(preset.macro);
+                              if (pid == null) return null;
+                              return (
+                                <button
+                                  key={preset.macro}
+                                  type="button"
+                                  className={`btn btn-sm ${
+                                    effectiveSpawnGfxId === pid ? 'active' : ''
+                                  }`}
+                                  style={{ height: 23, fontSize: 10.5, padding: '0 6px' }}
+                                  onClick={() => {
+                                    setStorySpawnGfxQuery('');
+                                    setStorySpawnGfxId(pid);
+                                  }}
+                                >
+                                  {preset.shortLabel}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {/* Search + Grouped Appearance Select (16 custom slots #500..#515 pinned on top) */}
+                          <div style={{ position: 'relative' }}>
+                            <Search
+                              size={13}
+                              style={{
+                                position: 'absolute',
+                                left: 8,
+                                top: 9,
+                                color: 'var(--text-muted)',
+                              }}
+                            />
+                            <input
+                              type="text"
+                              className="input"
+                              style={{ paddingLeft: 26 }}
+                              placeholder="搜外观中文/编号（如 原创 / 500 / 烈空坐 / 小遥）..."
+                              value={storySpawnGfxQuery}
+                              onChange={(e) => setStorySpawnGfxQuery(e.target.value)}
+                            />
+                          </div>
+
+                          <select
+                            className="select"
+                            style={{ minWidth: 0, maxWidth: '100%' }}
+                            value={effectiveSpawnGfxId}
+                            onChange={(e) => setStorySpawnGfxId(parseInt(e.target.value, 10) || 0)}
+                          >
+                            {filteredSpawnCustom.length > 0 && (
+                              <optgroup label="★ 16 个原创角色槽 (#500..#515 · 置顶)">
+                                {filteredSpawnCustom.map((g) => {
+                                  const hasPortrait = portraitByGraphicsId.has(g.id);
+                                  const isEdited = engine.editedNpcSprites.has(g.id);
+                                  return (
+                                    <option key={g.id} value={g.id}>
+                                      {g.label}
+                                      {isEdited ? ' [🎨已绘]' : ''}
+                                      {hasPortrait ? ' [🎭含立绘]' : ''}
+                                    </option>
+                                  );
+                                })}
+                              </optgroup>
+                            )}
+                            {filteredSpawnLegendary.length > 0 && (
+                              <optgroup label="✨ 常见神兽 / 宝可梦 & 精灵球宝箱">
+                                {filteredSpawnLegendary.map((g) => (
+                                  <option key={g.id} value={g.id}>
+                                    {g.label}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                            {filteredSpawnPeople.length > 0 && (
+                              <optgroup label="🧑 常见人物 / NPC 外观">
+                                {filteredSpawnPeople.map((g) => (
+                                  <option key={g.id} value={g.id}>
+                                    {g.label}
+                                    {portraitByGraphicsId.has(g.id) ? ' [🎭含立绘]' : ''}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            )}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* Config Form + Live Code Preview Split */}
+              {/* STEP 2: 6 Scenario Cards */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span style={{ fontWeight: 700, fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                    🧩 第二步：选择剧情脚本积木模板
+                  </span>
+                </div>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 155px), 1fr))',
+                    gap: 8,
+                  }}
+                >
+                  {STORY_SCENARIO_CARDS.map((card) => {
+                    const isActive = storyKind === card.kind;
+                    return (
+                      <button
+                        key={card.kind}
+                        type="button"
+                        onClick={() => handleSelectStoryKind(card.kind)}
+                        style={{
+                          textAlign: 'left',
+                          padding: '10px 10px',
+                          borderRadius: 'var(--radius-sm)',
+                          border: isActive
+                            ? '1.5px solid var(--accent-jade-bright)'
+                            : '1px solid var(--border-default)',
+                          background: isActive ? 'var(--bg-active)' : 'var(--bg-elevated)',
+                          color: 'var(--text-primary)',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                          minWidth: 0,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 4,
+                          }}
+                        >
+                          <span style={{ fontWeight: 700, fontSize: 12.5 }}>
+                            {card.emoji} {card.title}
+                          </span>
+                          {card.usesFlag && (
+                            <span
+                              className="badge"
+                              style={{
+                                fontSize: 9.5,
+                                color: 'var(--accent-amber)',
+                                flexShrink: 0,
+                              }}
+                            >
+                              自动Flag
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          style={{
+                            fontSize: 11,
+                            color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            lineHeight: 1.35,
+                          }}
+                        >
+                          {card.subtitle}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* STEP 3: Config Form + Live Code Preview Split */}
               <div
                 style={{
                   display: 'grid',
@@ -1683,7 +3574,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                     }}
                   >
                     <span style={{ fontWeight: 700, fontSize: 13 }}>
-                      {currentScenarioMeta.emoji} 参数配置 · {currentScenarioMeta.title}
+                      {currentScenarioMeta.emoji} 第三步：参数配置 · {currentScenarioMeta.title}
                     </span>
                     <span className="badge">支持 4,006 简体中文自动换行</span>
                   </div>
@@ -1712,11 +3603,96 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                     </div>
                   </div>
 
+                  {/* v7.0 Dialogue Portrait + Speaker Nameplate Linkage */}
+                  <div
+                    style={{
+                      padding: '9px 10px',
+                      borderRadius: 'var(--radius-xs)',
+                      background: 'var(--bg-input)',
+                      border:
+                        effectiveStoryPortraitSlotId > 0
+                          ? '1px solid hsla(156, 68%, 48%, 0.45)'
+                          : '1px solid var(--border-default)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <label className="field-lbl" style={{ margin: 0 }}>
+                        🎭 绑定对话框角色立绘与姓名牌（可选）
+                      </label>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                        onClick={() => {
+                          if (onOpenPortraitWorkshop) {
+                            if (!confirmDiscard('all', '打开角色立绘与姓名牌工坊')) return;
+                            onOpenPortraitWorkshop();
+                          } else {
+                            onNotify('请在主界面打开「🎭 角色立绘工坊」上传立绘头像与姓名牌！');
+                          }
+                        }}
+                      >
+                        <Image size={12} /> 🎭 去上传/编辑立绘头像
+                      </button>
+                    </div>
+                    <select
+                      className="select"
+                      style={{ minWidth: 0, maxWidth: '100%' }}
+                      value={effectiveStoryPortraitSlotId}
+                      onChange={(e) => setStoryPortraitSlotId(parseInt(e.target.value, 10) || 0)}
+                    >
+                      <option value={0}>
+                        自动匹配（若绑定了带立绘外观的 NPC 会自动弹出）
+                      </option>
+                      {enabledPortraits.map((p) => (
+                        <option key={p.slotId} value={p.slotId}>
+                          #{p.slotId} · {p.speakerName || `角色槽 #${p.slotId}`} (
+                          {p.side === 'right' ? '右侧' : '左侧'}
+                          {p.hasPortrait ? '立绘' : '姓名牌'})
+                        </option>
+                      ))}
+                    </select>
+                    {effectiveStoryPortraitSlotId > 0 ? (
+                      <div
+                        className="mono"
+                        style={{
+                          fontSize: 11,
+                          color: 'var(--accent-jade-bright)',
+                          overflowWrap: 'anywhere',
+                        }}
+                      >
+                        ✨ 已注入 setvar VAR_0x8004, {effectiveStoryPortraitSlotId} + special
+                        Studio_SetDialoguePortrait
+                      </div>
+                    ) : activeAutoMatchedPortrait ? (
+                      <div style={{ fontSize: 11, color: 'var(--accent-sky)' }}>
+                        🎭 自动匹配生效：所选 NPC 外观已关联立绘 #
+                        {activeAutoMatchedPortrait.slotId} ·{' '}
+                        {activeAutoMatchedPortrait.speakerName || '角色立绘'}
+                      </div>
+                    ) : enabledPortraits.length === 0 ? (
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        暂无已启用的立绘槽位，点击上方「🎭 去上传/编辑立绘头像」即可一键配置。
+                      </div>
+                    ) : null}
+                  </div>
+
                   {/* Camera Pan & NPC Approach shared direction + steps */}
                   {(storyKind === 'camera_pan' || storyKind === 'npc_approach') && (
                     <div className="field-grid-2">
                       <div>
-                        <label className="field-lbl">移动方向</label>
+                        <label className="field-lbl">移动方向（小地图绿箭实时预览）</label>
                         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
                           {DIRECTION_OPTIONS.map((d) => (
                             <button
@@ -1766,34 +3742,74 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
 
                   {/* NPC Approach target NPC picker */}
                   {storyKind === 'npc_approach' && (
-                    <div>
-                      <label className="field-lbl">
-                        走过来的目标 NPC（当前图共 {activeMap.objectEvents.length} 个 NPC）
-                      </label>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <label className="field-lbl" style={{ margin: 0 }}>
+                          走过来的目标 NPC（当前图共 {activeMap.objectEvents.length} 个 NPC）
+                        </label>
+                        {storyTriggerMode === 'bind_npc' &&
+                          targetNpcRecommendedSym &&
+                          effectiveStoryNpcSymbol !== targetNpcRecommendedSym && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              style={{ height: 22, fontSize: 10.5, padding: '0 7px' }}
+                              onClick={() => {
+                                setStoryNpcSymbol(targetNpcRecommendedSym);
+                                setStoryNpcSymbolManual(false);
+                              }}
+                            >
+                              🎯 一键设为所选 NPC #{effectiveTargetNpcIdx + 1} (
+                              {targetNpcRecommendedSym})
+                            </button>
+                          )}
+                      </div>
                       <select
                         className="select"
                         style={{ minWidth: 0, maxWidth: '100%' }}
-                        value={storyNpcSymbol}
-                        onChange={(e) => setStoryNpcSymbol(e.target.value)}
+                        value={effectiveStoryNpcSymbol}
+                        onChange={(e) => {
+                          setStoryNpcSymbol(e.target.value);
+                          setStoryNpcSymbolManual(true);
+                        }}
                       >
                         <option value="VAR_LAST_TALKED">
                           ★ 当前对话 NPC（默认 · VAR_LAST_TALKED）
                         </option>
                         {activeMap.objectEvents.map((ev, idx) => {
+                          const val = getNpcLocalIdSymbol(ev, idx);
                           const hasNamedLocalId =
                             Boolean(ev.localIdSymbol) && /^[A-Za-z_]/.test(ev.localIdSymbol || '');
-                          const numericId = String(ev.localId || idx + 1);
-                          const val = hasNamedLocalId ? ev.localIdSymbol! : numericId;
                           return (
                             <option key={`${idx}-${ev.localId}`} value={val}>
-                              NPC #{idx + 1} ({ev.x},{ev.y}) ·{' '}
-                              {hasNamedLocalId
-                                ? ev.localIdSymbol
-                                : `编号 #${numericId} (LocalId)`}
+                              N{idx + 1} ({ev.x},{ev.y}) · {getNpcGfxCnText(ev.graphicsId)} ·{' '}
+                              {hasNamedLocalId ? ev.localIdSymbol : `LocalId #${val}`}
                             </option>
                           );
                         })}
                       </select>
+                      {storyTriggerMode === 'bind_npc' &&
+                        targetNpcRecommendedSym &&
+                        effectiveStoryNpcSymbol === targetNpcRecommendedSym && (
+                          <span style={{ fontSize: 11, color: 'var(--accent-jade-bright)' }}>
+                            ✨ 已自动同步为绑定 NPC #{effectiveTargetNpcIdx + 1} (
+                            {targetNpcRecommendedSym})
+                          </span>
+                        )}
+                      {storyTriggerMode === 'coord' &&
+                        effectiveStoryNpcSymbol === 'VAR_LAST_TALKED' && (
+                          <span style={{ fontSize: 11, color: 'var(--accent-amber)' }}>
+                            ⚠️ 踩格自动触发时没有“当前对话 NPC”，请从上方下拉选中具体 NPC 编号！
+                          </span>
+                        )}
                     </div>
                   )}
 
@@ -2053,6 +4069,30 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           ))}
                         </select>
                       </div>
+                      {storyTriggerMode === 'coord' && (
+                        <div>
+                          <label className="field-lbl">
+                            玩家前进方向（没徽章时自动向反方向退后 1 格）
+                          </label>
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
+                            {DIRECTION_OPTIONS.map((d) => (
+                              <button
+                                key={d.value}
+                                type="button"
+                                className={`btn btn-sm ${storyDirection === d.value ? 'active' : ''}`}
+                                style={{ padding: '0 4px' }}
+                                onClick={() => setStoryDirection(d.value)}
+                              >
+                                {d.value === 'up' && <ArrowUp size={12} />}
+                                {d.value === 'down' && <ArrowDown size={12} />}
+                                {d.value === 'left' && <ArrowLeft size={12} />}
+                                {d.value === 'right' && <ArrowRight size={12} />}
+                                {d.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                       <div>
                         <label className="field-lbl">未获得徽章时的拦路台词</label>
                         <textarea
@@ -2152,7 +4192,7 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                           />
                         </div>
                       </div>
-                      {selectedNpc && (
+                      {(storyTriggerMode === 'bind_npc' || storyTriggerMode === 'spawn_npc') && (
                         <label
                           style={{
                             display: 'flex',
@@ -2253,9 +4293,38 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                     <span style={{ fontWeight: 700, fontSize: 13 }}>
                       📜 实时生成的 RHH 标准汇编源码
                     </span>
-                    <span className="badge mono">
-                      {generatedStoryCode.split('\n').length} 行
-                    </span>
+                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {storyTriggerMode === 'coord' && (
+                        <span
+                          className="badge mono"
+                          style={{ color: '#2dd4bf', borderColor: 'hsla(172, 66%, 50%, 0.4)' }}
+                        >
+                          🎯 Coord ({triggerX},{triggerY})
+                        </span>
+                      )}
+                      {storyTriggerMode === 'bind_npc' && targetNpc && (
+                        <span
+                          className="badge mono"
+                          style={{
+                            color: 'var(--accent-amber)',
+                            borderColor: 'hsla(38, 92%, 56%, 0.4)',
+                          }}
+                        >
+                          🧑 NPC #{effectiveTargetNpcIdx + 1}
+                        </span>
+                      )}
+                      {storyTriggerMode === 'spawn_npc' && (
+                        <span
+                          className="badge mono"
+                          style={{ color: '#f87171', borderColor: 'hsla(4, 78%, 58%, 0.4)' }}
+                        >
+                          ➕ 新NPC ({triggerX},{triggerY})
+                        </span>
+                      )}
+                      <span className="badge mono">
+                        {generatedStoryCode.split('\n').length} 行
+                      </span>
+                    </div>
                   </div>
 
                   {/* Rare / unsupported GBA char warning */}
@@ -2302,40 +4371,54 @@ export const WorldToolsModal: React.FC<WorldToolsModalProps> = ({
                     {generatedStoryCode}
                   </pre>
 
-                  {/* 3 Action Buttons */}
+                  {/* Primary Action Button (mode-aware) + Copy Code */}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {selectedNpc && selectedNpcIndex != null && (
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        style={WRAP_BTN_STYLE}
-                        onClick={() => handleAppendStory(true)}
-                      >
-                        <Link2 size={14} style={{ flexShrink: 0 }} />
-                        <span>
-                          🔗 写入脚本并直接绑定到当前选中 NPC #{selectedNpcIndex + 1}
-                          {storyKind === 'static_legendary' ||
-                          (storyKind === 'one_time_gift' && storyHideGiftNpc)
-                            ? '（自动设好脚本名与隐藏 Flag）'
-                            : '（自动设好脚本名）'}
-                        </span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ ...WRAP_BTN_STYLE, width: '100%', fontWeight: 700 }}
+                      disabled={storyTriggerMode === 'bind_npc' && !targetNpc}
+                      onClick={handleCommitStory}
+                    >
+                      {storyTriggerMode === 'coord' && (
+                        <>
+                          <Crosshair size={14} style={{ flexShrink: 0 }} />
+                          <span>
+                            🎯 写入脚本并在地图 ({triggerX}, {triggerY}) 放置踩点触发器
+                          </span>
+                        </>
+                      )}
+                      {storyTriggerMode === 'bind_npc' && (
+                        <>
+                          <Link2 size={14} style={{ flexShrink: 0 }} />
+                          <span>
+                            {targetNpc
+                              ? `🔗 写入脚本并绑定到 NPC #${effectiveTargetNpcIdx + 1} (${targetNpc.x}, ${targetNpc.y})`
+                              : '🔗 当前地图暂无可绑定 NPC（请切换上方模式）'}
+                          </span>
+                        </>
+                      )}
+                      {storyTriggerMode === 'spawn_npc' && (
+                        <>
+                          <UserPlus size={14} style={{ flexShrink: 0 }} />
+                          <span>
+                            ➕ 在 ({triggerX}, {triggerY}) 新建 NPC 并绑定此剧情脚本
+                          </span>
+                        </>
+                      )}
+                      {storyTriggerMode === 'script_only' && (
+                        <>
+                          <Sparkles size={14} style={{ flexShrink: 0 }} />
+                          <span>✨ 仅写入当前地图脚本 ({activeMap.label})</span>
+                        </>
+                      )}
+                    </button>
 
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <button
                         type="button"
-                        className={`btn ${selectedNpc ? '' : 'btn-primary'}`}
-                        style={{ ...WRAP_BTN_STYLE, flex: 1, minWidth: 'min(100%, 180px)' }}
-                        onClick={() => handleAppendStory(false)}
-                      >
-                        <Sparkles size={14} style={{ flexShrink: 0 }} />
-                        <span>✨ 写入当前地图脚本（{activeMap.label}）</span>
-                      </button>
-                      <button
-                        type="button"
                         className="btn"
-                        style={WRAP_BTN_STYLE}
+                        style={{ ...WRAP_BTN_STYLE, flex: 1 }}
                         onClick={() =>
                           copyText(generatedStoryCode, '📋 已复制完整 RHH 剧情脚本代码到剪贴板！')
                         }

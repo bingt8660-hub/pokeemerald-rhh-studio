@@ -119,6 +119,9 @@ function renderSummaryPills(s: GlobalBackupSummary): React.ReactNode {
   if ((s.speciesEditsCount || 0) > 0) pills.push({ text: `🧬 ${s.speciesEditsCount} 宝可梦`, accent: 'var(--accent-amber)' });
   if ((s.moveEditsCount || 0) > 0) pills.push({ text: `💥 ${s.moveEditsCount} 招式`, accent: 'var(--accent-amber)' });
   if ((s.martsCount || 0) > 0) pills.push({ text: `🏪 ${s.martsCount} 商店`, accent: 'var(--accent-amber)' });
+  if ((s.dialoguePortraitsCount || 0) > 0) {
+    pills.push({ text: `🎭 ${s.dialoguePortraitsCount} 立绘`, accent: 'var(--accent-jade-bright)' });
+  }
   if (s.changedConfigCount + s.changedItemConfigCount > 0) {
     pills.push({ text: `⚙️ ${s.changedConfigCount + s.changedItemConfigCount} 开关` });
   }

@@ -11,6 +11,8 @@ import type {
   DecodedTileset,
   DecompMapScriptsEntry,
   DecompScriptsBundle,
+  DialoguePortraitEntry,
+  DialoguePortraitSide,
   EditableItemData,
   EditableMapState,
   EditableMovePatch,
@@ -56,6 +58,7 @@ export interface GlobalBackupSummary {
   speciesEditsCount?: number;
   moveEditsCount?: number;
   martsCount?: number;
+  dialoguePortraitsCount?: number;
   hasAnyChanges: boolean;
   mapNames: string[];
 }
@@ -197,6 +200,7 @@ export interface GlobalBackupPayload {
   speciesEdits?: EditableSpeciesPatch[];
   moveEdits?: EditableMovePatch[];
   marts?: PokemartPatchEntry[];
+  dialoguePortraits?: DialoguePortraitEntry[];
 }
 
 export interface GlobalBackupSnapshot {
@@ -233,6 +237,7 @@ export interface CreateGlobalBackupArgs {
   editedSpecies?: Record<string, EditableSpeciesPatch>;
   editedMoves?: Record<string, EditableMovePatch>;
   editedMarts?: Record<string, PokemartPatchEntry>;
+  dialoguePortraits?: Record<number, DialoguePortraitEntry>;
 }
 
 export interface RestoreGlobalBackupArgs {
@@ -259,6 +264,7 @@ export interface RestoreGlobalBackupResult {
   restoredSpeciesEdits: Record<string, EditableSpeciesPatch>;
   restoredMoveEdits: Record<string, EditableMovePatch>;
   restoredMarts: Record<string, PokemartPatchEntry>;
+  restoredDialoguePortraits: Record<number, DialoguePortraitEntry>;
   activeMapKey: string | null;
   warnings: string[];
 }
@@ -298,6 +304,9 @@ const MAX_SPECIES_LEARNSET_COUNT = 120;
 const MAX_MOVE_EDITS_COUNT = 900;
 const MAX_MARTS_COUNT = 100;
 const MAX_MART_ITEMS_COUNT = 32;
+const MAX_DIALOGUE_PORTRAITS_COUNT = 24;
+const MAX_DIALOGUE_PORTRAIT_NAME_LEN = 64;
+const DIALOGUE_PORTRAIT_PIXELS_LEN = 64 * 64;
 const SPECIES_MACRO_RE = /^SPECIES_[A-Z0-9_]+$/;
 const MOVE_MACRO_RE = /^MOVE_[A-Z0-9_]+$/;
 const TYPE_MACRO_RE = /^TYPE_[A-Z0-9_]+$/;
@@ -887,6 +896,39 @@ function clonePokemartPatchEntry(mart: PokemartPatchEntry): PokemartPatchEntry {
   };
 }
 
+function cloneDialoguePortraitEntry(p: DialoguePortraitEntry): DialoguePortraitEntry {
+  const rawSlot =
+    typeof p.slotId === 'number' && Number.isFinite(p.slotId) ? Math.trunc(p.slotId) : 1;
+  const slotId = Math.max(1, Math.min(MAX_DIALOGUE_PORTRAITS_COUNT, rawSlot));
+  const rawYOffset =
+    typeof p.yOffset === 'number' && Number.isFinite(p.yOffset) ? Math.round(p.yOffset) : 0;
+  const clampedYOffset = Math.max(-12, Math.min(12, rawYOffset));
+  const yOffset = clampedYOffset === 0 ? 0 : clampedYOffset;
+  const cloned: DialoguePortraitEntry = {
+    slotId,
+    enabled: Boolean(p.enabled),
+    speakerName: typeof p.speakerName === 'string' ? p.speakerName : '',
+    boundGraphicsId:
+      typeof p.boundGraphicsId === 'number' && Number.isFinite(p.boundGraphicsId)
+        ? Math.trunc(p.boundGraphicsId)
+        : null,
+    side: p.side === 'right' ? 'right' : 'left',
+    hFlip: Boolean(p.hFlip),
+    yOffset,
+    hasPortrait: Boolean(p.hasPortrait),
+  };
+  if (typeof p.boundGraphicsMacro === 'string' && p.boundGraphicsMacro.trim().length > 0) {
+    cloned.boundGraphicsMacro = p.boundGraphicsMacro.trim();
+  }
+  if (typeof p.pixelsBase64 === 'string' && p.pixelsBase64.length > 0) {
+    cloned.pixelsBase64 = p.pixelsBase64;
+  }
+  if (Array.isArray(p.palette) && p.palette.length > 0) {
+    cloned.palette = cloneRgbPalette(p.palette);
+  }
+  return cloned;
+}
+
 function computeSummaryFromPayload(
   payload: GlobalBackupPayload,
   changedConfigCount: number,
@@ -918,6 +960,9 @@ function computeSummaryFromPayload(
   const speciesEditsCount = Array.isArray(payload.speciesEdits) ? payload.speciesEdits.length : 0;
   const moveEditsCount = Array.isArray(payload.moveEdits) ? payload.moveEdits.length : 0;
   const martsCount = Array.isArray(payload.marts) ? payload.marts.length : 0;
+  const dialoguePortraitsCount = Array.isArray(payload.dialoguePortraits)
+    ? payload.dialoguePortraits.filter((p) => Boolean(p && p.enabled)).length
+    : 0;
 
   const hasAnyChanges =
     mapsCount > 0 ||
@@ -935,7 +980,8 @@ function computeSummaryFromPayload(
     startersChanged ||
     speciesEditsCount > 0 ||
     moveEditsCount > 0 ||
-    martsCount > 0;
+    martsCount > 0 ||
+    dialoguePortraitsCount > 0;
 
   return {
     mapsCount,
@@ -954,6 +1000,7 @@ function computeSummaryFromPayload(
     speciesEditsCount,
     moveEditsCount,
     martsCount,
+    dialoguePortraitsCount,
     hasAnyChanges,
     mapNames,
   };
@@ -988,6 +1035,7 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
     editedSpecies,
     editedMoves,
     editedMarts,
+    dialoguePortraits,
   } = args;
 
   const createdAt = Date.now();
@@ -1110,6 +1158,25 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
         .map(clonePokemartPatchEntry)
     : [];
 
+  const dialoguePortraitMap = new Map<number, DialoguePortraitEntry>();
+  if (dialoguePortraits) {
+    for (const p of Object.values(dialoguePortraits)) {
+      if (
+        p &&
+        p.enabled &&
+        typeof p.slotId === 'number' &&
+        Number.isInteger(p.slotId) &&
+        p.slotId >= 1 &&
+        p.slotId <= MAX_DIALOGUE_PORTRAITS_COUNT
+      ) {
+        dialoguePortraitMap.set(p.slotId, cloneDialoguePortraitEntry(p));
+      }
+    }
+  }
+  const serializedDialoguePortraits: DialoguePortraitEntry[] = Array.from(
+    dialoguePortraitMap.values()
+  ).sort((a, b) => a.slotId - b.slotId);
+
   const payload: GlobalBackupPayload = {
     maps: serializedMaps,
     items: serializedItems,
@@ -1124,6 +1191,9 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
     ...(serializedSpeciesEdits.length > 0 ? { speciesEdits: serializedSpeciesEdits } : {}),
     ...(serializedMoveEdits.length > 0 ? { moveEdits: serializedMoveEdits } : {}),
     ...(serializedMarts.length > 0 ? { marts: serializedMarts } : {}),
+    ...(serializedDialoguePortraits.length > 0
+      ? { dialoguePortraits: serializedDialoguePortraits }
+      : {}),
   };
 
   const changedConfigCount = countChangedConfigFlags(
@@ -1495,6 +1565,7 @@ function validateSerializedMap(raw: unknown, idx: number): SerializedBackupMap {
       triggerValue: asFiniteInt(c.triggerValue ?? 0, `地图「${label}」coordEvents[${cIdx}].triggerValue`, 0, 0xffff),
       scriptPtr: typeof c.scriptPtr === 'number' && Number.isFinite(c.scriptPtr) ? c.scriptPtr >>> 0 : 0,
       origIndex: typeof c.origIndex === 'number' && Number.isFinite(c.origIndex) ? Math.trunc(c.origIndex) : undefined,
+      varSymbol: typeof c.varSymbol === 'string' ? c.varSymbol : undefined,
       scriptSymbol: typeof c.scriptSymbol === 'string' ? c.scriptSymbol : undefined,
     };
   });
@@ -2528,6 +2599,176 @@ function validateMartsArray(raw: unknown): PokemartPatchEntry[] | undefined {
   return out;
 }
 
+function validateStrictPalette16(raw: unknown, label: string): RgbColor[] {
+  if (!Array.isArray(raw) || raw.length !== 16) {
+    throw new Error(
+      `${label}的 16 色调色板必须为长度 16 的数组（实际为 ${Array.isArray(raw) ? raw.length : '非数组'}）`
+    );
+  }
+  const out: RgbColor[] = [];
+  for (let i = 0; i < 16; i++) {
+    const c = raw[i];
+    if (!Array.isArray(c) || c.length !== 3) {
+      throw new Error(`${label}第 ${i} 号调色板颜色必须为 [R, G, B] 三元组`);
+    }
+    for (let ch = 0; ch < 3; ch++) {
+      const v = c[ch];
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 255) {
+        throw new Error(
+          `${label}第 ${i} 号调色板通道 [${ch}] 必须为 0..255 的整数（实际为 ${String(v)}）`
+        );
+      }
+    }
+    out.push([c[0] as number, c[1] as number, c[2] as number]);
+  }
+  return out;
+}
+
+function validateDialoguePortraitPixels(raw: unknown, slotId: number): string {
+  const b64 = asString(raw, `角色立绘槽位 #${slotId} pixelsBase64`);
+  const decoded = b64ToUint8(b64);
+  if (decoded.length !== DIALOGUE_PORTRAIT_PIXELS_LEN) {
+    throw new Error(
+      `角色立绘槽位 #${slotId} 像素尺寸损坏（期望 64×64 = ${DIALOGUE_PORTRAIT_PIXELS_LEN} 字节，实际 ${decoded.length} 字节）`
+    );
+  }
+  for (let p = 0; p < decoded.length; p++) {
+    if (decoded[p] > 15) {
+      throw new Error(
+        `角色立绘槽位 #${slotId} 第 ${p} 个像素索引越界（期望 0..15，实际为 ${decoded[p]}）`
+      );
+    }
+  }
+  return b64;
+}
+
+function validateDialoguePortraitEntry(raw: unknown, idx: number): DialoguePortraitEntry {
+  if (!isPlainObject(raw)) {
+    throw new Error(`payload.dialoguePortraits[${idx}] 格式无效，期望为角色立绘对象`);
+  }
+  if (
+    typeof raw.slotId !== 'number' ||
+    !Number.isInteger(raw.slotId) ||
+    raw.slotId < 1 ||
+    raw.slotId > MAX_DIALOGUE_PORTRAITS_COUNT
+  ) {
+    throw new Error(
+      `payload.dialoguePortraits[${idx}].slotId 必须为 1..${MAX_DIALOGUE_PORTRAITS_COUNT} 的整数（实际为 ${String(raw.slotId)}）`
+    );
+  }
+  const slotId = raw.slotId;
+
+  if (raw.side !== 'left' && raw.side !== 'right') {
+    throw new Error(
+      `角色立绘槽位 #${slotId} 的 side 无效（期望 'left' 或 'right'，实际为 ${String(raw.side)}）`
+    );
+  }
+  const side: DialoguePortraitSide = raw.side;
+
+  if (
+    typeof raw.yOffset !== 'number' ||
+    !Number.isFinite(raw.yOffset) ||
+    raw.yOffset < -12 ||
+    raw.yOffset > 12
+  ) {
+    throw new Error(
+      `角色立绘槽位 #${slotId} 的 yOffset 越界或无效（期望 -12..12 的有限数，实际为 ${String(raw.yOffset)}）`
+    );
+  }
+  const roundedYOffset = Math.round(raw.yOffset);
+  const yOffset = roundedYOffset === 0 ? 0 : roundedYOffset;
+
+  const speakerName = asString(raw.speakerName, `角色立绘槽位 #${slotId} speakerName`);
+  if (hasControlChars(speakerName) || speakerName.length > MAX_DIALOGUE_PORTRAIT_NAME_LEN) {
+    throw new Error(
+      `角色立绘槽位 #${slotId} 的 speakerName 包含控制字符或超长（长度 ${speakerName.length}，上限 ${MAX_DIALOGUE_PORTRAIT_NAME_LEN}）`
+    );
+  }
+
+  let boundGraphicsId: number | null = null;
+  if (raw.boundGraphicsId !== null && raw.boundGraphicsId !== undefined) {
+    boundGraphicsId = asFiniteInt(
+      raw.boundGraphicsId,
+      `角色立绘槽位 #${slotId} boundGraphicsId`,
+      0,
+      0xffff
+    );
+  }
+
+  let boundGraphicsMacro: string | undefined;
+  if (raw.boundGraphicsMacro !== undefined && raw.boundGraphicsMacro !== null) {
+    const macro = asString(
+      raw.boundGraphicsMacro,
+      `角色立绘槽位 #${slotId} boundGraphicsMacro`
+    ).trim();
+    if (macro.length > 0) {
+      if (hasControlChars(macro) || macro.length > 128) {
+        throw new Error(`角色立绘槽位 #${slotId} 的 boundGraphicsMacro 包含非法字符或超长`);
+      }
+      boundGraphicsMacro = macro;
+    }
+  }
+
+  const enabled = asBoolean(raw.enabled, false);
+  const hFlip = asBoolean(raw.hFlip, false);
+  const hasPortrait = asBoolean(raw.hasPortrait, false);
+
+  let pixelsBase64: string | undefined;
+  let palette: RgbColor[] | undefined;
+
+  if (hasPortrait) {
+    pixelsBase64 = validateDialoguePortraitPixels(raw.pixelsBase64, slotId);
+    palette = validateStrictPalette16(raw.palette, `角色立绘槽位 #${slotId}`);
+  } else {
+    if (raw.pixelsBase64 !== undefined && raw.pixelsBase64 !== null && raw.pixelsBase64 !== '') {
+      pixelsBase64 = validateDialoguePortraitPixels(raw.pixelsBase64, slotId);
+    }
+    if (raw.palette !== undefined && raw.palette !== null) {
+      palette = validateStrictPalette16(raw.palette, `角色立绘槽位 #${slotId}`);
+    }
+  }
+
+  const entry: DialoguePortraitEntry = {
+    slotId,
+    enabled,
+    speakerName,
+    boundGraphicsId,
+    side,
+    hFlip,
+    yOffset,
+    hasPortrait,
+  };
+  if (boundGraphicsMacro !== undefined) entry.boundGraphicsMacro = boundGraphicsMacro;
+  if (pixelsBase64 !== undefined) entry.pixelsBase64 = pixelsBase64;
+  if (palette !== undefined) entry.palette = palette;
+  return entry;
+}
+
+function validateDialoguePortraitsArray(raw: unknown): DialoguePortraitEntry[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error('备份文件 payload.dialoguePortraits 格式损坏（应为数组）');
+  }
+  if (raw.length > MAX_DIALOGUE_PORTRAITS_COUNT) {
+    throw new Error(
+      `备份文件角色立绘数量超过上限（${raw.length} > ${MAX_DIALOGUE_PORTRAITS_COUNT}）`
+    );
+  }
+  const seenSlots = new Set<number>();
+  const out: DialoguePortraitEntry[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const entry = validateDialoguePortraitEntry(raw[i], i);
+    if (seenSlots.has(entry.slotId)) {
+      throw new Error(
+        `备份文件包含重复的角色立绘槽位 (slotId=${entry.slotId})，文件可能已被篡改或损坏`
+      );
+    }
+    seenSlots.add(entry.slotId);
+    out.push(entry);
+  }
+  return out;
+}
+
 export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapshot {
   if (typeof jsonText !== 'string' || jsonText.trim().length === 0) {
     throw new Error('备份文件内容为空，请选择有效的 RHH Studio 备份 JSON 文件');
@@ -2616,6 +2857,7 @@ export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapsh
   const validatedSpeciesEdits = validateSpeciesEditsArray(rawPayload.speciesEdits);
   const validatedMoveEdits = validateMoveEditsArray(rawPayload.moveEdits);
   const validatedMarts = validateMartsArray(rawPayload.marts);
+  const validatedDialoguePortraits = validateDialoguePortraitsArray(rawPayload.dialoguePortraits);
 
   const payload: GlobalBackupPayload = {
     maps: validatedMaps,
@@ -2637,6 +2879,9 @@ export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapsh
       ? { moveEdits: validatedMoveEdits }
       : {}),
     ...(validatedMarts && validatedMarts.length > 0 ? { marts: validatedMarts } : {}),
+    ...(validatedDialoguePortraits && validatedDialoguePortraits.length > 0
+      ? { dialoguePortraits: validatedDialoguePortraits }
+      : {}),
   };
 
   let createdAt = Date.now();
@@ -3031,6 +3276,7 @@ export function restoreGlobalBackupOntoBase(
         return {
           ...ce,
           scriptPtr: canReuseRelocatedPtr ? baseCe!.scriptPtr : ce.scriptPtr,
+          varSymbol: ce.varSymbol ?? baseCe?.varSymbol,
           scriptSymbol: ce.scriptSymbol ?? baseCe?.scriptSymbol,
         };
       });
@@ -3231,6 +3477,37 @@ export function restoreGlobalBackupOntoBase(
     }
   }
 
+  // 8. Restore v7 borderless dialogue portraits & speaker nameplates (deep-cloned; legacy backups default cleanly)
+  const restoredDialoguePortraits: Record<number, DialoguePortraitEntry> = {};
+  const rawDialoguePortraits = snapshot.payload.dialoguePortraits;
+  if (rawDialoguePortraits !== undefined && rawDialoguePortraits !== null) {
+    if (!Array.isArray(rawDialoguePortraits)) {
+      warnings.push('跳过损坏的角色立绘备份数据（格式非数组）');
+    } else {
+      const limit = Math.min(rawDialoguePortraits.length, MAX_DIALOGUE_PORTRAITS_COUNT);
+      if (rawDialoguePortraits.length > MAX_DIALOGUE_PORTRAITS_COUNT) {
+        warnings.push(
+          `备份角色立绘条目超过安全上限 (${rawDialoguePortraits.length} > ${MAX_DIALOGUE_PORTRAITS_COUNT})，仅恢复前 ${MAX_DIALOGUE_PORTRAITS_COUNT} 项`
+        );
+      }
+      for (let i = 0; i < limit; i++) {
+        try {
+          const validated = validateDialoguePortraitEntry(rawDialoguePortraits[i], i);
+          if (restoredDialoguePortraits[validated.slotId]) {
+            warnings.push(
+              `跳过重复的角色立绘备份槽位 #${validated.slotId}（条目 #${i + 1}）`
+            );
+            continue;
+          }
+          restoredDialoguePortraits[validated.slotId] = cloneDialoguePortraitEntry(validated);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          warnings.push(`跳过损坏的角色立绘备份条目 #${i + 1}：${msg}`);
+        }
+      }
+    }
+  }
+
   const activeMapKey =
     snapshot.activeMapKey ?? (restoredMaps.size > 0 ? Array.from(restoredMaps.keys())[0] : null);
 
@@ -3247,6 +3524,7 @@ export function restoreGlobalBackupOntoBase(
     restoredSpeciesEdits,
     restoredMoveEdits,
     restoredMarts,
+    restoredDialoguePortraits,
     activeMapKey,
     warnings,
   };

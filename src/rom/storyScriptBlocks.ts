@@ -39,6 +39,84 @@ export interface StoryBlockParams {
   level?: number;
   flagName?: string;
   badgeFlag?: string;
+  // v7.0: Optional Dialogue Portrait Slot (1..24) & One-time Coord Event Variable
+  portraitSlotId?: number; // 1..24 -> prepends setvar VAR_0x8004, N + special Studio_SetDialoguePortrait
+  oneTimeCoordVar?: string; // e.g. VAR_UNUSED_0x404E or VAR_TEMP_0 -> appends setvar VAR, 1 before release so coord trigger won't loop
+}
+
+export interface SafeCoordTriggerVar {
+  name: string;
+  id: number;
+  persistent: boolean;
+  label: string;
+}
+
+export const SAFE_COORD_TRIGGER_VARS: SafeCoordTriggerVar[] = [
+  { name: 'VAR_UNUSED_0x404E', id: 0x404e, persistent: true, label: '永久单次变量 #1 (0x404E)' },
+  { name: 'VAR_UNUSED_0x4083', id: 0x4083, persistent: true, label: '永久单次变量 #2 (0x4083)' },
+  { name: 'VAR_UNUSED_0x408B', id: 0x408b, persistent: true, label: '永久单次变量 #3 (0x408B)' },
+  { name: 'VAR_UNUSED_0x4091', id: 0x4091, persistent: true, label: '永久单次变量 #4 (0x4091)' },
+  { name: 'VAR_UNUSED_0x409B', id: 0x409b, persistent: true, label: '永久单次变量 #5 (0x409B)' },
+  { name: 'VAR_UNUSED_0x409D', id: 0x409d, persistent: true, label: '永久单次变量 #6 (0x409D)' },
+  { name: 'VAR_UNUSED_0x40A1', id: 0x40a1, persistent: true, label: '永久单次变量 #7 (0x40A1)' },
+  { name: 'VAR_UNUSED_0x40A8', id: 0x40a8, persistent: true, label: '永久单次变量 #8 (0x40A8)' },
+  { name: 'VAR_UNUSED_0x40B8', id: 0x40b8, persistent: true, label: '永久单次变量 #9 (0x40B8)' },
+  { name: 'VAR_UNUSED_0x40BB', id: 0x40bb, persistent: true, label: '永久单次变量 #10 (0x40BB)' },
+  { name: 'VAR_UNUSED_0x40DB', id: 0x40db, persistent: true, label: '永久单次变量 #11 (0x40DB)' },
+  { name: 'VAR_UNUSED_0x40DC', id: 0x40dc, persistent: true, label: '永久单次变量 #12 (0x40DC)' },
+  { name: 'VAR_UNUSED_0x40E5', id: 0x40e5, persistent: true, label: '永久单次变量 #13 (0x40E5)' },
+  { name: 'VAR_UNUSED_0x40F7', id: 0x40f7, persistent: true, label: '永久单次变量 #14 (0x40F7)' },
+  { name: 'VAR_UNUSED_0x40F8', id: 0x40f8, persistent: true, label: '永久单次变量 #15 (0x40F8)' },
+  { name: 'VAR_UNUSED_0x40F9', id: 0x40f9, persistent: true, label: '永久单次变量 #16 (0x40F9)' },
+  { name: 'VAR_UNUSED_0x40FA', id: 0x40fa, persistent: true, label: '永久单次变量 #17 (0x40FA)' },
+  { name: 'VAR_UNUSED_0x40FB', id: 0x40fb, persistent: true, label: '永久单次变量 #18 (0x40FB)' },
+  { name: 'VAR_UNUSED_0x40FC', id: 0x40fc, persistent: true, label: '永久单次变量 #19 (0x40FC)' },
+  { name: 'VAR_UNUSED_0x40FD', id: 0x40fd, persistent: true, label: '永久单次变量 #20 (0x40FD)' },
+  { name: 'VAR_UNUSED_0x40FE', id: 0x40fe, persistent: true, label: '永久单次变量 #21 (0x40FE)' },
+  { name: 'VAR_UNUSED_0x40FF', id: 0x40ff, persistent: true, label: '永久单次变量 #22 (0x40FF)' },
+  { name: 'VAR_TEMP_0', id: 0x4000, persistent: false, label: '临时变量 0（每次重新进图可再触发）' },
+  { name: 'VAR_TEMP_1', id: 0x4001, persistent: false, label: '临时变量 1（每次重新进图可再触发）' },
+  { name: 'VAR_TEMP_2', id: 0x4002, persistent: false, label: '临时变量 2（每次重新进图可再触发）' },
+  { name: 'VAR_TEMP_3', id: 0x4003, persistent: false, label: '临时变量 3（每次重新进图可再触发）' },
+];
+
+export function pickNextAvailableCoordVar(args: {
+  decompScripts: DecompScriptsBundle | null;
+  modifiedMaps: Iterable<EditableMapState>;
+  persistent: boolean;
+}): SafeCoordTriggerVar {
+  const used = new Set<string>();
+  const usedIds = new Set<number>();
+  const varRe = /\b(VAR_UNUSED_0x[0-9A-Fa-f]+|VAR_TEMP_[0-9A-F])\b/g;
+
+  for (const map of args.modifiedMaps) {
+    for (const ce of map.coordEvents) {
+      if (ce.varSymbol) used.add(ce.varSymbol);
+      if (ce.triggerVar) usedIds.add(ce.triggerVar);
+    }
+    if (map.scriptsInc) {
+      let m: RegExpExecArray | null;
+      varRe.lastIndex = 0;
+      while ((m = varRe.exec(map.scriptsInc)) !== null) used.add(m[1]);
+    }
+  }
+  if (args.decompScripts) {
+    for (const entry of Object.values(args.decompScripts)) {
+      if (Array.isArray(entry.coordEventsMeta)) {
+        for (const ce of entry.coordEventsMeta) {
+          if (ce.varSymbol) used.add(ce.varSymbol);
+        }
+      }
+      if (entry.scriptsInc) {
+        let m: RegExpExecArray | null;
+        varRe.lastIndex = 0;
+        while ((m = varRe.exec(entry.scriptsInc)) !== null) used.add(m[1]);
+      }
+    }
+  }
+
+  const pool = SAFE_COORD_TRIGGER_VARS.filter((v) => v.persistent === args.persistent);
+  return pool.find((v) => !used.has(v.name) && !usedIds.has(v.id)) || pool[0];
 }
 
 export interface FlagUsageSite {
@@ -80,13 +158,14 @@ function cleanLabel(raw: string, fallback: string): string {
 }
 
 function cleanMacro(raw: string | undefined, prefix: string, fallback: string): string {
-  const c = (raw || '').trim().toUpperCase();
-  return new RegExp(`^${prefix}[A-Z0-9_]+$`).test(c) ? c : fallback;
+  const c = (raw || '').trim();
+  return new RegExp(`^${prefix}[A-Za-z0-9_]+$`).test(c) ? c : fallback;
 }
 
 /**
  * Generates clean, zero-syntax-error RHH pokeemerald-expansion EventScript blocks
- * with full 4,006 Simplified Chinese support and auto-wrapped `\n` / `\p` pagination.
+ * with full 4,006 Simplified Chinese support, optional borderless dialogue portrait binding,
+ * optional one-time coord trigger variable latch, and auto-wrapped `\n` / `\p` pagination.
  */
 export function generateStoryScriptBlock(params: StoryBlockParams): string {
   const mapPrefix = cleanLabel(params.mapName || 'CustomMap', 'CustomMap');
@@ -105,6 +184,20 @@ export function generateStoryScriptBlock(params: StoryBlockParams): string {
     ? rawNpcSym
     : cleanLabel(rawNpcSym, 'VAR_LAST_TALKED');
 
+  const portraitLines: string[] =
+    typeof params.portraitSlotId === 'number' &&
+    Number.isInteger(params.portraitSlotId) &&
+    params.portraitSlotId >= 1 &&
+    params.portraitSlotId <= 24
+      ? [`\tsetvar VAR_0x8004, ${params.portraitSlotId}`, `\tspecial Studio_SetDialoguePortrait`]
+      : [];
+
+  const coordVarClean =
+    params.oneTimeCoordVar && /^VAR_[A-Za-z0-9_]+$/.test(params.oneTimeCoordVar.trim())
+      ? params.oneTimeCoordVar.trim()
+      : null;
+  const coordDoneLines: string[] = coordVarClean ? [`\tsetvar ${coordVarClean}, 1`] : [];
+
   if (params.kind === 'camera_pan') {
     const intro = sanitizeGbaDialogueLines(
       params.introText || '看那边！前面好像发生了什么特别的事情！',
@@ -119,7 +212,8 @@ export function generateStoryScriptBlock(params: StoryBlockParams): string {
     return [
       `${label}::`,
       `\tlockall`,
-      `\tfaceplayer`,
+      ...(coordVarClean ? [] : [`\tfaceplayer`]),
+      ...portraitLines,
       `\tmsgbox ${label}_Text_Intro, MSGBOX_DEFAULT`,
       `\tclosemessage`,
       `\tspecial SpawnCameraObject`,
@@ -130,6 +224,7 @@ export function generateStoryScriptBlock(params: StoryBlockParams): string {
       `\twaitmovement 0`,
       `\tspecial RemoveCameraObject`,
       `\tmsgbox ${label}_Text_After, MSGBOX_DEFAULT`,
+      ...coordDoneLines,
       `\treleaseall`,
       `\tend`,
       ``,
@@ -165,10 +260,12 @@ export function generateStoryScriptBlock(params: StoryBlockParams): string {
       `\tdelay 24`,
       `\tapplymovement ${npcSym}, ${label}_Mov_Approach`,
       `\twaitmovement 0`,
+      ...portraitLines,
       `\tmsgbox ${label}_Text_Intro, MSGBOX_DEFAULT`,
       `\tclosemessage`,
       `\tapplymovement ${npcSym}, ${label}_Mov_Return`,
       `\twaitmovement 0`,
+      ...coordDoneLines,
       `\treleaseall`,
       `\tend`,
       ``,
@@ -213,16 +310,19 @@ export function generateStoryScriptBlock(params: StoryBlockParams): string {
     return [
       `${label}::`,
       `\tlock`,
-      `\tfaceplayer`,
+      ...(coordVarClean ? [] : [`\tfaceplayer`]),
+      ...portraitLines,
       `\tmsgbox ${label}_Text_Ask, MSGBOX_YESNO`,
       `\tgoto_if_eq VAR_RESULT, NO, ${label}_Declined`,
       ...yesActions,
       `\tmsgbox ${label}_Text_Yes, MSGBOX_DEFAULT`,
+      ...coordDoneLines,
       `\trelease`,
       `\tend`,
       ``,
       `${label}_Declined:`,
       `\tmsgbox ${label}_Text_No, MSGBOX_DEFAULT`,
+      ...coordDoneLines,
       `\trelease`,
       `\tend`,
       ``,
@@ -246,18 +346,23 @@ export function generateStoryScriptBlock(params: StoryBlockParams): string {
       `@ 提示：请将此 NPC 事件的「隐藏旗标 (Flag)」同样设置为 ${flag}，即可在击败/收服后永久消失！`,
       `${label}::`,
       `\tlock`,
-      `\tfaceplayer`,
+      ...(coordVarClean ? [] : [`\tfaceplayer`]),
       `\twaitse`,
       `\tplaymoncry ${speciesMacro}, CRY_MODE_ENCOUNTER`,
+      ...portraitLines,
       `\tmsgbox ${label}_Text_Cry, MSGBOX_DEFAULT`,
       `\twaitmoncry`,
       `\tclosemessage`,
       `\tsetwildbattle ${speciesMacro}, ${level}`,
       `\tdowildbattle`,
-      `\tfadescreenswapbuffers FADE_TO_BLACK`,
-      `\tremoveobject VAR_LAST_TALKED`,
-      `\tsetflag ${flag}`,
-      `\tfadescreenswapbuffers FADE_FROM_BLACK`,
+      ...(coordVarClean
+        ? [...coordDoneLines, `\tsetflag ${flag}`]
+        : [
+            `\tfadescreenswapbuffers FADE_TO_BLACK`,
+            `\tremoveobject VAR_LAST_TALKED`,
+            `\tsetflag ${flag}`,
+            `\tfadescreenswapbuffers FADE_FROM_BLACK`,
+          ]),
       `\trelease`,
       `\tend`,
       ``,
@@ -278,16 +383,28 @@ export function generateStoryScriptBlock(params: StoryBlockParams): string {
     return [
       `${label}::`,
       `\tlock`,
-      `\tfaceplayer`,
+      ...(coordVarClean ? [] : [`\tfaceplayer`]),
+      ...portraitLines,
       `\tgoto_if_set ${badgeFlag}, ${label}_Passed`,
       `\tmsgbox ${label}_Text_Blocked, MSGBOX_DEFAULT`,
+      ...(coordVarClean
+        ? [
+            `\tclosemessage`,
+            `\tapplymovement LOCALID_PLAYER, ${label}_Mov_StepBack`,
+            `\twaitmovement 0`,
+          ]
+        : []),
       `\trelease`,
       `\tend`,
       ``,
       `${label}_Passed:`,
       `\tmsgbox ${label}_Text_Passed, MSGBOX_DEFAULT`,
+      ...coordDoneLines,
       `\trelease`,
       `\tend`,
+      ...(coordVarClean
+        ? ['', `${label}_Mov_StepBack:`, `\t${WALK_CMD[revDir]}`, `\tstep_end`]
+        : []),
       ``,
       `${label}_Text_Blocked:`,
       blocked,
@@ -309,17 +426,20 @@ export function generateStoryScriptBlock(params: StoryBlockParams): string {
   return [
     `${label}::`,
     `\tlock`,
-    `\tfaceplayer`,
+    ...(coordVarClean ? [] : [`\tfaceplayer`]),
+    ...portraitLines,
     `\tgoto_if_set ${flag}, ${label}_AlreadyGiven`,
     `\tmsgbox ${label}_Text_Intro, MSGBOX_DEFAULT`,
     `\tgiveitem ${itemMacro}, ${itemQty}`,
     `\tgoto_if_eq VAR_RESULT, FALSE, Common_EventScript_ShowBagIsFull`,
     `\tsetflag ${flag}`,
+    ...coordDoneLines,
     `\trelease`,
     `\tend`,
     ``,
     `${label}_AlreadyGiven:`,
     `\tmsgbox ${label}_Text_Done, MSGBOX_DEFAULT`,
+    ...coordDoneLines,
     `\trelease`,
     `\tend`,
     ``,

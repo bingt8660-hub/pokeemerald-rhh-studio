@@ -61,6 +61,7 @@ interface DecompSyncModalProps {
     modifiedSpecies?: number;
     modifiedMoves?: number;
     modifiedMarts?: number;
+    modifiedPortraits?: number;
     changedConfigCount: number;
   };
   onOpenSourceIde?: () => void;
@@ -496,6 +497,16 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
                 }
               >
                 🏪 城镇商店: {summary.modifiedMarts || 0} 家
+              </span>
+              <span
+                className="badge"
+                style={
+                  (summary.modifiedPortraits || 0) > 0
+                    ? { color: 'var(--accent-jade-bright)', borderColor: 'var(--accent-jade-bright)' }
+                    : undefined
+                }
+              >
+                🎭 立绘/姓名牌: {summary.modifiedPortraits || 0} 角色
               </span>
               <span className="badge">
                 精灵跟随: {configFlags.OW_FOLLOWERS_ENABLED ? '已开启 🐾' : '关闭'}

@@ -222,6 +222,7 @@ export interface CoordEventData {
   triggerValue: number;
   scriptPtr: number;
   origIndex?: number;
+  varSymbol?: string;
   scriptSymbol?: string;
 }
 
@@ -375,6 +376,7 @@ export interface StudioDecompPatch {
       elevation: number;
       triggerVar: number;
       triggerValue: number;
+      varSymbol?: string;
       scriptSymbol?: string;
     }[];
     bgEvents: {
@@ -422,6 +424,7 @@ export interface StudioDecompPatch {
   speciesEdits?: EditableSpeciesPatch[];
   moveEdits?: EditableMovePatch[];
   marts?: PokemartPatchEntry[];
+  dialoguePortraits?: DialoguePortraitEntry[];
 }
 
 export interface StudioItemPatchEntry {
@@ -772,3 +775,22 @@ export interface FlagsCatalogData {
   badges: BadgeFlagEntry[];
   commonStoryFlags: BadgeFlagEntry[];
 }
+
+// ==================== v7.0: BORDERLESS DIALOGUE PORTRAIT + SPEAKER NAMEPLATE ====================
+
+export type DialoguePortraitSide = 'left' | 'right';
+
+export interface DialoguePortraitEntry {
+  slotId: number; // 1..24 (used by `setvar VAR_0x8004, <slotId>` + `special Studio_SetDialoguePortrait`)
+  enabled: boolean;
+  speakerName: string; // Chinese or English speaker name displayed in nameplate UI beside portrait
+  boundGraphicsId: number | null; // null = manual script trigger only; otherwise OBJ_EVENT_GFX_* numeric ID
+  boundGraphicsMacro?: string; // e.g. OBJ_EVENT_GFX_MAY_NORMAL or OBJ_EVENT_GFX_STUDIO_CUSTOM_1
+  side: DialoguePortraitSide; // 'left' (portrait left, nameplate beside right) or 'right'
+  hFlip: boolean; // horizontal mirror flip
+  yOffset: number; // -12..+12 px vertical offset above dialogue box
+  hasPortrait: boolean;
+  pixelsBase64?: string; // 64x64 = 4096 indexed 4bpp pixels (0 = transparent, 1..15 = palette)
+  palette?: RgbColor[]; // 16 RGB colors (index 0 = transparent)
+}
+

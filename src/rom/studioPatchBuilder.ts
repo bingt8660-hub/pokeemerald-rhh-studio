@@ -3,6 +3,7 @@ import { getHoldEffectMacroById } from './itemPresets';
 import type {
   CustomSourceFile,
   DecompScriptsBundle,
+  DialoguePortraitEntry,
   EditableItemData,
   EditableMapState,
   EditableMovePatch,
@@ -150,6 +151,44 @@ function cloneMartForPatch(mart: PokemartPatchEntry): PokemartPatchEntry {
   };
 }
 
+export function cloneDialoguePortrait(p: DialoguePortraitEntry): DialoguePortraitEntry {
+  const rawSlot =
+    typeof p.slotId === 'number' && Number.isFinite(p.slotId) ? Math.trunc(p.slotId) : 1;
+  const slotId = Math.max(1, Math.min(24, rawSlot));
+  const rawYOffset =
+    typeof p.yOffset === 'number' && Number.isFinite(p.yOffset) ? Math.round(p.yOffset) : 0;
+  const clampedYOffset = Math.max(-12, Math.min(12, rawYOffset));
+  const yOffset = clampedYOffset === 0 ? 0 : clampedYOffset;
+  const cloned: DialoguePortraitEntry = {
+    slotId,
+    enabled: Boolean(p.enabled),
+    speakerName: typeof p.speakerName === 'string' ? p.speakerName : '',
+    boundGraphicsId:
+      typeof p.boundGraphicsId === 'number' && Number.isFinite(p.boundGraphicsId)
+        ? Math.trunc(p.boundGraphicsId)
+        : null,
+    side: p.side === 'right' ? 'right' : 'left',
+    hFlip: Boolean(p.hFlip),
+    yOffset,
+    hasPortrait: Boolean(p.hasPortrait),
+  };
+  if (typeof p.boundGraphicsMacro === 'string' && p.boundGraphicsMacro.trim().length > 0) {
+    cloned.boundGraphicsMacro = p.boundGraphicsMacro.trim();
+  }
+  if (typeof p.pixelsBase64 === 'string' && p.pixelsBase64.length > 0) {
+    cloned.pixelsBase64 = p.pixelsBase64;
+  }
+  if (Array.isArray(p.palette) && p.palette.length > 0) {
+    cloned.palette = p.palette.map(
+      (c) =>
+        Array.isArray(c)
+          ? ([c[0] ?? 0, c[1] ?? 0, c[2] ?? 0] as RgbColor)
+          : ([0, 0, 0] as RgbColor)
+    );
+  }
+  return cloned;
+}
+
 function uint8ToBase64(bytes: Uint8Array): string {
   let bin = '';
   const chunk = 0x8000;
@@ -188,7 +227,8 @@ function uint32AttrsToLittleEndianBytes(
  * edited wild Pokémon encounters, edited NPC 4-direction sprite sheets, edited Pokémon sprites/palettes,
  * edited global items & custom item scripts, edited trainers, custom UI theme/dialogue boxes/menu icons,
  * custom starters, species/evolution/learnset edits, move edits, Poké Mart shelves,
- * config header toggles, and custom C files into ONE unified `studio-patch.json` (version 6)!
+ * borderless dialogue portraits/nameplates, config header toggles, and custom C files
+ * into ONE unified `studio-patch.json` (version 7)!
  */
 export function buildUnifiedStudioPatch(params: {
   mapsToExport: EditableMapState[];
@@ -208,6 +248,7 @@ export function buildUnifiedStudioPatch(params: {
   speciesEdits?: EditableSpeciesPatch[];
   moveEdits?: EditableMovePatch[];
   marts?: PokemartPatchEntry[];
+  dialoguePortraits?: DialoguePortraitEntry[];
 }): StudioDecompPatch {
   const {
     mapsToExport,
@@ -227,6 +268,7 @@ export function buildUnifiedStudioPatch(params: {
     speciesEdits,
     moveEdits,
     marts,
+    dialoguePortraits,
   } = params;
 
   const speciesMacroById = new Map<number, string>();
@@ -341,6 +383,7 @@ export function buildUnifiedStudioPatch(params: {
         elevation: c.elevation,
         triggerVar: c.triggerVar,
         triggerValue: c.triggerValue,
+        varSymbol: c.varSymbol || undefined,
         scriptSymbol: c.scriptSymbol || undefined,
       })),
       bgEvents: map.bgEvents.map((b) => ({
@@ -500,8 +543,23 @@ export function buildUnifiedStudioPatch(params: {
       ? marts.filter((m) => Boolean(m?.mapName && m?.label)).map(cloneMartForPatch)
       : undefined;
 
+  let dialoguePortraitEntries: DialoguePortraitEntry[] | undefined;
+  if (dialoguePortraits && dialoguePortraits.length > 0) {
+    const portraitBySlot = new Map<number, DialoguePortraitEntry>();
+    for (const p of dialoguePortraits) {
+      if (!p || typeof p.slotId !== 'number' || !Number.isFinite(p.slotId)) continue;
+      const cloned = cloneDialoguePortrait(p);
+      portraitBySlot.set(cloned.slotId, cloned);
+    }
+    if (portraitBySlot.size > 0) {
+      dialoguePortraitEntries = Array.from(portraitBySlot.values()).sort(
+        (a, b) => a.slotId - b.slotId
+      );
+    }
+  }
+
   return {
-    version: 6,
+    version: 7,
     generatedAt: new Date().toISOString(),
     configFlags,
     itemConfigFlags,
@@ -519,6 +577,7 @@ export function buildUnifiedStudioPatch(params: {
       speciesEditEntries && speciesEditEntries.length > 0 ? speciesEditEntries : undefined,
     moveEdits: moveEditEntries && moveEditEntries.length > 0 ? moveEditEntries : undefined,
     marts: martEntries && martEntries.length > 0 ? martEntries : undefined,
+    dialoguePortraits: dialoguePortraitEntries,
   };
 }
 
@@ -816,8 +875,27 @@ export function mergeStudioPatches(
     }
   }
 
+  // 14. Merge dialogue portraits by slotId (preserve prev other slots; incoming overwrites same slotId including explicit enabled: false)
+  const portraitsMap = new Map<number, DialoguePortraitEntry>();
+  for (const p of prev.dialoguePortraits || []) {
+    if (p && typeof p.slotId === 'number' && Number.isFinite(p.slotId)) {
+      const cloned = cloneDialoguePortrait(p);
+      portraitsMap.set(cloned.slotId, cloned);
+    }
+  }
+  for (const p of incoming.dialoguePortraits || []) {
+    if (p && typeof p.slotId === 'number' && Number.isFinite(p.slotId)) {
+      const cloned = cloneDialoguePortrait(p);
+      portraitsMap.set(cloned.slotId, cloned);
+    }
+  }
+  const mergedDialoguePortraits =
+    portraitsMap.size > 0
+      ? Array.from(portraitsMap.values()).sort((a, b) => a.slotId - b.slotId)
+      : undefined;
+
   return {
-    version: Math.max(prev.version || 1, incoming.version || 6),
+    version: Math.max(prev.version || 1, incoming.version || 7),
     generatedAt: incoming.generatedAt || new Date().toISOString(),
     configFlags,
     itemConfigFlags,
@@ -834,6 +912,7 @@ export function mergeStudioPatches(
     speciesEdits: speciesEditsMap.size > 0 ? Array.from(speciesEditsMap.values()) : undefined,
     moveEdits: moveEditsMap.size > 0 ? Array.from(moveEditsMap.values()) : undefined,
     marts: martsMap.size > 0 ? Array.from(martsMap.values()) : undefined,
+    dialoguePortraits: mergedDialoguePortraits,
   };
 }
 
