@@ -62,6 +62,7 @@ interface DecompSyncModalProps {
     modifiedMoves?: number;
     modifiedMarts?: number;
     modifiedPortraits?: number;
+    sosConfigChanged?: boolean;
     changedConfigCount: number;
   };
   onOpenSourceIde?: () => void;
@@ -507,6 +508,16 @@ export const DecompSyncModal: React.FC<DecompSyncModalProps> = ({
                 }
               >
                 🎭 立绘/姓名牌: {summary.modifiedPortraits || 0} 角色
+              </span>
+              <span
+                className="badge"
+                style={
+                  summary.sosConfigChanged
+                    ? { color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }
+                    : undefined
+                }
+              >
+                ✨ 日月连锁: {summary.sosConfigChanged ? '已修改（将写入源码）' : '沿用当前'}
               </span>
               <span className="badge">
                 精灵跟随: {configFlags.OW_FOLLOWERS_ENABLED ? '已开启 🐾' : '关闭'}

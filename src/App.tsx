@@ -411,6 +411,7 @@ export function App() {
     modifiedMoves: number;
     modifiedMarts: number;
     modifiedPortraits: number;
+    sosConfigChanged: boolean;
     changedConfigCount: number;
   }>({
     modifiedMaps: [],
@@ -429,6 +430,7 @@ export function App() {
     modifiedMoves: 0,
     modifiedMarts: 0,
     modifiedPortraits: 0,
+    sosConfigChanged: false,
     changedConfigCount: 0,
   });
   const [scriptEditorNpcIdx, setScriptEditorNpcIdx] = useState<number | null | undefined>(undefined);
@@ -684,12 +686,14 @@ export function App() {
               setDialoguePortraits({});
               setDeletedPortraitSlotIds([]);
               eng = new RhhRomEngine(cached.bytes, activeMf);
-              const bootSos = sanitizeSosConfig(
-                eng.readSosConfigFromRom() ?? activeMf.activeSosConfig ?? DEFAULT_SOS_CONFIG
+              const bootRomSos = eng.readSosConfigFromRom();
+              const bootBaseSos = sanitizeSosConfig(
+                activeMf.activeSosConfig ?? bootRomSos ?? DEFAULT_SOS_CONFIG
               );
-              setSosBaseConfig(bootSos);
+              const bootSos = sanitizeSosConfig(bootRomSos ?? bootBaseSos);
+              setSosBaseConfig(bootBaseSos);
               setSosConfig(bootSos);
-              setSosConfigDirty(false);
+              setSosConfigDirty(!sosConfigsEqual(bootSos, bootBaseSos));
               setManifest(eng.manifest);
               const rawMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
               initialMap = attachDecompMetadataToMap(rawMap, activeScr[rawMap.name]);
@@ -1860,8 +1864,10 @@ export function App() {
   ]);
 
   // Unified helper so every entry point computes live summary counts before opening DecompSyncModal
-  const openDecompSyncModal = useCallback(() => {
+  const openDecompSyncModal = useCallback((overrides?: { sosConfigDirty?: boolean }) => {
     if (!engine || !manifest) return;
+    const effectiveSosDirty =
+      overrides?.sosConfigDirty !== undefined ? overrides.sosConfigDirty : sosConfigDirty;
     const modMaps: string[] = [];
     const modTiles = new Set<string>();
     const modScripts: string[] = [];
@@ -1909,7 +1915,8 @@ export function App() {
       modifiedMoves: Object.keys(editedMoves).length,
       modifiedMarts: Object.keys(editedMarts).length,
       modifiedPortraits: Object.values(dialoguePortraits).filter((p) => p?.enabled).length,
-      changedConfigCount: changedCfg + (sosConfigDirty ? 1 : 0),
+      sosConfigChanged: effectiveSosDirty,
+      changedConfigCount: changedCfg + (effectiveSosDirty ? 1 : 0),
     });
     setShowDecompSyncModal(true);
   }, [
@@ -3217,7 +3224,7 @@ export function App() {
           <button
             className="btn btn-sm btn-primary"
             id="btn-decomp-sync"
-            onClick={openDecompSyncModal}
+            onClick={() => openDecompSyncModal()}
             title="将地图、图块、NPC脚本、全局道具、人物四向图、宝可梦贴图、野生精灵、训练家、立绘与姓名牌、UI主题、御三家、精灵数值/进化/招式、城镇商店与精灵跟随/C新系统合体同步到私有反编译仓并云编译"
           >
             <GitBranch size={14} /> 源码合体
@@ -4095,7 +4102,7 @@ export function App() {
                       </div>
                       <button
                         className="btn btn-sm btn-primary"
-                        onClick={openDecompSyncModal}
+                        onClick={() => openDecompSyncModal()}
                       >
                         <GitBranch size={12} /> 打开「源码合体」一键载入最新成品与源码
                       </button>
@@ -4695,7 +4702,7 @@ export function App() {
             if (opts?.launchEmulator) {
               void handleLaunchEmulator();
             } else if (opts?.openDecompSync) {
-              openDecompSyncModal();
+              openDecompSyncModal({ sosConfigDirty: dirty });
             }
           }}
           onOpenSourceIde={(filePath, searchQuery) => {

@@ -966,8 +966,15 @@ export function mergeStudioPatches(
       ? Array.from(portraitsMap.values()).sort((a, b) => a.slotId - b.slotId)
       : undefined;
 
+  // 15. Merge Sun/Moon SOS Battle Chaining config (incoming replaces prev; preserve prev when incoming omits it)
+  const mergedSosConfig = incoming.sosConfig
+    ? sanitizeSosConfig(incoming.sosConfig)
+    : prev.sosConfig
+      ? sanitizeSosConfig(prev.sosConfig)
+      : undefined;
+
   return {
-    version: Math.max(prev.version || 1, incoming.version || 7),
+    version: Math.max(prev.version || 1, incoming.version || 9),
     generatedAt: incoming.generatedAt || new Date().toISOString(),
     configFlags,
     itemConfigFlags,
@@ -985,6 +992,7 @@ export function mergeStudioPatches(
     moveEdits: moveEditsMap.size > 0 ? Array.from(moveEditsMap.values()) : undefined,
     marts: martsMap.size > 0 ? Array.from(martsMap.values()) : undefined,
     dialoguePortraits: mergedDialoguePortraits,
+    sosConfig: mergedSosConfig,
   };
 }
 
