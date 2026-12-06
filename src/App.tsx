@@ -53,6 +53,7 @@ import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { ItemWorkshopModal } from './components/ItemWorkshopModal';
 import { ScriptEditorModal } from './components/ScriptEditorModal';
 import { SelectedNpcInspector } from './components/SelectedNpcInspector';
+import { SosChainWorkshopModal } from './components/SosChainWorkshopModal';
 import { SourceCodeIdeModal } from './components/SourceCodeIdeModal';
 import { SpeciesMoveWorkshopModal } from './components/SpeciesMoveWorkshopModal';
 import { TileImportModal } from './components/TileImportModal';
@@ -73,6 +74,13 @@ import {
   MUSIC_CATEGORY_LABELS,
   type MusicCategory,
 } from './rom/musicCatalog';
+import {
+  cloneSosConfig,
+  DEFAULT_SOS_CONFIG,
+  sanitizeSosConfig,
+  sosConfigsEqual,
+  type StudioSosConfig,
+} from './rom/sosChainConfig';
 import {
   applySnapshotToMap,
   attachDecompMetadataToMap,
@@ -260,6 +268,13 @@ export function App() {
     defaultFrame: 0,
   });
   const [uiThemeDirty, setUiThemeDirty] = useState<boolean>(false);
+  const [sosBaseConfig, setSosBaseConfig] = useState<StudioSosConfig>(() =>
+    cloneSosConfig(DEFAULT_SOS_CONFIG)
+  );
+  const [sosConfig, setSosConfig] = useState<StudioSosConfig>(() =>
+    cloneSosConfig(DEFAULT_SOS_CONFIG)
+  );
+  const [sosConfigDirty, setSosConfigDirty] = useState<boolean>(false);
   const [starters, setStarters] = useState<[string, string, string]>(DEFAULT_STARTERS);
   const [startersDirty, setStartersDirty] = useState<boolean>(false);
   const [editedSpecies, setEditedSpecies] = useState<Record<string, EditableSpeciesPatch>>({});
@@ -337,6 +352,7 @@ export function App() {
   const [showItemWorkshopModal, setShowItemWorkshopModal] = useState<boolean>(false);
   const [showTrainerWorkshopModal, setShowTrainerWorkshopModal] = useState<boolean>(false);
   const [showUiThemeWorkshopModal, setShowUiThemeWorkshopModal] = useState<boolean>(false);
+  const [showSosWorkshopModal, setShowSosWorkshopModal] = useState<boolean>(false);
   const [portraitWorkshopLaunch, setPortraitWorkshopLaunch] = useState<{
     targetNpc?: PortraitWorkshopTargetNpc | null;
   } | null>(null);
@@ -595,6 +611,19 @@ export function App() {
                 setEditedMarts(replayed.restoredMarts || {});
                 setDialoguePortraits(replayed.restoredDialoguePortraits || {});
                 setDeletedPortraitSlotIds([]);
+                const baseSosReplay = sanitizeSosConfig(
+                  eng.manifest.activeSosConfig ?? DEFAULT_SOS_CONFIG
+                );
+                if (replayed.restoredSosConfig) {
+                  setSosBaseConfig(baseSosReplay);
+                  setSosConfig(replayed.restoredSosConfig);
+                  setSosConfigDirty(!sosConfigsEqual(replayed.restoredSosConfig, baseSosReplay));
+                } else {
+                  const romSos = eng.readSosConfigFromRom() ?? baseSosReplay;
+                  setSosBaseConfig(romSos);
+                  setSosConfig(romSos);
+                  setSosConfigDirty(false);
+                }
                 modifiedMapsRef.current = replayed.restoredMaps;
                 sessionTouchedMapKeysRef.current = replayed.touchedKeys;
                 dirtyMapKeysRef.current = new Set();
@@ -655,6 +684,12 @@ export function App() {
               setDialoguePortraits({});
               setDeletedPortraitSlotIds([]);
               eng = new RhhRomEngine(cached.bytes, activeMf);
+              const bootSos = sanitizeSosConfig(
+                eng.readSosConfigFromRom() ?? activeMf.activeSosConfig ?? DEFAULT_SOS_CONFIG
+              );
+              setSosBaseConfig(bootSos);
+              setSosConfig(bootSos);
+              setSosConfigDirty(false);
               setManifest(eng.manifest);
               const rawMap = eng.readMap(0, 9); // LittlerootTown (0, 9)
               initialMap = attachDecompMetadataToMap(rawMap, activeScr[rawMap.name]);
@@ -729,6 +764,7 @@ export function App() {
         editedMoves,
         editedMarts,
         dialoguePortraits,
+        sosConfig: sosConfigDirty ? sosConfig : null,
       });
     },
     [
@@ -744,6 +780,8 @@ export function App() {
       itemConfigFlags,
       manifest,
       romSourceLabel,
+      sosConfig,
+      sosConfigDirty,
       starters,
       startersDirty,
       uiTheme,
@@ -801,6 +839,8 @@ export function App() {
     itemConfigFlags,
     itemRevision,
     manifest,
+    sosConfig,
+    sosConfigDirty,
     spriteRevision,
     starters,
     startersDirty,
@@ -860,6 +900,12 @@ export function App() {
       setEditedMarts({});
       setDialoguePortraits({});
       setDeletedPortraitSlotIds([]);
+      const mountedSos = sanitizeSosConfig(
+        eng.readSosConfigFromRom() ?? eng.manifest.activeSosConfig ?? DEFAULT_SOS_CONFIG
+      );
+      setSosBaseConfig(mountedSos);
+      setSosConfig(mountedSos);
+      setSosConfigDirty(false);
       decompScriptsRef.current = targetScr;
 
       modifiedMapsRef.current.clear();
@@ -1265,6 +1311,7 @@ export function App() {
         showItemWorkshopModal ||
         showTrainerWorkshopModal ||
         showUiThemeWorkshopModal ||
+        showSosWorkshopModal ||
         portraitWorkshopLaunch !== null ||
         showSpeciesMoveModal ||
         showCreateMapModal ||
@@ -1306,6 +1353,7 @@ export function App() {
     showItemWorkshopModal,
     showTrainerWorkshopModal,
     showUiThemeWorkshopModal,
+    showSosWorkshopModal,
     portraitWorkshopLaunch,
     showSpeciesMoveModal,
     showCreateMapModal,
@@ -1656,6 +1704,19 @@ export function App() {
       setEditedMarts(restored.restoredMarts || {});
       setDialoguePortraits(restored.restoredDialoguePortraits || {});
       setDeletedPortraitSlotIds([]);
+      const baseSosAfterRestore = sanitizeSosConfig(
+        restored.engine.manifest.activeSosConfig ?? DEFAULT_SOS_CONFIG
+      );
+      setSosBaseConfig(baseSosAfterRestore);
+      if (restored.restoredSosConfig) {
+        setSosConfig(restored.restoredSosConfig);
+        setSosConfigDirty(!sosConfigsEqual(restored.restoredSosConfig, baseSosAfterRestore));
+      } else {
+        const fromRom = restored.engine.readSosConfigFromRom() ?? baseSosAfterRestore;
+        setSosBaseConfig(fromRom);
+        setSosConfig(fromRom);
+        setSosConfigDirty(false);
+      }
       setActiveMap(nextActiveMap);
       setResizeW(nextActiveMap.width);
       setResizeH(nextActiveMap.height);
@@ -1773,6 +1834,7 @@ export function App() {
         changedItemConfigCount > 0 ||
         trainersCount > 0 ||
         uiThemeDirty ||
+        sosConfigDirty ||
         startersDirty ||
         speciesEditsCount > 0 ||
         moveEditsCount > 0 ||
@@ -1792,6 +1854,7 @@ export function App() {
     engine,
     itemConfigFlags,
     manifest,
+    sosConfigDirty,
     startersDirty,
     uiThemeDirty,
   ]);
@@ -1846,7 +1909,7 @@ export function App() {
       modifiedMoves: Object.keys(editedMoves).length,
       modifiedMarts: Object.keys(editedMarts).length,
       modifiedPortraits: Object.values(dialoguePortraits).filter((p) => p?.enabled).length,
-      changedConfigCount: changedCfg,
+      changedConfigCount: changedCfg + (sosConfigDirty ? 1 : 0),
     });
     setShowDecompSyncModal(true);
   }, [
@@ -1859,6 +1922,7 @@ export function App() {
     engine,
     itemConfigFlags,
     manifest,
+    sosConfigDirty,
     startersDirty,
     uiTheme.swshIconMenu,
     uiThemeDirty,
@@ -3077,6 +3141,23 @@ export function App() {
             {uiTheme.swshIconMenu ? ' · 剑盾' : ''}
           </button>
 
+          {/* Sun/Moon SOS Battle Chaining & Adrenaline Orb System Workshop */}
+          <button
+            className="btn btn-sm"
+            id="btn-open-sos-workshop"
+            onClick={() => setShowSosWorkshopModal(true)}
+            title="日月 SOS 连锁 & 胆怯果系统工坊：打残野生精灵后用胆怯果呼唤同种/同进化链同伴，自由调节呼唤率、出闪概率（支持5连100%必闪测试）、保底V与梦特，支持直接写入 ROM 与反编译同步！"
+            style={{
+              borderColor: sosConfigDirty
+                ? 'var(--accent-amber)'
+                : 'hsla(48, 96%, 58%, 0.45)',
+              color: sosConfigDirty ? 'var(--accent-amber)' : '#fde047',
+            }}
+          >
+            <Sparkles size={14} /> 日月连锁
+            {sosConfigDirty ? ' *' : ''}
+          </button>
+
           {/* Free In-Browser Decomp Source Code IDE (Browse & Edit ANY C/H/Script in Repo!) */}
           <button
             className="btn btn-sm"
@@ -3160,6 +3241,7 @@ export function App() {
                 engine.editedItems.size +
                 Object.keys(editedTrainers).length +
                 (uiThemeDirty ? 1 : 0) +
+                (sosConfigDirty ? 1 : 0) +
                 (startersDirty ? 1 : 0) +
                 Object.keys(editedSpecies).length +
                 Object.keys(editedMoves).length +
@@ -4587,6 +4669,44 @@ export function App() {
         />
       )}
 
+      {showSosWorkshopModal && (
+        <SosChainWorkshopModal
+          config={sosConfig}
+          baseConfig={sosBaseConfig}
+          romSupportsLivePatch={engine.findSosConfigOffset() >= 0}
+          romPatchOffset={engine.findSosConfigOffset()}
+          shinyCharmExtraRolls={itemConfigFlags.I_SHINY_CHARM_ADDITIONAL_ROLLS ?? 2}
+          onSaveConfig={(next, opts) => {
+            const clean = sanitizeSosConfig(next);
+            const wroteRom = engine.writeSosConfigToRom(clean);
+            const dirty = !sosConfigsEqual(clean, sosBaseConfig);
+            setSosConfig(clean);
+            setSosConfigDirty(dirty);
+            setShowSosWorkshopModal(false);
+            if (wroteRom) {
+              notify(
+                '⚡ 日月 SOS 连锁配置已直接写入当前 ROM（68 字节）！可立即开模拟器测试，推送源码时也会同步写入反编译！'
+              );
+            } else {
+              notify(
+                '💾 日月 SOS 连锁配置已保存（含全局备份）！请先点「源码合体」编译/载入新版 ROM 即可实机生效并支持热写！'
+              );
+            }
+            if (opts?.launchEmulator) {
+              void handleLaunchEmulator();
+            } else if (opts?.openDecompSync) {
+              openDecompSyncModal();
+            }
+          }}
+          onOpenSourceIde={(filePath, searchQuery) => {
+            setShowSosWorkshopModal(false);
+            setSourceIdeLaunch({ filePath, searchQuery });
+          }}
+          onNotify={notify}
+          onClose={() => setShowSosWorkshopModal(false)}
+        />
+      )}
+
       {showUiThemeWorkshopModal && uiDefaults && (
         <UiThemeWorkshopModal
           uiDefaults={uiDefaults}
@@ -4983,6 +5103,7 @@ export function App() {
               moveEdits: Object.values(editedMoves),
               marts: Object.values(editedMarts),
               dialoguePortraits: portraitPatchList.length > 0 ? portraitPatchList : undefined,
+              sosConfig: sosConfigDirty ? sosConfig : undefined,
               monIconPalettes: engine.readMonIconPalettes(),
             });
           }}

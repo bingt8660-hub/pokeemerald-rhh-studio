@@ -1,6 +1,12 @@
 import { decodeGbaString } from './itemPresets';
 import { compressGbaLz77, decompressRhhData, getDecompressedSize } from './smolAndLz77';
 import {
+  decodeSosConfigFromBytes,
+  encodeSosConfigToBytes,
+  STUDIO_SOS_CONFIG_SIZE,
+  type StudioSosConfig,
+} from './sosChainConfig';
+import {
   decodeFrames4bppToStrip,
   decodeLinear4bppToIndexed,
   encodeIndexedToLinear4bpp,
@@ -2426,6 +2432,65 @@ export class RhhRomEngine {
     }
 
     this.fixGbaHeaderChecksum();
+  }
+
+  private cachedSosConfigOffset: number | undefined;
+
+  /**
+   * Locates the 68-byte `gStudioSosConfig` block (`"SOS1"`, v1) inside the loaded GBA ROM.
+   * Checks `manifest.tables.gStudioSosConfigOffset` first, then falls back to a 4-byte aligned
+   * magic scan so freshly compiled ROMs work even before re-fetching a manifest.
+   */
+  public findSosConfigOffset(): number {
+    if (this.cachedSosConfigOffset !== undefined) return this.cachedSosConfigOffset;
+    const hint = this.manifest.tables.gStudioSosConfigOffset;
+    if (
+      typeof hint === 'number' &&
+      hint >= 0 &&
+      hint + STUDIO_SOS_CONFIG_SIZE <= this.rom.byteLength &&
+      decodeSosConfigFromBytes(this.rom, hint) !== null
+    ) {
+      this.cachedSosConfigOffset = hint;
+      return hint;
+    }
+    const end = Math.min(this.rom.byteLength - STUDIO_SOS_CONFIG_SIZE, 0x01ff0000);
+    for (let off = 0x100; off <= end; off += 4) {
+      if (
+        this.rom[off] === 0x31 &&
+        this.rom[off + 1] === 0x53 &&
+        this.rom[off + 2] === 0x4f &&
+        this.rom[off + 3] === 0x53 &&
+        this.rom[off + 4] === 1 &&
+        this.rom[off + 5] === 0 &&
+        this.rom[off + 6] === STUDIO_SOS_CONFIG_SIZE &&
+        this.rom[off + 7] === 0
+      ) {
+        if (decodeSosConfigFromBytes(this.rom, off) !== null) {
+          this.cachedSosConfigOffset = off;
+          return off;
+        }
+      }
+    }
+    this.cachedSosConfigOffset = -1;
+    return -1;
+  }
+
+  public readSosConfigFromRom(): StudioSosConfig | null {
+    const off = this.findSosConfigOffset();
+    if (off < 0) return null;
+    return decodeSosConfigFromBytes(this.rom, off);
+  }
+
+  /**
+   * Directly overwrites the 68-byte `gStudioSosConfig` struct in the loaded 32MB ROM bytes
+   * so probability edits (e.g., 5 chain = 100% shiny) take effect immediately in the emulator!
+   */
+  public writeSosConfigToRom(cfg: StudioSosConfig): boolean {
+    const off = this.findSosConfigOffset();
+    if (off < 0 || off + STUDIO_SOS_CONFIG_SIZE > this.rom.byteLength) return false;
+    const bytes = encodeSosConfigToBytes(cfg);
+    this.rom.set(bytes, off);
+    return true;
   }
 
   public fixGbaHeaderChecksum(): void {

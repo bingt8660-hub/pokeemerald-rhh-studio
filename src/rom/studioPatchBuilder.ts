@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import { getHoldEffectMacroById } from './itemPresets';
 import { resolveMusicMacro } from './musicCatalog';
+import { sanitizeSosConfig, type StudioSosConfig } from './sosChainConfig';
 import type {
   CustomSourceFile,
   DecompScriptsBundle,
@@ -272,6 +273,7 @@ export function buildUnifiedStudioPatch(params: {
   moveEdits?: EditableMovePatch[];
   marts?: PokemartPatchEntry[];
   dialoguePortraits?: DialoguePortraitEntry[];
+  sosConfig?: StudioSosConfig | null;
 }): StudioDecompPatch {
   const {
     mapsToExport,
@@ -292,6 +294,7 @@ export function buildUnifiedStudioPatch(params: {
     moveEdits,
     marts,
     dialoguePortraits,
+    sosConfig,
   } = params;
 
   const speciesMacroById = new Map<number, string>();
@@ -626,7 +629,7 @@ export function buildUnifiedStudioPatch(params: {
   }
 
   return {
-    version: 8,
+    version: 9,
     generatedAt: new Date().toISOString(),
     configFlags,
     itemConfigFlags,
@@ -646,6 +649,7 @@ export function buildUnifiedStudioPatch(params: {
     moveEdits: moveEditEntries && moveEditEntries.length > 0 ? moveEditEntries : undefined,
     marts: martEntries && martEntries.length > 0 ? martEntries : undefined,
     dialoguePortraits: dialoguePortraitEntries,
+    sosConfig: sosConfig ? sanitizeSosConfig(sosConfig) : undefined,
   };
 }
 

@@ -91,6 +91,7 @@ export interface RhhManifest {
   activeItemConfigFlags?: Partial<StudioItemConfigFlags>;
   activeUiTheme?: Partial<StudioUiThemeConfig>;
   activeStarters?: [string, string, string];
+  activeSosConfig?: import('./sosChainConfig').StudioSosConfig;
   chineseFontEnabled?: boolean;
   studioCustomItemScripts?: Record<string, string>;
   tables: {
@@ -116,6 +117,7 @@ export interface RhhManifest {
     studioCustomItemCount?: number;
     studioCustomTrainerStartId?: number;
     studioCustomTrainerCount?: number;
+    gStudioSosConfigOffset?: number;
   };
   tilesets: RhhTilesetManifestItem[];
   groups: RhhMapGroupManifest[];
@@ -469,6 +471,7 @@ export interface StudioDecompPatch {
   moveEdits?: EditableMovePatch[];
   marts?: PokemartPatchEntry[];
   dialoguePortraits?: DialoguePortraitEntry[];
+  sosConfig?: import('./sosChainConfig').StudioSosConfig;
 }
 
 export interface StudioItemPatchEntry {

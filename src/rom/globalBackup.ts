@@ -1,4 +1,5 @@
 import { DEFAULT_ITEM_CONFIG_FLAGS } from './itemPresets';
+import { sanitizeSosConfig, type StudioSosConfig } from './sosChainConfig';
 import {
   attachDecompMetadataToMap,
   cloneWildEncounters,
@@ -204,6 +205,7 @@ export interface GlobalBackupPayload {
   moveEdits?: EditableMovePatch[];
   marts?: PokemartPatchEntry[];
   dialoguePortraits?: DialoguePortraitEntry[];
+  sosConfig?: StudioSosConfig | null;
 }
 
 export interface GlobalBackupSnapshot {
@@ -241,6 +243,7 @@ export interface CreateGlobalBackupArgs {
   editedMoves?: Record<string, EditableMovePatch>;
   editedMarts?: Record<string, PokemartPatchEntry>;
   dialoguePortraits?: Record<number, DialoguePortraitEntry>;
+  sosConfig?: StudioSosConfig | null;
 }
 
 export interface RestoreGlobalBackupArgs {
@@ -268,6 +271,7 @@ export interface RestoreGlobalBackupResult {
   restoredMoveEdits: Record<string, EditableMovePatch>;
   restoredMarts: Record<string, PokemartPatchEntry>;
   restoredDialoguePortraits: Record<number, DialoguePortraitEntry>;
+  restoredSosConfig: StudioSosConfig | null;
   activeMapKey: string | null;
   warnings: string[];
 }
@@ -1005,7 +1009,8 @@ function computeSummaryFromPayload(
     speciesEditsCount > 0 ||
     moveEditsCount > 0 ||
     martsCount > 0 ||
-    dialoguePortraitsCount > 0;
+    dialoguePortraitsCount > 0 ||
+    Boolean(payload.sosConfig);
 
   return {
     mapsCount,
@@ -1060,6 +1065,7 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
     editedMoves,
     editedMarts,
     dialoguePortraits,
+    sosConfig,
   } = args;
 
   const createdAt = Date.now();
@@ -1221,6 +1227,7 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
     ...(serializedDialoguePortraits.length > 0
       ? { dialoguePortraits: serializedDialoguePortraits }
       : {}),
+    ...(sosConfig ? { sosConfig: sanitizeSosConfig(sosConfig) } : {}),
   };
 
   const changedConfigCount = countChangedConfigFlags(
@@ -2959,6 +2966,13 @@ export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapsh
   const validatedMoveEdits = validateMoveEditsArray(rawPayload.moveEdits);
   const validatedMarts = validateMartsArray(rawPayload.marts);
   const validatedDialoguePortraits = validateDialoguePortraitsArray(rawPayload.dialoguePortraits);
+  let validatedSosConfig: StudioSosConfig | undefined;
+  if (rawPayload.sosConfig !== undefined && rawPayload.sosConfig !== null) {
+    if (!isPlainObject(rawPayload.sosConfig)) {
+      throw new Error('备份文件 payload.sosConfig 格式损坏（期望为对象或 null）');
+    }
+    validatedSosConfig = sanitizeSosConfig(rawPayload.sosConfig as Partial<StudioSosConfig>);
+  }
 
   const payload: GlobalBackupPayload = {
     maps: validatedMaps,
@@ -2983,6 +2997,7 @@ export function parseAndValidateBackupJson(jsonText: string): GlobalBackupSnapsh
     ...(validatedDialoguePortraits && validatedDialoguePortraits.length > 0
       ? { dialoguePortraits: validatedDialoguePortraits }
       : {}),
+    ...(validatedSosConfig ? { sosConfig: validatedSosConfig } : {}),
   };
 
   let createdAt = Date.now();
@@ -3690,6 +3705,17 @@ export function restoreGlobalBackupOntoBase(
     }
   }
 
+  // 9. Restore v9 Sun/Moon SOS Battle Chaining config (optional; legacy backups default cleanly)
+  let restoredSosConfig: StudioSosConfig | null = null;
+  if (snapshot.payload.sosConfig !== undefined && snapshot.payload.sosConfig !== null) {
+    if (!isPlainObject(snapshot.payload.sosConfig)) {
+      warnings.push('跳过损坏的日月 SOS 连锁配置备份数据（格式非对象）');
+    } else {
+      restoredSosConfig = sanitizeSosConfig(snapshot.payload.sosConfig as Partial<StudioSosConfig>);
+      eng.writeSosConfigToRom(restoredSosConfig);
+    }
+  }
+
   const activeMapKey =
     snapshot.activeMapKey ?? (restoredMaps.size > 0 ? Array.from(restoredMaps.keys())[0] : null);
 
@@ -3707,6 +3733,7 @@ export function restoreGlobalBackupOntoBase(
     restoredMoveEdits,
     restoredMarts,
     restoredDialoguePortraits,
+    restoredSosConfig,
     activeMapKey,
     warnings,
   };
