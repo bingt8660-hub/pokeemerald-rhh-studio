@@ -468,7 +468,7 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
   const [shotBusy, setShotBusy] = useState(false);
   const [bootEpoch, setBootEpoch] = useState(0);
   const [slotMeta, setSlotMeta] = useState<Record<number, SlotMeta>>({});
-  const [galleryExpanded, setGalleryExpanded] = useState(true);
+  const [galleryExpanded, setGalleryExpanded] = useState(false);
   const [debugPanelExpanded, setDebugPanelExpanded] = useState(false);
   const [editingNoteSlot, setEditingNoteSlot] = useState<number | null>(null);
   const [editingNoteDraft, setEditingNoteDraft] = useState('');
@@ -685,6 +685,9 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
           ...(sramFile ? { sram: sramFile } : {}),
           respondToGlobalEvents: true,
           style: {
+            position: 'absolute',
+            top: '0',
+            left: '0',
             width: '100%',
             height: '100%',
             display: 'block',
@@ -1452,7 +1455,7 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
         style={{ width: 'min(540px, 100%)' }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="panel-head" style={{ height: 42, padding: '0 12px' }}>
+        <div className="panel-head" style={{ height: 42, padding: '0 12px', flexShrink: 0 }}>
           <span
             style={{
               display: 'flex',
@@ -1480,11 +1483,20 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
           </button>
         </div>
 
-        <div className="panel-body" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {/* GBA Screen */}
+        {/* Pinned GBA Screen Bezel (kept outside scrollable .panel-body with flexShrink: 0 so mobile flexbox can never collapse height to 0) */}
+        <div
+          style={{
+            flexShrink: 0,
+            padding: '8px 10px 6px',
+            borderBottom: '1px solid var(--border-subtle)',
+            background: 'var(--bg-panel)',
+          }}
+        >
           <div
             style={{
               width: '100%',
+              maxWidth: 'min(100%, calc(42vh * 1.5))',
+              margin: '0 auto',
               aspectRatio: '3 / 2',
               background: '#000',
               borderRadius: 6,
@@ -1493,7 +1505,21 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
               position: 'relative',
             }}
           >
-            <canvas key={bootEpoch} ref={canvasRef} width={240} height={160} />
+            <canvas
+              key={bootEpoch}
+              ref={canvasRef}
+              width={240}
+              height={160}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                width: '100%',
+                height: '100%',
+                display: 'block',
+                imageRendering: 'pixelated',
+              }}
+            />
             {status === 'loading' && (
               <div
                 style={{
@@ -1513,13 +1539,118 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
               </div>
             )}
             {status === 'error' && (
-              <div style={{ padding: 16, color: 'var(--accent-danger)', fontSize: 12 }}>{errMsg}</div>
+              <div
+                style={{
+                  position: 'absolute',
+                  inset: 0,
+                  padding: 16,
+                  overflowY: 'auto',
+                  background: 'rgba(6,10,9,0.92)',
+                  color: 'var(--accent-danger)',
+                  fontSize: 12,
+                }}
+              >
+                {errMsg}
+              </div>
             )}
+          </div>
+        </div>
+
+        <div className="panel-body" style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 9 }}>
+          {/* Tactile Mobile & Mouse GBA Gamepad (2-row layout fits 320px+ portrait phones, directly under screen) */}
+          <div
+            style={{
+              flexShrink: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+              padding: '10px 12px',
+              background: 'var(--bg-elevated)',
+              borderRadius: 8,
+              border: '1px solid var(--border-default)',
+              userSelect: 'none',
+              touchAction: 'none',
+            }}
+          >
+            {/* Top Shoulder & System Row */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <button className="btn btn-sm mono" style={{ width: 62 }} {...bindBtn('l')}>
+                L
+              </button>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button className="btn btn-sm mono" {...bindBtn('select')}>
+                  SELECT
+                </button>
+                <button className="btn btn-sm mono" {...bindBtn('start')}>
+                  START
+                </button>
+              </div>
+              <button className="btn btn-sm mono" style={{ width: 62 }} {...bindBtn('r')}>
+                R
+              </button>
+            </div>
+
+            {/* Bottom D-Pad & A/B Row */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(3, 36px)',
+                  gridTemplateRows: 'repeat(3, 34px)',
+                  gap: 3,
+                }}
+              >
+                <div />
+                <button className="btn" style={{ padding: 0 }} {...bindBtn('up')}>
+                  ▲
+                </button>
+                <div />
+                <button className="btn" style={{ padding: 0 }} {...bindBtn('left')}>
+                  ◀
+                </button>
+                <div />
+                <button className="btn" style={{ padding: 0 }} {...bindBtn('right')}>
+                  ▶
+                </button>
+                <div />
+                <button className="btn" style={{ padding: 0 }} {...bindBtn('down')}>
+                  ▼
+                </button>
+                <div />
+              </div>
+
+              <div
+                className="desktop-only"
+                style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'center', lineHeight: 1.5 }}
+              >
+                测试地图: <b style={{ color: 'var(--text-primary)' }}>{activeMapLabel}</b>
+                <br />
+                键盘: 方向键 · X=A · Z=B
+              </div>
+
+              <div style={{ display: 'flex', gap: 12, alignItems: 'center', paddingRight: 4 }}>
+                <button
+                  className="btn mono"
+                  style={{ width: 46, height: 46, borderRadius: '50%', marginTop: 18, fontWeight: 700 }}
+                  {...bindBtn('b')}
+                >
+                  B
+                </button>
+                <button
+                  className="btn btn-primary mono"
+                  style={{ width: 46, height: 46, borderRadius: '50%', marginBottom: 10, fontWeight: 700 }}
+                  {...bindBtn('a')}
+                >
+                  A
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* Test Cheat Bar & Debug Quick Tools */}
           <div
             style={{
+              flexShrink: 0,
               display: 'flex',
               flexDirection: 'column',
               gap: 7,
@@ -1845,97 +1976,8 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
             )}
           </div>
 
-          {/* Tactile Mobile & Mouse GBA Gamepad (2-row layout fits 320px+ portrait phones) */}
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              padding: '10px 12px',
-              background: 'var(--bg-elevated)',
-              borderRadius: 8,
-              border: '1px solid var(--border-default)',
-              userSelect: 'none',
-              touchAction: 'none',
-            }}
-          >
-            {/* Top Shoulder & System Row */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-              <button className="btn btn-sm mono" style={{ width: 62 }} {...bindBtn('l')}>
-                L
-              </button>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button className="btn btn-sm mono" {...bindBtn('select')}>
-                  SELECT
-                </button>
-                <button className="btn btn-sm mono" {...bindBtn('start')}>
-                  START
-                </button>
-              </div>
-              <button className="btn btn-sm mono" style={{ width: 62 }} {...bindBtn('r')}>
-                R
-              </button>
-            </div>
-
-            {/* Bottom D-Pad & A/B Row */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(3, 36px)',
-                  gridTemplateRows: 'repeat(3, 34px)',
-                  gap: 3,
-                }}
-              >
-                <div />
-                <button className="btn" style={{ padding: 0 }} {...bindBtn('up')}>
-                  ▲
-                </button>
-                <div />
-                <button className="btn" style={{ padding: 0 }} {...bindBtn('left')}>
-                  ◀
-                </button>
-                <div />
-                <button className="btn" style={{ padding: 0 }} {...bindBtn('right')}>
-                  ▶
-                </button>
-                <div />
-                <button className="btn" style={{ padding: 0 }} {...bindBtn('down')}>
-                  ▼
-                </button>
-                <div />
-              </div>
-
-              <div
-                className="desktop-only"
-                style={{ fontSize: 11, color: 'var(--text-muted)', textAlign: 'center', lineHeight: 1.5 }}
-              >
-                测试地图: <b style={{ color: 'var(--text-primary)' }}>{activeMapLabel}</b>
-                <br />
-                键盘: 方向键 · X=A · Z=B
-              </div>
-
-              <div style={{ display: 'flex', gap: 12, alignItems: 'center', paddingRight: 4 }}>
-                <button
-                  className="btn mono"
-                  style={{ width: 46, height: 46, borderRadius: '50%', marginTop: 18, fontWeight: 700 }}
-                  {...bindBtn('b')}
-                >
-                  B
-                </button>
-                <button
-                  className="btn btn-primary mono"
-                  style={{ width: 46, height: 46, borderRadius: '50%', marginBottom: 10, fontWeight: 700 }}
-                  {...bindBtn('a')}
-                >
-                  A
-                </button>
-              </div>
-            </div>
-          </div>
-
           {/* 6-Slot Persistent Save State Gallery (IndexedDB, compatible with legacy #1~#3) */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
+          <div style={{ flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
             <div
               style={{
                 display: 'flex',
@@ -2070,6 +2112,7 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
                         title={slotTooltip}
                         style={{
                           position: 'relative',
+                          flexShrink: 0,
                           width: '100%',
                           aspectRatio: '3 / 2',
                           background: meta ? '#050807' : 'var(--bg-input)',
@@ -2388,6 +2431,7 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
           {/* Battery Save (SRAM) Status & Actions Bar */}
           <div
             style={{
+              flexShrink: 0,
               display: 'flex',
               flexDirection: 'column',
               gap: 6,
