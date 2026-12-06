@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { getHoldEffectMacroById } from './itemPresets';
+import { resolveMusicMacro } from './musicCatalog';
 import type {
   CustomSourceFile,
   DecompScriptsBundle,
@@ -19,6 +20,7 @@ import type {
   StudioDecompPatch,
   StudioItemConfigFlags,
   StudioItemPatchEntry,
+  StudioNewMapPatchEntry,
   StudioUiThemePatch,
   WildEncounterAreaData,
 } from './types';
@@ -321,7 +323,16 @@ export function buildUnifiedStudioPatch(params: {
     return undefined;
   };
 
+  const newMapIdByKey = new Map<string, string>();
+  for (const m of mapsToExport) {
+    if (m.isNewMap && m.id) {
+      newMapIdByKey.set(`${m.group}:${m.num}`, m.id);
+    }
+  }
+
   const lookupMapId = (g: number, n: number) => {
+    const created = newMapIdByKey.get(`${g}:${n}`);
+    if (created) return created;
     const grp = manifest.groups.find((x) => x.index === g);
     return grp?.maps.find((m) => m.num === n)?.id || `MAP_${g}_${n}`;
   };
@@ -330,6 +341,7 @@ export function buildUnifiedStudioPatch(params: {
     string,
     NonNullable<StudioDecompPatch['tilesets']>[number]
   >();
+  const newMapEntries: StudioNewMapPatchEntry[] = [];
   const mapEntries: NonNullable<StudioDecompPatch['maps']> = [];
   const wildEntries: NonNullable<StudioDecompPatch['wildEncounters']> = [];
 
@@ -355,6 +367,39 @@ export function buildUnifiedStudioPatch(params: {
       });
     }
 
+    const blockdataBase64 = uint8ToBase64(uint16ToLittleEndianBytes(map.blockdata));
+    const borderBase64 = uint8ToBase64(uint16ToLittleEndianBytes(map.border));
+    const musicName = resolveMusicMacro(map.music, manifest);
+    const weatherName = lookupConstOptional(manifest.constants.weather, map.weather);
+    const mapTypeName = lookupConstOptional(manifest.constants.mapTypes, map.mapType);
+
+    // 1b. Collect newly created / cloned map registration entries (applied before Sec 4!)
+    if (map.isNewMap && map.newMapMeta) {
+      newMapEntries.push({
+        name: map.name,
+        id: map.id,
+        layoutId: map.newMapMeta.layoutId,
+        groupName: map.newMapMeta.groupName,
+        width: map.width,
+        height: map.height,
+        primaryTilesetName: map.newMapMeta.primaryTilesetName || map.primaryTileset.name,
+        secondaryTilesetName: map.secondaryTileset.name,
+        blockdataBase64,
+        borderBase64,
+        musicName: musicName || 'MUS_LITTLEROOT',
+        weatherName: weatherName || 'WEATHER_NONE',
+        mapTypeName: mapTypeName || 'MAP_TYPE_INDOOR',
+        regionMapSection: map.newMapMeta.regionMapSection || 'MAPSEC_LITTLEROOT_TOWN',
+        battleScene: map.newMapMeta.battleScene || 'MAP_BATTLE_SCENE_NORMAL',
+        requiresFlash: Boolean(map.newMapMeta.requiresFlash),
+        allowCycling: Boolean(map.flagsByte & 1),
+        allowEscaping: Boolean(map.flagsByte & 2),
+        allowRunning: Boolean(map.flagsByte & 4),
+        showMapName: Boolean(map.flagsByte & 8),
+        sourceMapName: map.newMapMeta.sourceMapName,
+      });
+    }
+
     // 2. Collect field-level lossless map + events + scripts
     mapEntries.push({
       name: map.name,
@@ -362,10 +407,11 @@ export function buildUnifiedStudioPatch(params: {
       width: map.width,
       height: map.height,
       secondaryTilesetName: map.secondaryTileset.name,
-      blockdataBase64: uint8ToBase64(uint16ToLittleEndianBytes(map.blockdata)),
-      borderBase64: uint8ToBase64(uint16ToLittleEndianBytes(map.border)),
-      weatherName: lookupConstOptional(manifest.constants.weather, map.weather),
-      mapTypeName: lookupConstOptional(manifest.constants.mapTypes, map.mapType),
+      blockdataBase64,
+      borderBase64,
+      musicName,
+      weatherName,
+      mapTypeName,
       allowCycling: Boolean(map.flagsByte & 1),
       allowEscaping: Boolean(map.flagsByte & 2),
       allowRunning: Boolean(map.flagsByte & 4),
@@ -580,11 +626,12 @@ export function buildUnifiedStudioPatch(params: {
   }
 
   return {
-    version: 7,
+    version: 8,
     generatedAt: new Date().toISOString(),
     configFlags,
     itemConfigFlags,
     tilesets: tilesetsByName.size > 0 ? Array.from(tilesetsByName.values()) : undefined,
+    newMaps: newMapEntries.length > 0 ? newMapEntries : undefined,
     maps: mapEntries.length > 0 ? mapEntries : undefined,
     wildEncounters: wildEntries.length > 0 ? wildEntries : undefined,
     customFiles: customFiles && customFiles.length > 0 ? customFiles : undefined,

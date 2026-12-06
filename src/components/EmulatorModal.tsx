@@ -1,19 +1,82 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Nostalgist } from 'nostalgist';
-import { Download, FastForward, Gamepad2, Pause, Play, Save, X, Zap } from 'lucide-react';
 import {
+  Camera,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Download,
+  FastForward,
+  Gamepad2,
+  MapPin,
+  Pause,
+  Pencil,
+  Play,
+  Repeat,
+  RotateCcw,
+  Save,
+  Swords,
+  Trash2,
+  Volume2,
+  VolumeX,
+  Wrench,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  type EmulatorStateSlotRecord,
+  deleteEmulatorStateSlotFromDb,
   loadEmulatorSramFromDb,
   loadEmulatorStateSlotFromDb,
   resolvePublicUrl,
   saveEmulatorSramToDb,
   saveEmulatorStateSlotToDb,
+  updateEmulatorStateSlotNoteInDb,
 } from '../rom/romStorage';
 
 const SRAM_DIR = '/home/web_user/retroarch/userdata/saves/mGBA';
 const SRAM_PATH = `${SRAM_DIR}/pokeemerald-rhh-edited.srm`;
-const SAVE_SLOTS = [1, 2, 3] as const;
+const SAVE_SLOTS = [1, 2, 3, 4, 5, 6] as const;
 const MIN_IMPORT_SRAM_BYTES = 8 * 1024;
 const MAX_IMPORT_SRAM_BYTES = 256 * 1024;
+const THUMB_WIDTH = 160;
+const THUMB_HEIGHT = 107;
+const THUMB_JPEG_QUALITY = 0.72;
+const MAX_THUMB_DATA_URL_LEN = 64 * 1024;
+const SCREENSHOT_TIMEOUT_MS = 1200;
+const PNG_SCREENSHOT_TIMEOUT_MS = 2000;
+const AUTO_A_INTERVAL_MS = 140;
+const AUTO_A_HOLD_MS = 55;
+const SOFT_RESET_HOLD_MS = 220;
+const DELETE_CONFIRM_TIMEOUT_MS = 3500;
+const MAX_NOTE_LENGTH = 48;
+
+type DebugFlagKey =
+  | 'DEBUG_OVERWORLD_MENU'
+  | 'DEBUG_BATTLE_MENU'
+  | 'DEBUG_POKEMON_SPRITE_VISUALIZER';
+
+const DEBUG_FLAG_ITEMS: ReadonlyArray<{
+  key: DebugFlagKey;
+  title: string;
+  desc: string;
+}> = [
+  {
+    key: 'DEBUG_OVERWORLD_MENU',
+    title: '大地图调试台',
+    desc: 'R+Start 瞬移 / 刷精灵 / 改旗标 / 穿墙',
+  },
+  {
+    key: 'DEBUG_BATTLE_MENU',
+    title: '战斗调试台',
+    desc: '对战按 Select 调血量 / 必闪 / 改技能',
+  },
+  {
+    key: 'DEBUG_POKEMON_SPRITE_VISUALIZER',
+    title: '精灵贴图调试器',
+    desc: '属性页按 Select 预览动作与色违贴图',
+  },
+];
 
 interface EmscriptenFsLike {
   analyzePath?: (path: string) => { exists?: boolean };
@@ -29,6 +92,9 @@ interface RetroArchCmdModule {
 interface SlotMeta {
   updatedAt: number;
   mapLabel?: string;
+  thumbnailDataUrl?: string;
+  note?: string;
+  sizeBytes?: number;
 }
 
 type EmulatorStatus = 'loading' | 'running' | 'paused' | 'error';
@@ -80,6 +146,194 @@ function formatClockTime(ts: number): string {
   const mm = String(d.getMinutes()).padStart(2, '0');
   const ss = String(d.getSeconds()).padStart(2, '0');
   return `${hh}:${mm}:${ss}`;
+}
+
+function formatFileTimestamp(ts: number): string {
+  const d = new Date(ts);
+  const yyyy = String(d.getFullYear());
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${yyyy}${mo}${dd}-${hh}${mm}${ss}`;
+}
+
+function toSlotMeta(rec: EmulatorStateSlotRecord): SlotMeta {
+  return {
+    updatedAt: rec.updatedAt,
+    mapLabel: rec.mapLabel,
+    thumbnailDataUrl: rec.thumbnailDataUrl,
+    note: rec.note,
+    sizeBytes: rec.bytes.byteLength,
+  };
+}
+
+function toSafeJpegDataUrl(canvas: HTMLCanvasElement): string | undefined {
+  try {
+    const url = canvas.toDataURL('image/jpeg', THUMB_JPEG_QUALITY);
+    if (url.startsWith('data:image/') && url.length <= MAX_THUMB_DATA_URL_LEN) {
+      return url;
+    }
+  } catch {
+    // Ignore tainted canvas or encoding errors
+  }
+  return undefined;
+}
+
+function hasVisibleAlpha(ctx: CanvasRenderingContext2D, width: number, height: number): boolean {
+  try {
+    const { data } = ctx.getImageData(0, 0, width, height);
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] !== 0) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function captureScreenshotBlobWithTimeout(
+  emu: Nostalgist,
+  timeoutMs: number
+): Promise<Blob | null> {
+  let timer: number | null = null;
+  try {
+    const shotPromise = Promise.resolve()
+      .then(() => emu.screenshot())
+      .then((blob) => (blob && blob.size > 0 ? blob : null))
+      .catch(() => null);
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = window.setTimeout(() => resolve(null), timeoutMs);
+    });
+    return await Promise.race([shotPromise, timeoutPromise]);
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+    }
+  }
+}
+
+async function drawBlobToThumbnailDataUrl(blob: Blob): Promise<string | undefined> {
+  const offscreen = document.createElement('canvas');
+  offscreen.width = THUMB_WIDTH;
+  offscreen.height = THUMB_HEIGHT;
+  const ctx = offscreen.getContext('2d');
+  if (!ctx) return undefined;
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(blob);
+      try {
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, THUMB_WIDTH, THUMB_HEIGHT);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(bitmap, 0, 0, THUMB_WIDTH, THUMB_HEIGHT);
+        return toSafeJpegDataUrl(offscreen);
+      } finally {
+        bitmap.close();
+      }
+    } catch {
+      // Fallback to HTMLImageElement below
+    }
+  }
+
+  return await new Promise<string | undefined>((resolve) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const img = new Image();
+    let settled = false;
+    const finish = (result: string | undefined) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      URL.revokeObjectURL(objectUrl);
+      resolve(result);
+    };
+    const timer = window.setTimeout(() => finish(undefined), 1000);
+    img.onload = () => {
+      try {
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, THUMB_WIDTH, THUMB_HEIGHT);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(img, 0, 0, THUMB_WIDTH, THUMB_HEIGHT);
+        finish(toSafeJpegDataUrl(offscreen));
+      } catch {
+        finish(undefined);
+      }
+    };
+    img.onerror = () => finish(undefined);
+    img.src = objectUrl;
+  });
+}
+
+function drawCanvasToThumbnailDataUrl(canvasEl: HTMLCanvasElement | null): string | undefined {
+  if (!canvasEl || canvasEl.width === 0 || canvasEl.height === 0) return undefined;
+  try {
+    const offscreen = document.createElement('canvas');
+    offscreen.width = THUMB_WIDTH;
+    offscreen.height = THUMB_HEIGHT;
+    const ctx = offscreen.getContext('2d');
+    if (!ctx) return undefined;
+    ctx.clearRect(0, 0, THUMB_WIDTH, THUMB_HEIGHT);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(canvasEl, 0, 0, THUMB_WIDTH, THUMB_HEIGHT);
+    if (!hasVisibleAlpha(ctx, THUMB_WIDTH, THUMB_HEIGHT)) {
+      return undefined;
+    }
+    ctx.globalCompositeOperation = 'destination-over';
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, THUMB_WIDTH, THUMB_HEIGHT);
+    return toSafeJpegDataUrl(offscreen);
+  } catch {
+    return undefined;
+  }
+}
+
+async function captureCanvasPngBlob(canvasEl: HTMLCanvasElement | null): Promise<Blob | null> {
+  if (!canvasEl || canvasEl.width === 0 || canvasEl.height === 0) return null;
+  try {
+    const offscreen = document.createElement('canvas');
+    offscreen.width = canvasEl.width;
+    offscreen.height = canvasEl.height;
+    const ctx = offscreen.getContext('2d');
+    if (!ctx) return null;
+    ctx.clearRect(0, 0, offscreen.width, offscreen.height);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(canvasEl, 0, 0);
+    if (!hasVisibleAlpha(ctx, offscreen.width, offscreen.height)) {
+      return null;
+    }
+    return await new Promise<Blob | null>((resolve) => {
+      offscreen.toBlob((blob) => resolve(blob && blob.size > 0 ? blob : null), 'image/png');
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Best-effort GBA screenshot thumbnail compressor (160x107 pixelated JPEG).
+ * Always resolves to `undefined` on error/timeout so save-state persistence is never blocked.
+ */
+async function captureThumbnailDataUrl(
+  emu: Nostalgist,
+  canvasEl: HTMLCanvasElement | null,
+  skipEmuScreenshot = false
+): Promise<string | undefined> {
+  try {
+    if (!skipEmuScreenshot) {
+      const blob = await captureScreenshotBlobWithTimeout(emu, SCREENSHOT_TIMEOUT_MS);
+      if (blob) {
+        const fromShot = await drawBlobToThumbnailDataUrl(blob);
+        if (fromShot) return fromShot;
+      }
+    }
+  } catch {
+    // Fall through to canvas fallback
+  }
+  return drawCanvasToThumbnailDataUrl(canvasEl);
 }
 
 function triggerCmdSavefilesSync(emu: Nostalgist): void {
@@ -161,6 +415,17 @@ async function captureSramBytes(
 interface EmulatorModalProps {
   patchedRomBytes: Uint8Array;
   activeMapLabel: string;
+  activeMapGroup?: number;
+  activeMapNum?: number;
+  debugFlags?: {
+    DEBUG_OVERWORLD_MENU?: boolean;
+    DEBUG_BATTLE_MENU?: boolean;
+    DEBUG_POKEMON_SPRITE_VISUALIZER?: boolean;
+  };
+  onToggleDebugFlag?: (
+    key: 'DEBUG_OVERWORLD_MENU' | 'DEBUG_BATTLE_MENU' | 'DEBUG_POKEMON_SPRITE_VISUALIZER',
+    value: boolean
+  ) => void;
   onNotify: (msg: string) => void;
   onClose: () => void;
 }
@@ -168,6 +433,10 @@ interface EmulatorModalProps {
 export const EmulatorModal: React.FC<EmulatorModalProps> = ({
   patchedRomBytes,
   activeMapLabel,
+  activeMapGroup,
+  activeMapNum,
+  debugFlags,
+  onToggleDebugFlag,
   onNotify,
   onClose,
 }) => {
@@ -180,7 +449,12 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
   const importingSramRef = useRef(false);
   const stateBusyRef = useRef(false);
   const sramBusyRef = useRef(false);
+  const screenshotBusyRef = useRef(false);
   const saveSlotsRef = useRef<Record<number, Blob>>({});
+  const slotMetaRef = useRef<Record<number, SlotMeta>>({});
+  const pressedButtonsRef = useRef<Set<string>>(new Set());
+  const comboTimersRef = useRef<Set<number>>(new Set());
+  const confirmDeleteTimerRef = useRef<number | null>(null);
   const lastSavedSramHashRef = useRef<number | null>(null);
   const flushInFlightRef = useRef<Promise<FlushSramOutcome> | null>(null);
   const statusRef = useRef<EmulatorStatus>('loading');
@@ -189,8 +463,16 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
   const [status, setStatus] = useState<EmulatorStatus>('loading');
   const [errMsg, setErrMsg] = useState('');
   const [fastForward, setFastForward] = useState(false);
+  const [autoA, setAutoA] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [shotBusy, setShotBusy] = useState(false);
   const [bootEpoch, setBootEpoch] = useState(0);
   const [slotMeta, setSlotMeta] = useState<Record<number, SlotMeta>>({});
+  const [galleryExpanded, setGalleryExpanded] = useState(true);
+  const [debugPanelExpanded, setDebugPanelExpanded] = useState(false);
+  const [editingNoteSlot, setEditingNoteSlot] = useState<number | null>(null);
+  const [editingNoteDraft, setEditingNoteDraft] = useState('');
+  const [confirmDeleteSlot, setConfirmDeleteSlot] = useState<number | null>(null);
   const [sramUpdatedAt, setSramUpdatedAt] = useState<number | null>(null);
   const [stateBusy, setStateBusy] = useState(false);
   const [sramBusy, setSramBusy] = useState(false);
@@ -201,19 +483,66 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
     setStatus(next);
   }, []);
 
+  const clearComboTimers = useCallback(() => {
+    for (const timerId of comboTimersRef.current) {
+      window.clearTimeout(timerId);
+    }
+    comboTimersRef.current.clear();
+  }, []);
+
+  const scheduleTimer = useCallback((fn: () => void, delayMs: number) => {
+    const timerId = window.setTimeout(() => {
+      comboTimersRef.current.delete(timerId);
+      fn();
+    }, delayMs);
+    comboTimersRef.current.add(timerId);
+    return timerId;
+  }, []);
+
+  const clearConfirmDeleteTimer = useCallback(() => {
+    if (confirmDeleteTimerRef.current !== null) {
+      window.clearTimeout(confirmDeleteTimerRef.current);
+      confirmDeleteTimerRef.current = null;
+    }
+  }, []);
+
+  const releaseAllVirtualButtons = useCallback(() => {
+    clearComboTimers();
+    const emu = emuRef.current;
+    const held = Array.from(pressedButtonsRef.current);
+    pressedButtonsRef.current.clear();
+    if (!emu || exitedRef.current) return;
+    const toRelease = new Set<string>(held);
+    toRelease.add('a');
+    for (const btn of toRelease) {
+      try {
+        emu.pressUp(btn);
+      } catch {
+        // Ignore release errors during emulator teardown
+      }
+    }
+  }, [clearComboTimers]);
+
   useEffect(() => {
     activeMapLabelRef.current = activeMapLabel;
   }, [activeMapLabel]);
+
+  useEffect(() => {
+    slotMetaRef.current = slotMeta;
+  }, [slotMeta]);
 
   useEffect(() => {
     mountedRef.current = true;
     closingRef.current = false;
     return () => {
       mountedRef.current = false;
+      clearConfirmDeleteTimer();
+      releaseAllVirtualButtons();
     };
-  }, []);
+  }, [clearConfirmDeleteTimer, releaseAllVirtualButtons]);
 
   const safeExitEmulator = useCallback(() => {
+    releaseAllVirtualButtons();
     const emu = emuRef.current;
     if (!emu || exitedRef.current) return;
     exitedRef.current = true;
@@ -223,7 +552,7 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
     } catch {
       // Ignore exit errors if emulator is already torn down
     }
-  }, []);
+  }, [releaseAllVirtualButtons]);
 
   const flushSramToDb = useCallback(async (forceFlushCmd: boolean): Promise<FlushSramOutcome> => {
     if (importingSramRef.current) {
@@ -299,6 +628,11 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
         updateStatus('loading');
         setErrMsg('');
         setFastForward(false);
+        setAutoA(false);
+        setMuted(false);
+        setConfirmDeleteSlot(null);
+        setEditingNoteSlot(null);
+        setEditingNoteDraft('');
         exitedRef.current = false;
 
         const [savedSram, ...loadedSlots] = await Promise.all([
@@ -315,13 +649,11 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
             nextSlots[rec.slot] = new Blob([new Uint8Array(rec.bytes)], {
               type: 'application/octet-stream',
             });
-            nextMeta[rec.slot] = {
-              updatedAt: rec.updatedAt,
-              mapLabel: rec.mapLabel,
-            };
+            nextMeta[rec.slot] = toSlotMeta(rec);
           }
         }
         saveSlotsRef.current = nextSlots;
+        slotMetaRef.current = nextMeta;
         setSlotMeta(nextMeta);
 
         let sramFile: File | undefined;
@@ -391,6 +723,7 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
       } catch (err: unknown) {
         importingSramRef.current = false;
         if (!cancelled) {
+          setAutoA(false);
           updateStatus('error');
           setErrMsg(err instanceof Error ? err.message : String(err));
         }
@@ -463,6 +796,9 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
     if (closingRef.current) return;
     closingRef.current = true;
     setIsClosing(true);
+    setAutoA(false);
+    clearConfirmDeleteTimer();
+    releaseAllVirtualButtons();
     try {
       const curStatus = statusRef.current;
       if (emuRef.current && !exitedRef.current && (curStatus === 'running' || curStatus === 'paused')) {
@@ -474,42 +810,306 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
       safeExitEmulator();
       onClose();
     }
-  }, [flushSramToDb, onClose, safeExitEmulator]);
+  }, [clearConfirmDeleteTimer, flushSramToDb, onClose, releaseAllVirtualButtons, safeExitEmulator]);
+
+  // Turbo Auto-A loop (taps 'a' every 140ms). Always releases 'a' on stop/pause/error/close/unmount.
+  useEffect(() => {
+    if (!autoA || status !== 'running' || isClosing) {
+      const emu = emuRef.current;
+      if (emu && !exitedRef.current) {
+        try {
+          emu.pressUp('a');
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    let releaseTimer: number | null = null;
+    const tapA = () => {
+      const emu = emuRef.current;
+      if (!emu || exitedRef.current || statusRef.current !== 'running' || closingRef.current) {
+        return;
+      }
+      try {
+        emu.pressDown('a');
+      } catch {
+        return;
+      }
+      if (releaseTimer !== null) {
+        window.clearTimeout(releaseTimer);
+      }
+      releaseTimer = window.setTimeout(() => {
+        releaseTimer = null;
+        const curEmu = emuRef.current;
+        if (!curEmu || exitedRef.current) return;
+        try {
+          curEmu.pressUp('a');
+        } catch {
+          // ignore
+        }
+      }, AUTO_A_HOLD_MS);
+    };
+
+    tapA();
+    const interval = window.setInterval(tapA, AUTO_A_INTERVAL_MS);
+    return () => {
+      window.clearInterval(interval);
+      if (releaseTimer !== null) {
+        window.clearTimeout(releaseTimer);
+        releaseTimer = null;
+      }
+      const emu = emuRef.current;
+      if (emu && !exitedRef.current) {
+        try {
+          emu.pressUp('a');
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [autoA, status, isClosing]);
+
+  // Auto-disarm two-click delete confirmation after a short grace window
+  useEffect(() => {
+    clearConfirmDeleteTimer();
+    if (confirmDeleteSlot === null) return;
+    confirmDeleteTimerRef.current = window.setTimeout(() => {
+      confirmDeleteTimerRef.current = null;
+      if (mountedRef.current) {
+        setConfirmDeleteSlot(null);
+      }
+    }, DELETE_CONFIRM_TIMEOUT_MS);
+    return clearConfirmDeleteTimer;
+  }, [confirmDeleteSlot, clearConfirmDeleteTimer]);
+
+  // Release any held virtual buttons if the window loses focus or tab becomes hidden
+  useEffect(() => {
+    const handleBlur = () => releaseAllVirtualButtons();
+    const handleHide = () => {
+      if (document.visibilityState === 'hidden') {
+        releaseAllVirtualButtons();
+      }
+    };
+    window.addEventListener('blur', handleBlur);
+    document.addEventListener('visibilitychange', handleHide);
+    return () => {
+      window.removeEventListener('blur', handleBlur);
+      document.removeEventListener('visibilitychange', handleHide);
+    };
+  }, [releaseAllVirtualButtons]);
 
   const bindBtn = (btn: string) => ({
     onPointerDown: (e: React.PointerEvent) => {
       e.preventDefault();
-      emuRef.current?.pressDown(btn);
+      const emu = emuRef.current;
+      if (!emu || exitedRef.current || statusRef.current !== 'running') return;
+      pressedButtonsRef.current.add(btn);
+      try {
+        emu.pressDown(btn);
+      } catch {
+        pressedButtonsRef.current.delete(btn);
+      }
     },
     onPointerUp: (e: React.PointerEvent) => {
       e.preventDefault();
-      emuRef.current?.pressUp(btn);
+      pressedButtonsRef.current.delete(btn);
+      try {
+        emuRef.current?.pressUp(btn);
+      } catch {
+        // ignore
+      }
     },
-    onPointerLeave: () => emuRef.current?.pressUp(btn),
-    onPointerCancel: () => emuRef.current?.pressUp(btn),
+    onPointerLeave: () => {
+      if (!pressedButtonsRef.current.has(btn)) return;
+      pressedButtonsRef.current.delete(btn);
+      try {
+        emuRef.current?.pressUp(btn);
+      } catch {
+        // ignore
+      }
+    },
+    onPointerCancel: () => {
+      pressedButtonsRef.current.delete(btn);
+      try {
+        emuRef.current?.pressUp(btn);
+      } catch {
+        // ignore
+      }
+    },
   });
 
-  const triggerQuickstart = async () => {
-    if (!emuRef.current) return;
-    await emuRef.current.press({ button: 'select', time: 140 });
+  const pressSingleButton = (btn: string, holdMs: number): boolean => {
+    const emu = emuRef.current;
+    if (!emu || exitedRef.current || statusRef.current !== 'running' || closingRef.current) {
+      return false;
+    }
+    pressedButtonsRef.current.add(btn);
+    try {
+      emu.pressDown(btn);
+    } catch {
+      pressedButtonsRef.current.delete(btn);
+      return false;
+    }
+    scheduleTimer(() => {
+      pressedButtonsRef.current.delete(btn);
+      if (emuRef.current === emu && !exitedRef.current) {
+        try {
+          emu.pressUp(btn);
+        } catch {
+          // ignore
+        }
+      }
+    }, holdMs);
+    return true;
+  };
+
+  const triggerQuickstart = () => {
+    if (!pressSingleButton('select', 140)) return;
     onNotify('已发送 Select 键（在标题画面可直接跳过博士进入未白镇！）');
+  };
+
+  const triggerBattleDebug = () => {
+    if (!pressSingleButton('select', 140)) return;
+    onNotify('⚔️ 已发送 Select 键（战斗中呼出 RHH 战斗调试台；属性页可开精灵贴图调试器）');
   };
 
   const triggerRhhDebugWarp = () => {
     const emu = emuRef.current;
-    if (!emu) return;
-    emu.pressDown('r');
-    setTimeout(() => {
-      emu.pressDown('start');
-      setTimeout(() => {
-        emu.pressUp('start');
-        emu.pressUp('r');
+    if (!emu || exitedRef.current || statusRef.current !== 'running' || closingRef.current) return;
+    pressedButtonsRef.current.add('r');
+    try {
+      emu.pressDown('r');
+    } catch {
+      pressedButtonsRef.current.delete('r');
+      return;
+    }
+    scheduleTimer(() => {
+      if (emuRef.current !== emu || exitedRef.current || statusRef.current !== 'running') {
+        pressedButtonsRef.current.delete('r');
+        return;
+      }
+      pressedButtonsRef.current.add('start');
+      try {
+        emu.pressDown('start');
+      } catch {
+        pressedButtonsRef.current.delete('start');
+      }
+      scheduleTimer(() => {
+        pressedButtonsRef.current.delete('start');
+        pressedButtonsRef.current.delete('r');
+        if (emuRef.current === emu && !exitedRef.current) {
+          try {
+            emu.pressUp('start');
+            emu.pressUp('r');
+          } catch {
+            // ignore
+          }
+        }
       }, 120);
     }, 60);
-    onNotify('已呼出 RHH 调试菜单！选择 Utility -> Warp to Map 即可瞬移至任意地图测试修改效果');
+
+    if (activeMapGroup !== undefined && activeMapNum !== undefined) {
+      onNotify(
+        `已呼出 RHH 调试菜单！Utility → Warp to Map 输入 组 ${activeMapGroup} · 号 ${activeMapNum}（${activeMapLabel}）`
+      );
+    } else {
+      onNotify('已呼出 RHH 调试菜单！选择 Utility -> Warp to Map 即可瞬移至任意地图测试修改效果');
+    }
   };
 
-  // Safeguard 4: Persistent instant save-state slots (#1 / #2 / #3)
+  const triggerSoftReset = () => {
+    const emu = emuRef.current;
+    if (!emu || exitedRef.current || statusRef.current !== 'running' || closingRef.current) return;
+    const wasAutoA = autoA;
+    if (wasAutoA) {
+      setAutoA(false);
+    }
+    const combo = ['a', 'b', 'start', 'select'] as const;
+    const executeCombo = () => {
+      if (emuRef.current !== emu || exitedRef.current || statusRef.current !== 'running' || closingRef.current) {
+        return;
+      }
+      for (const btn of combo) {
+        pressedButtonsRef.current.add(btn);
+        try {
+          emu.pressDown(btn);
+        } catch {
+          pressedButtonsRef.current.delete(btn);
+        }
+      }
+      scheduleTimer(() => {
+        for (const btn of combo) {
+          pressedButtonsRef.current.delete(btn);
+          if (emuRef.current === emu && !exitedRef.current) {
+            try {
+              emu.pressUp(btn);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }, SOFT_RESET_HOLD_MS);
+    };
+    if (wasAutoA) {
+      // Wait briefly so the autoA effect cleanup pressUp('a') finishes before holding the 4-button combo
+      scheduleTimer(executeCombo, 40);
+    } else {
+      executeCombo();
+    }
+    onNotify('🔄 已触发 GBA 软重启（A+B+Start+Select）');
+  };
+
+  const handleToggleMute = () => {
+    const emu = emuRef.current;
+    if (!emu || exitedRef.current || statusRef.current !== 'running' || closingRef.current) return;
+    emu.sendCommand('MUTE');
+    setMuted((prev) => !prev);
+  };
+
+  const handleCapturePngScreenshot = async () => {
+    const emu = emuRef.current;
+    if (
+      !emu ||
+      exitedRef.current ||
+      statusRef.current !== 'running' ||
+      screenshotBusyRef.current ||
+      closingRef.current
+    ) {
+      return;
+    }
+    screenshotBusyRef.current = true;
+    setShotBusy(true);
+    try {
+      let pngBlob = await captureScreenshotBlobWithTimeout(emu, PNG_SCREENSHOT_TIMEOUT_MS);
+      if (!pngBlob) {
+        pngBlob = await captureCanvasPngBlob(canvasRef.current);
+      }
+      if (!pngBlob) {
+        onNotify('⚠️ 截屏失败或超时，请稍后重试');
+        return;
+      }
+      const fileName = `rhh-emerald-${formatFileTimestamp(Date.now())}.png`;
+      const url = URL.createObjectURL(pngBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      onNotify(`📷 已下载实机截屏 ${fileName}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotify(`❌ 截屏失败：${msg}`);
+    } finally {
+      screenshotBusyRef.current = false;
+      if (mountedRef.current) {
+        setShotBusy(false);
+      }
+    }
+  };
+
+  // Safeguard 4: Persistent instant save-state slots (#1 ~ #6 with thumbnail & note)
   const handleSaveStateSlot = async (slot: number) => {
     const emu = emuRef.current;
     if (!emu || statusRef.current !== 'running' || stateBusyRef.current || closingRef.current) return;
@@ -518,14 +1118,43 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
     try {
       const { state } = await emu.saveState();
       const bytes = new Uint8Array(await state.arrayBuffer());
-      await saveEmulatorStateSlotToDb(slot, bytes, activeMapLabel);
+
+      // Best-effort thumbnail capture — never blocks or fails state persistence
+      let thumbnailDataUrl: string | undefined;
+      const acquiredShotLock = !screenshotBusyRef.current;
+      if (acquiredShotLock) {
+        screenshotBusyRef.current = true;
+      }
+      try {
+        thumbnailDataUrl = await captureThumbnailDataUrl(
+          emu,
+          canvasRef.current,
+          !acquiredShotLock
+        );
+      } catch {
+        thumbnailDataUrl = undefined;
+      } finally {
+        if (acquiredShotLock) {
+          screenshotBusyRef.current = false;
+        }
+      }
+
+      const existingNote = slotMetaRef.current[slot]?.note;
+      const savedAt = Date.now();
+      await saveEmulatorStateSlotToDb(slot, bytes, activeMapLabel, thumbnailDataUrl, existingNote);
       const blob = new Blob([new Uint8Array(bytes)], { type: 'application/octet-stream' });
       saveSlotsRef.current[slot] = blob;
+      const nextEntry: SlotMeta = {
+        updatedAt: savedAt,
+        mapLabel: activeMapLabel,
+        thumbnailDataUrl,
+        note: existingNote,
+        sizeBytes: bytes.byteLength,
+      };
+      slotMetaRef.current = { ...slotMetaRef.current, [slot]: nextEntry };
       if (mountedRef.current) {
-        setSlotMeta((prev) => ({
-          ...prev,
-          [slot]: { updatedAt: Date.now(), mapLabel: activeMapLabel },
-        }));
+        setSlotMeta((prev) => ({ ...prev, [slot]: nextEntry }));
+        setConfirmDeleteSlot((prev) => (prev === slot ? null : prev));
       }
       onNotify(`✅ 已永久保存即时状态 #${slot}（关闭页面也不会丢失）`);
       void flushSramToDb(true);
@@ -552,11 +1181,10 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
         if (rec && rec.bytes.byteLength > 0) {
           blob = new Blob([new Uint8Array(rec.bytes)], { type: 'application/octet-stream' });
           saveSlotsRef.current[slot] = blob;
+          const entry = toSlotMeta(rec);
+          slotMetaRef.current = { ...slotMetaRef.current, [slot]: entry };
           if (mountedRef.current) {
-            setSlotMeta((prev) => ({
-              ...prev,
-              [slot]: { updatedAt: rec.updatedAt, mapLabel: rec.mapLabel },
-            }));
+            setSlotMeta((prev) => ({ ...prev, [slot]: entry }));
           }
         }
       }
@@ -565,12 +1193,102 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
         return;
       }
       await emu.loadState(blob);
-      onNotify(`✅ 已读取即时状态 #${slot}`);
+      const label = slotMetaRef.current[slot]?.note;
+      onNotify(label ? `✅ 已读取即时状态 #${slot}（${label}）` : `✅ 已读取即时状态 #${slot}`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       onNotify(
         `⚠️ 读取即时状态 #${slot} 失败（${msg}）。若刚改过 ROM，建议改用游戏内「继续游戏」电池存档！`
       );
+    } finally {
+      stateBusyRef.current = false;
+      if (mountedRef.current) {
+        setStateBusy(false);
+      }
+    }
+  };
+
+  const handleStartEditNote = (slot: number) => {
+    if (stateBusyRef.current || closingRef.current) return;
+    const meta = slotMetaRef.current[slot];
+    if (!meta) return;
+    setConfirmDeleteSlot(null);
+    setEditingNoteSlot(slot);
+    setEditingNoteDraft(meta.note ?? '');
+  };
+
+  const handleCancelEditNote = () => {
+    setEditingNoteSlot(null);
+    setEditingNoteDraft('');
+  };
+
+  const handleSaveSlotNote = async (slot: number) => {
+    if (stateBusyRef.current || closingRef.current) return;
+    stateBusyRef.current = true;
+    setStateBusy(true);
+    try {
+      const cleanNote = editingNoteDraft.trim().slice(0, MAX_NOTE_LENGTH);
+      const updated = await updateEmulatorStateSlotNoteInDb(slot, cleanNote);
+      if (!updated) {
+        onNotify(`⚠️ 槽位 #${slot} 不存在或已被删除`);
+      } else {
+        const prevEntry = slotMetaRef.current[slot];
+        if (prevEntry) {
+          const nextEntry: SlotMeta = {
+            ...prevEntry,
+            note: cleanNote || undefined,
+          };
+          slotMetaRef.current = { ...slotMetaRef.current, [slot]: nextEntry };
+          if (mountedRef.current) {
+            setSlotMeta((prev) => (prev[slot] ? { ...prev, [slot]: nextEntry } : prev));
+          }
+        }
+        onNotify(cleanNote ? `✅ 已保存槽位 #${slot} 备注：${cleanNote}` : `✅ 已清空槽位 #${slot} 备注`);
+      }
+      if (mountedRef.current) {
+        setEditingNoteSlot(null);
+        setEditingNoteDraft('');
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotify(`❌ 保存槽位 #${slot} 备注失败：${msg}`);
+    } finally {
+      stateBusyRef.current = false;
+      if (mountedRef.current) {
+        setStateBusy(false);
+      }
+    }
+  };
+
+  const handleDeleteStateSlot = async (slot: number) => {
+    if (stateBusyRef.current || closingRef.current) return;
+    if (!slotMetaRef.current[slot]) return;
+    if (confirmDeleteSlot !== slot) {
+      setConfirmDeleteSlot(slot);
+      onNotify(`⚠️ 再次点击「确认?」将永久删除槽位 #${slot}`);
+      return;
+    }
+    stateBusyRef.current = true;
+    setStateBusy(true);
+    clearConfirmDeleteTimer();
+    try {
+      await deleteEmulatorStateSlotFromDb(slot);
+      delete saveSlotsRef.current[slot];
+      const nextMetaMap = { ...slotMetaRef.current };
+      delete nextMetaMap[slot];
+      slotMetaRef.current = nextMetaMap;
+      if (mountedRef.current) {
+        setSlotMeta(nextMetaMap);
+        setConfirmDeleteSlot(null);
+        if (editingNoteSlot === slot) {
+          setEditingNoteSlot(null);
+          setEditingNoteDraft('');
+        }
+      }
+      onNotify(`🗑️ 已删除即时存档槽位 #${slot}`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotify(`❌ 删除即时存档槽位 #${slot} 失败：${msg}`);
     } finally {
       stateBusyRef.current = false;
       if (mountedRef.current) {
@@ -720,11 +1438,18 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
     }
   };
 
+  const hasMapCoords = activeMapGroup !== undefined && activeMapNum !== undefined;
+  const usedSlotCount = SAVE_SLOTS.reduce((acc, slot) => acc + (slotMeta[slot] ? 1 : 0), 0);
+  const enabledDebugCount = DEBUG_FLAG_ITEMS.reduce(
+    (acc, item) => acc + (debugFlags?.[item.key] ? 1 : 0),
+    0
+  );
+
   return (
     <div className="modal-overlay" onClick={() => void handleClose()}>
       <div
         className="modal-window"
-        style={{ width: 'min(520px, 100%)' }}
+        style={{ width: 'min(540px, 100%)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="panel-head" style={{ height: 42, padding: '0 12px' }}>
@@ -792,17 +1517,68 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
             )}
           </div>
 
-          {/* Quick Helpers */}
+          {/* Test Cheat Bar & Debug Quick Tools */}
           <div
             style={{
               display: 'flex',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: 6,
+              flexDirection: 'column',
+              gap: 7,
+              padding: '8px 10px',
+              background: 'var(--bg-elevated)',
+              borderRadius: 8,
+              border: '1px solid var(--border-default)',
               minWidth: 0,
             }}
           >
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+            {hasMapCoords && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 6,
+                  padding: '6px 8px',
+                  borderRadius: 6,
+                  background: 'hsla(199, 86%, 58%, 0.1)',
+                  border: '1px solid hsla(199, 86%, 58%, 0.28)',
+                  color: 'var(--text-primary)',
+                  fontSize: 11.5,
+                  lineHeight: 1.4,
+                  wordBreak: 'break-word',
+                }}
+              >
+                <MapPin
+                  size={13}
+                  color="var(--accent-sky)"
+                  style={{ flexShrink: 0, marginTop: 2 }}
+                />
+                <div style={{ minWidth: 0 }}>
+                  <span>
+                    当前编辑图：
+                    <span
+                      className="mono"
+                      style={{ color: 'var(--accent-sky)', fontWeight: 700 }}
+                    >
+                      组 {activeMapGroup} · 号 {activeMapNum}
+                    </span>
+                    （{activeMapLabel}） — 按「R+Start 瞬移调试台」→ Warp to Map 输入即可空降！
+                  </span>
+                  <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                    路径提示：Utility → Warp to Map → 依次输入 Group {activeMapGroup} / Num{' '}
+                    {activeMapNum}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 5,
+                minWidth: 0,
+              }}
+            >
               <button
                 className="btn btn-sm"
                 disabled={(status !== 'running' && status !== 'paused') || isClosing}
@@ -810,6 +1586,8 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
                   const emu = emuRef.current;
                   if (!emu) return;
                   if (status === 'running') {
+                    setAutoA(false);
+                    releaseAllVirtualButtons();
                     triggerCmdSavefilesSync(emu);
                     emu.pause();
                     updateStatus('paused');
@@ -819,39 +1597,252 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
                     updateStatus('running');
                   }
                 }}
+                title={status === 'paused' ? '继续运行模拟器' : '暂停模拟器并同步电池存档'}
               >
                 {status === 'paused' ? <Play size={12} /> : <Pause size={12} />}
                 {status === 'paused' ? '继续' : '暂停'}
               </button>
+
               <button
                 className={`btn btn-sm ${fastForward ? 'active' : ''}`}
                 disabled={status !== 'running' || isClosing}
                 onClick={() => {
                   emuRef.current?.sendCommand('FAST_FORWARD');
-                  setFastForward(!fastForward);
+                  setFastForward((prev) => !prev);
                 }}
+                title="切换 mGBA 快进加速"
               >
-                <FastForward size={12} /> 加速
+                <FastForward size={12} /> ⚡ 加速
               </button>
-            </div>
 
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+              <button
+                className={`btn btn-sm ${autoA ? 'active' : ''}`}
+                disabled={status !== 'running' || isClosing}
+                onClick={() => setAutoA((prev) => !prev)}
+                title="每 140ms 自动连发 A 键，适合跳过长剧情与开场对话（暂停/关闭自动停止）"
+              >
+                <Repeat size={12} /> 连发 A{autoA ? '·开' : ''}
+              </button>
+
+              <button
+                className="btn btn-sm"
+                disabled={status !== 'running' || isClosing}
+                style={
+                  muted
+                    ? {
+                        background: 'var(--accent-amber-soft)',
+                        borderColor: 'hsla(38, 92%, 56%, 0.4)',
+                        color: 'var(--accent-amber)',
+                      }
+                    : undefined
+                }
+                onClick={handleToggleMute}
+                title={muted ? '当前已静音，点击恢复声音' : '当前有声，点击切换静音'}
+              >
+                {muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                {muted ? '静音' : '有声'}
+              </button>
+
+              <button
+                className="btn btn-sm"
+                disabled={status !== 'running' || shotBusy || isClosing}
+                onClick={() => void handleCapturePngScreenshot()}
+                title="截取当前 240×160 GBA 实机画面并下载 PNG 文件"
+              >
+                <Camera size={12} /> {shotBusy ? '截屏中...' : '截屏 PNG'}
+              </button>
+
+              <button
+                className="btn btn-sm"
+                disabled={status !== 'running' || isClosing}
+                onClick={triggerSoftReset}
+                title="模拟 GBA 同时按住 A+B+Start+Select 220ms 软重启（不丢存档与内存）"
+              >
+                <RotateCcw size={12} /> 软重启
+              </button>
+
               <button
                 className="btn btn-sm btn-primary"
                 disabled={status !== 'running' || isClosing}
-                onClick={() => void triggerQuickstart()}
+                onClick={triggerQuickstart}
                 title="在标题画面按 Select 立即跳过开场进入大地图"
               >
                 <Zap size={12} /> 标题快进开档
               </button>
+
               <button
                 className="btn btn-sm btn-amber"
                 disabled={status !== 'running' || isClosing}
                 onClick={triggerRhhDebugWarp}
+                title="发送 R+Start 呼出 RHH 大地图调试台（瞬移/刷精灵/穿墙）"
               >
                 R+Start 瞬移调试台
               </button>
+
+              <button
+                className="btn btn-sm"
+                disabled={status !== 'running' || isClosing}
+                style={{
+                  borderColor: 'hsla(199, 86%, 58%, 0.35)',
+                  color: 'var(--accent-sky)',
+                }}
+                onClick={triggerBattleDebug}
+                title="在战斗中一键发送 Select 打开 RHH 战斗调试菜单"
+              >
+                <Swords size={12} /> Select 战斗调试
+              </button>
             </div>
+
+            {onToggleDebugFlag && (
+              <div
+                style={{
+                  borderTop: '1px solid var(--border-subtle)',
+                  paddingTop: 6,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setDebugPanelExpanded((prev) => !prev)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    width: '100%',
+                    padding: '2px 2px',
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'var(--text-secondary)',
+                    cursor: 'pointer',
+                    fontSize: 11.5,
+                    fontFamily: 'var(--font-sans)',
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontWeight: 600 }}>
+                    <Wrench size={12} color="var(--accent-amber)" />
+                    RHH 调试菜单编译开关
+                    <span
+                      className="badge"
+                      style={
+                        enabledDebugCount > 0
+                          ? {
+                              color: 'var(--accent-amber)',
+                              borderColor: 'hsla(38, 92%, 56%, 0.38)',
+                            }
+                          : undefined
+                      }
+                    >
+                      已开 {enabledDebugCount}/{DEBUG_FLAG_ITEMS.length}
+                    </span>
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2, fontSize: 11 }}>
+                    {debugPanelExpanded ? '收起' : '展开'}
+                    {debugPanelExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                  </span>
+                </button>
+
+                {debugPanelExpanded && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 5,
+                      padding: '6px 8px',
+                      borderRadius: 6,
+                      background: 'var(--bg-surface)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        flexWrap: 'wrap',
+                        fontSize: 10.5,
+                        color: 'var(--text-muted)',
+                      }}
+                    >
+                      <span>下次点击「源码合体」推送云编译时生效；正式发布改版前可一键关闭！</span>
+                      {enabledDebugCount > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          style={{ height: 22, padding: '0 6px', fontSize: 10.5 }}
+                          onClick={() => {
+                            for (const item of DEBUG_FLAG_ITEMS) {
+                              if (debugFlags?.[item.key]) {
+                                onToggleDebugFlag(item.key, false);
+                              }
+                            }
+                            onNotify('🛠️ 已关闭全部 3 项 RHH 调试菜单编译开关（下次源码合体生效）');
+                          }}
+                        >
+                          一键全关
+                        </button>
+                      )}
+                    </div>
+
+                    {DEBUG_FLAG_ITEMS.map((item) => {
+                      const checked = Boolean(debugFlags?.[item.key]);
+                      return (
+                        <label
+                          key={item.key}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: 8,
+                            padding: '5px 6px',
+                            borderRadius: 5,
+                            background: checked ? 'var(--bg-active)' : 'var(--bg-input)',
+                            border: `1px solid ${checked ? 'hsla(156, 68%, 41%, 0.45)' : 'var(--border-subtle)'}`,
+                            cursor: 'pointer',
+                            fontSize: 11.5,
+                            lineHeight: 1.35,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => onToggleDebugFlag(item.key, e.target.checked)}
+                            style={{
+                              marginTop: 2,
+                              accentColor: 'var(--accent-jade-bright)',
+                              cursor: 'pointer',
+                              flexShrink: 0,
+                            }}
+                          />
+                          <span style={{ minWidth: 0 }}>
+                            <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
+                              {item.title}
+                            </span>{' '}
+                            <span
+                              className="mono"
+                              style={{ fontSize: 10, color: 'var(--text-muted)' }}
+                            >
+                              {item.key}
+                            </span>
+                            <span
+                              style={{
+                                display: 'block',
+                                fontSize: 10.5,
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              {item.desc}
+                            </span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Tactile Mobile & Mouse GBA Gamepad (2-row layout fits 320px+ portrait phones) */}
@@ -943,67 +1934,455 @@ export const EmulatorModal: React.FC<EmulatorModalProps> = ({
             </div>
           </div>
 
-          {/* Save State Bar (#1 / #2 / #3 persisted in IndexedDB) */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 6,
-              flexWrap: 'wrap',
-              minWidth: 0,
-            }}
-          >
-            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center', minWidth: 0 }}>
-              {SAVE_SLOTS.map((slot) => {
-                const meta = slotMeta[slot];
-                return (
-                  <span key={slot} style={{ display: 'inline-flex', gap: 3 }}>
-                    <button
-                      className="btn btn-sm"
-                      disabled={status !== 'running' || stateBusy || isClosing}
-                      onClick={() => void handleSaveStateSlot(slot)}
-                      title={`保存即时状态到永久槽位 #${slot}`}
-                    >
-                      <Save size={11} /> 存#{slot}
-                    </button>
-                    <button
-                      className="btn btn-sm"
-                      disabled={status !== 'running' || !meta || stateBusy || isClosing}
-                      style={
-                        meta
-                          ? { borderColor: 'var(--accent-jade)', color: 'var(--accent-jade-bright)' }
-                          : undefined
-                      }
-                      onClick={() => void handleLoadStateSlot(slot)}
-                      title={
-                        meta
-                          ? `读取槽位 #${slot}（保存于 ${formatClockTime(meta.updatedAt)}${meta.mapLabel ? ` · ${meta.mapLabel}` : ''}）`
-                          : `槽位 #${slot} 暂无存档`
-                      }
-                    >
-                      读#{slot}
-                    </button>
-                  </span>
-                );
-              })}
-            </div>
-
-            <button
-              className="btn btn-sm"
-              onClick={() => {
-                const copy = new Uint8Array(patchedRomBytes.byteLength);
-                copy.set(patchedRomBytes);
-                const url = URL.createObjectURL(new Blob([copy], { type: 'application/octet-stream' }));
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = 'pokeemerald-rhh-custom.gba';
-                a.click();
-                setTimeout(() => URL.revokeObjectURL(url), 1500);
+          {/* 6-Slot Persistent Save State Gallery (IndexedDB, compatible with legacy #1~#3) */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+                flexWrap: 'wrap',
+                padding: '6px 9px',
+                background: 'var(--bg-elevated)',
+                borderRadius: 7,
+                border: '1px solid var(--border-default)',
+                minWidth: 0,
               }}
             >
-              <Download size={12} /> 下载当前测试 .gba
-            </button>
+              <button
+                type="button"
+                onClick={() => setGalleryExpanded((prev) => !prev)}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: 0,
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'var(--text-primary)',
+                  fontFamily: 'var(--font-sans)',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  minWidth: 0,
+                }}
+                title={galleryExpanded ? '收起 6 槽即时存档画廊' : '展开 6 槽即时存档画廊'}
+              >
+                <Save size={13} color="var(--accent-jade-bright)" style={{ flexShrink: 0 }} />
+                <span>永久即时存档</span>
+                <span
+                  className="badge"
+                  style={
+                    usedSlotCount > 0
+                      ? {
+                          color: 'var(--accent-jade-bright)',
+                          borderColor: 'hsla(156, 68%, 41%, 0.4)',
+                        }
+                      : undefined
+                  }
+                >
+                  {usedSlotCount}/{SAVE_SLOTS.length}
+                </span>
+                <span
+                  aria-hidden="true"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                >
+                  {SAVE_SLOTS.map((slot) => (
+                    <span
+                      key={slot}
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: '50%',
+                        background: slotMeta[slot]
+                          ? 'var(--accent-jade-bright)'
+                          : 'var(--border-strong)',
+                      }}
+                    />
+                  ))}
+                </span>
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 2,
+                    fontSize: 11,
+                    fontWeight: 500,
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {galleryExpanded ? '收起' : '展开画廊'}
+                  {galleryExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                </span>
+              </button>
+
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  const copy = new Uint8Array(patchedRomBytes.byteLength);
+                  copy.set(patchedRomBytes);
+                  const url = URL.createObjectURL(new Blob([copy], { type: 'application/octet-stream' }));
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = 'pokeemerald-rhh-custom.gba';
+                  a.click();
+                  setTimeout(() => URL.revokeObjectURL(url), 1500);
+                }}
+              >
+                <Download size={12} /> 下载当前测试 .gba
+              </button>
+            </div>
+
+            {galleryExpanded && (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fill, minmax(145px, 1fr))',
+                  gap: 8,
+                  minWidth: 0,
+                }}
+              >
+                {SAVE_SLOTS.map((slot) => {
+                  const meta = slotMeta[slot];
+                  const isEditingNote = editingNoteSlot === slot;
+                  const isConfirmDelete = confirmDeleteSlot === slot;
+                  const sizeKb = meta?.sizeBytes ? Math.round(meta.sizeBytes / 1024) : null;
+                  const slotTooltip = meta
+                    ? `槽位 #${slot} · ${formatClockTime(meta.updatedAt)}${meta.mapLabel ? ` · ${meta.mapLabel}` : ''}${sizeKb !== null ? ` · ${sizeKb} KB` : ''}${meta.note ? ` · 备注：${meta.note}` : ''}`
+                    : `槽位 #${slot} · 空槽位`;
+
+                  return (
+                    <div
+                      key={slot}
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        background: 'var(--bg-elevated)',
+                        borderRadius: 7,
+                        border: `1px solid ${meta ? 'hsla(156, 68%, 41%, 0.36)' : 'var(--border-default)'}`,
+                        overflow: 'hidden',
+                        minWidth: 0,
+                      }}
+                    >
+                      {/* Pixel-art 3:2 GBA thumbnail */}
+                      <div
+                        title={slotTooltip}
+                        style={{
+                          position: 'relative',
+                          width: '100%',
+                          aspectRatio: '3 / 2',
+                          background: meta ? '#050807' : 'var(--bg-input)',
+                          borderBottom: '1px solid var(--border-subtle)',
+                          overflow: 'hidden',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        {meta?.thumbnailDataUrl ? (
+                          <img
+                            src={meta.thumbnailDataUrl}
+                            alt={`即时存档槽位 #${slot} 画面缩略图`}
+                            style={{
+                              width: '100%',
+                              height: '100%',
+                              objectFit: 'cover',
+                              display: 'block',
+                              imageRendering: 'pixelated',
+                            }}
+                          />
+                        ) : meta ? (
+                          <div
+                            style={{
+                              padding: '0 8px',
+                              textAlign: 'center',
+                              fontSize: 10,
+                              lineHeight: 1.35,
+                              color: 'var(--text-muted)',
+                            }}
+                          >
+                            旧存档 · 再次保存即生成缩略图
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              fontSize: 10.5,
+                              color: 'var(--text-muted)',
+                              opacity: 0.72,
+                            }}
+                          >
+                            空槽位
+                          </div>
+                        )}
+
+                        <span
+                          className="mono"
+                          style={{
+                            position: 'absolute',
+                            top: 4,
+                            left: 4,
+                            padding: '1px 5px',
+                            borderRadius: 4,
+                            fontSize: 10,
+                            fontWeight: 700,
+                            background: 'rgba(6, 10, 9, 0.82)',
+                            border: `1px solid ${meta ? 'hsla(156, 74%, 52%, 0.48)' : 'var(--border-default)'}`,
+                            color: meta ? 'var(--accent-jade-bright)' : 'var(--text-muted)',
+                            lineHeight: 1.35,
+                          }}
+                        >
+                          #{slot}
+                        </span>
+
+                        {meta && (
+                          <span
+                            className="mono"
+                            style={{
+                              position: 'absolute',
+                              top: 4,
+                              right: 4,
+                              padding: '1px 4px',
+                              borderRadius: 4,
+                              fontSize: 9.5,
+                              background: 'rgba(6, 10, 9, 0.82)',
+                              border: '1px solid var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            {formatClockTime(meta.updatedAt)}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Map label, inline editable note, and compact actions */}
+                      <div
+                        style={{
+                          padding: 6,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                          flex: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        <div
+                          title={meta ? (meta.mapLabel ?? '未记录地图') : '点击下方「存」写入当前画面与状态'}
+                          style={{
+                            fontSize: 10.5,
+                            color: meta ? 'var(--text-secondary)' : 'var(--text-muted)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            lineHeight: 1.3,
+                          }}
+                        >
+                          {meta ? (meta.mapLabel || '未记录地图') : '暂无存档 · 点「存」记录'}
+                        </div>
+
+                        {isEditingNote ? (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 3,
+                              minWidth: 0,
+                            }}
+                          >
+                            <input
+                              type="text"
+                              className="input"
+                              value={editingNoteDraft}
+                              maxLength={MAX_NOTE_LENGTH}
+                              placeholder="如：打烈空坐前"
+                              autoFocus
+                              disabled={stateBusy || isClosing}
+                              onChange={(e) => setEditingNoteDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleSaveSlotNote(slot);
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  handleCancelEditNote();
+                                }
+                              }}
+                              onKeyUp={(e) => e.stopPropagation()}
+                              style={{
+                                height: 22,
+                                padding: '0 5px',
+                                fontSize: 10.5,
+                                flex: 1,
+                                minWidth: 0,
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={stateBusy || isClosing}
+                              onClick={() => void handleSaveSlotNote(slot)}
+                              title="保存备注 (Enter)"
+                              style={{ width: 22, height: 22, padding: 0, flexShrink: 0 }}
+                            >
+                              <Check size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={stateBusy || isClosing}
+                              onClick={handleCancelEditNote}
+                              title="取消 (Esc)"
+                              style={{ width: 22, height: 22, padding: 0, flexShrink: 0 }}
+                            >
+                              <X size={11} />
+                            </button>
+                          </div>
+                        ) : meta ? (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 3,
+                              minHeight: 22,
+                              minWidth: 0,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              disabled={stateBusy || isClosing}
+                              onClick={() => handleStartEditNote(slot)}
+                              title={meta.note ? `备注：${meta.note}（点击编辑）` : '点击添加备注'}
+                              style={{
+                                flex: 1,
+                                minWidth: 0,
+                                padding: 0,
+                                background: 'transparent',
+                                border: 'none',
+                                textAlign: 'left',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                fontSize: 11,
+                                fontFamily: 'var(--font-sans)',
+                                fontWeight: meta.note ? 600 : 400,
+                                color: meta.note ? 'var(--text-primary)' : 'var(--text-muted)',
+                                cursor: stateBusy || isClosing ? 'not-allowed' : 'pointer',
+                              }}
+                            >
+                              {meta.note || '添加备注...'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={stateBusy || isClosing}
+                              onClick={() => handleStartEditNote(slot)}
+                              title={`编辑槽位 #${slot} 备注`}
+                              style={{
+                                width: 20,
+                                height: 20,
+                                padding: 0,
+                                borderColor: 'transparent',
+                                background: 'transparent',
+                                color: 'var(--text-secondary)',
+                                flexShrink: 0,
+                              }}
+                            >
+                              <Pencil size={10} />
+                            </button>
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              fontSize: 10,
+                              color: 'var(--text-muted)',
+                              opacity: 0.65,
+                              minHeight: 22,
+                              display: 'flex',
+                              alignItems: 'center',
+                            }}
+                          >
+                            支持画面缩略图与备注
+                          </div>
+                        )}
+
+                        <div
+                          style={{
+                            display: 'grid',
+                            gridTemplateColumns: '1fr 1fr auto',
+                            gap: 4,
+                            marginTop: 'auto',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={status !== 'running' || stateBusy || isClosing}
+                            onClick={() => void handleSaveStateSlot(slot)}
+                            title={
+                              meta
+                                ? `覆盖保存即时状态到永久槽位 #${slot}（保留备注）`
+                                : `保存即时状态到永久槽位 #${slot}`
+                            }
+                            style={{ height: 24, padding: '0 4px', fontSize: 11 }}
+                          >
+                            存
+                          </button>
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={status !== 'running' || !meta || stateBusy || isClosing}
+                            onClick={() => void handleLoadStateSlot(slot)}
+                            title={
+                              meta
+                                ? `读取槽位 #${slot}（${formatClockTime(meta.updatedAt)}）`
+                                : `槽位 #${slot} 暂无存档`
+                            }
+                            style={
+                              meta
+                                ? {
+                                    height: 24,
+                                    padding: '0 4px',
+                                    fontSize: 11,
+                                    background: 'var(--bg-active)',
+                                    borderColor: 'var(--accent-jade)',
+                                    color: 'var(--accent-jade-bright)',
+                                    fontWeight: 600,
+                                  }
+                                : { height: 24, padding: '0 4px', fontSize: 11 }
+                            }
+                          >
+                            读
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn ${isConfirmDelete ? 'btn-danger' : ''}`}
+                            disabled={!meta || stateBusy || isClosing}
+                            onClick={() => void handleDeleteStateSlot(slot)}
+                            title={
+                              isConfirmDelete
+                                ? `再次点击确认永久删除槽位 #${slot}`
+                                : `删除槽位 #${slot} 存档`
+                            }
+                            style={{ height: 24, padding: '0 5px', fontSize: 10.5, gap: 2 }}
+                          >
+                            {isConfirmDelete ? (
+                              '确认?'
+                            ) : (
+                              <>
+                                <Trash2 size={10} /> 删
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Battery Save (SRAM) Status & Actions Bar */}

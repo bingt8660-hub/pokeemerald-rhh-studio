@@ -62,6 +62,10 @@ export interface StudioConfigFlags {
   OW_RUNNING_INDOORS: boolean;
   OW_TIME_OF_DAY_ENCOUNTERS: boolean;
   FNPC_ENABLE_NPC_FOLLOWERS: boolean;
+  // v8.0: RHH native debug menu compile switches (include/config/debug.h)
+  DEBUG_OVERWORLD_MENU?: boolean;
+  DEBUG_BATTLE_MENU?: boolean;
+  DEBUG_POKEMON_SPRITE_VISUALIZER?: boolean;
 }
 
 export interface StudioItemConfigFlags {
@@ -121,6 +125,7 @@ export interface RhhManifest {
     movements: RhhEnumItem[];
     weather: RhhEnumItem[];
     mapTypes: RhhEnumItem[];
+    songs?: RhhEnumItem[];
     items?: RhhItemOption[];
   };
 }
@@ -243,6 +248,40 @@ export interface MapConnectionData {
   mapNum: number;
 }
 
+export interface StudioNewMapMeta {
+  layoutId: string;
+  groupName: string;
+  primaryTilesetName: string;
+  regionMapSection: string;
+  battleScene: string;
+  requiresFlash: boolean;
+  sourceMapName?: string;
+}
+
+export interface StudioNewMapPatchEntry {
+  name: string;
+  id: string;
+  layoutId: string;
+  groupName: string;
+  width: number;
+  height: number;
+  primaryTilesetName: string;
+  secondaryTilesetName: string;
+  blockdataBase64: string;
+  borderBase64: string;
+  musicName?: string;
+  weatherName?: string;
+  mapTypeName?: string;
+  regionMapSection?: string;
+  battleScene?: string;
+  requiresFlash?: boolean;
+  allowCycling?: boolean;
+  allowEscaping?: boolean;
+  allowRunning?: boolean;
+  showMapName?: boolean;
+  sourceMapName?: string;
+}
+
 export interface EditableMapState {
   key: string;
   group: number;
@@ -281,6 +320,9 @@ export interface EditableMapState {
   scriptsDirty: boolean;
   wildEncounters: MapWildEncounters | null;
   wildEncountersDirty: boolean;
+  // v8.0: Newly created / cloned pre-sync map metadata
+  isNewMap?: boolean;
+  newMapMeta?: StudioNewMapMeta;
 }
 
 export interface NpcSpriteBitmap {
@@ -332,6 +374,7 @@ export interface StudioDecompPatch {
     metatilesBase64: string;
     metatileAttributesBase64: string;
   }[];
+  newMaps?: StudioNewMapPatchEntry[];
   maps?: {
     name: string;
     id: string;
@@ -340,6 +383,7 @@ export interface StudioDecompPatch {
     secondaryTilesetName: string;
     blockdataBase64: string;
     borderBase64: string;
+    musicName?: string;
     weatherName?: string;
     mapTypeName?: string;
     allowCycling: boolean;

@@ -17,6 +17,7 @@ import {
   Layers,
   Map as MapIcon,
   MapPin,
+  Music,
   PackagePlus,
   PaintBucket,
   Palette,
@@ -40,6 +41,7 @@ import {
 } from 'lucide-react';
 import { AddNpcWizardModal } from './components/AddNpcWizardModal';
 import { ArtStudioModal } from './components/ArtStudioModal';
+import { CreateMapModal, type CreateMapRequest } from './components/CreateMapModal';
 import { DecompSyncModal } from './components/DecompSyncModal';
 import {
   DialoguePortraitWorkshopModal,
@@ -47,6 +49,7 @@ import {
 } from './components/DialoguePortraitWorkshopModal';
 import { EmulatorModal } from './components/EmulatorModal';
 import { GlobalBackupModal } from './components/GlobalBackupModal';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { ItemWorkshopModal } from './components/ItemWorkshopModal';
 import { ScriptEditorModal } from './components/ScriptEditorModal';
 import { SelectedNpcInspector } from './components/SelectedNpcInspector';
@@ -64,6 +67,12 @@ import {
   renderMetatileAtlas,
   unpackBlock,
 } from './rom/canvasRenderer';
+import {
+  getMergedMusicOptions,
+  getMusicCnLabel,
+  MUSIC_CATEGORY_LABELS,
+  type MusicCategory,
+} from './rom/musicCatalog';
 import {
   applySnapshotToMap,
   attachDecompMetadataToMap,
@@ -141,6 +150,7 @@ import type {
   StudioUiDefaultsCatalog,
   StudioUiThemePatch,
   TrainersCatalogData,
+  WarpEventData,
 } from './rom/types';
 
 type EditLayer = 'metatile' | 'collision' | 'events' | 'wild' | 'header';
@@ -166,6 +176,40 @@ function getBaseStarters(mf: RhhManifest | null): [string, string, string] {
   return [DEFAULT_STARTERS[0], DEFAULT_STARTERS[1], DEFAULT_STARTERS[2]];
 }
 
+function mergePendingNewMapsIntoManifest(
+  base: RhhManifest,
+  maps: Map<string, EditableMapState>
+): RhhManifest {
+  const pending: EditableMapState[] = [];
+  for (const m of maps.values()) {
+    if (m.isNewMap) pending.push(m);
+  }
+  if (pending.length === 0) return base;
+  const groups = base.groups.map((g) => {
+    const extras = pending.filter(
+      (p) => p.group === g.index && !g.maps.some((em) => em.num === p.num || em.name === p.name)
+    );
+    if (extras.length === 0) return g;
+    return {
+      ...g,
+      maps: [
+        ...g.maps,
+        ...extras
+          .sort((a, b) => a.num - b.num)
+          .map((p) => ({
+            group: p.group,
+            num: p.num,
+            id: p.id,
+            name: p.name,
+            label: p.label,
+            headerOffset: -1,
+          })),
+      ],
+    };
+  });
+  return { ...base, groups };
+}
+
 const DEFAULT_CONFIG_FLAGS: StudioConfigFlags = {
   OW_FOLLOWERS_ENABLED: false,
   OW_FOLLOWERS_BOBBING: true,
@@ -175,6 +219,9 @@ const DEFAULT_CONFIG_FLAGS: StudioConfigFlags = {
   OW_RUNNING_INDOORS: true,
   OW_TIME_OF_DAY_ENCOUNTERS: false,
   FNPC_ENABLE_NPC_FOLLOWERS: false,
+  DEBUG_OVERWORLD_MENU: true,
+  DEBUG_BATTLE_MENU: true,
+  DEBUG_POKEMON_SPRITE_VISUALIZER: true,
 };
 
 export function App() {
@@ -241,8 +288,24 @@ export function App() {
   const [zoom, setZoom] = useState<number>(2);
   const [showGrid, setShowGrid] = useState<boolean>(true);
   const [mapSearch, setMapSearch] = useState<string>('');
+  const [bgmSearch, setBgmSearch] = useState<string>('');
+  const [bgmCategory, setBgmCategory] = useState<MusicCategory | 'all'>('all');
   const [mobileMapDrawerOpen, setMobileMapDrawerOpen] = useState<boolean>(false);
   const [mobileSheetCollapsed, setMobileSheetCollapsed] = useState<boolean>(false);
+
+  const allMusicOptions = useMemo(() => getMergedMusicOptions(manifest), [manifest]);
+  const filteredMusicOptions = useMemo(() => {
+    const q = bgmSearch.trim().toLowerCase();
+    return allMusicOptions.filter((opt) => {
+      if (bgmCategory !== 'all' && opt.category !== bgmCategory) return false;
+      if (!q) return true;
+      return (
+        opt.cn.toLowerCase().includes(q) ||
+        opt.macro.toLowerCase().includes(q) ||
+        String(opt.id) === q
+      );
+    });
+  }, [allMusicOptions, bgmCategory, bgmSearch]);
 
   // Active Stamp & Collision Brush
   const [stamp, setStamp] = useState<MultiTileStamp>({
@@ -278,6 +341,11 @@ export function App() {
     targetNpc?: PortraitWorkshopTargetNpc | null;
   } | null>(null);
   const [showSpeciesMoveModal, setShowSpeciesMoveModal] = useState<boolean>(false);
+  const [showCreateMapModal, setShowCreateMapModal] = useState<boolean>(false);
+  const [globalSearchSnapshot, setGlobalSearchSnapshot] = useState<{
+    modifiedMaps: Map<string, EditableMapState>;
+    decompScripts: DecompScriptsBundle | null;
+  } | null>(null);
   const [worldToolsSnapshot, setWorldToolsSnapshot] = useState<{
     modifiedMaps: Map<string, EditableMapState>;
     decompScripts: DecompScriptsBundle | null;
@@ -499,7 +567,7 @@ export function App() {
                   attachDecompMetadata: attachDecompMetadataToMap,
                 });
                 eng = replayed.engine;
-                setManifest(eng.manifest);
+                setManifest(mergePendingNewMapsIntoManifest(eng.manifest, replayed.restoredMaps));
                 setConfigFlags(replayed.configFlags);
                 setItemConfigFlags(replayed.itemConfigFlags);
                 setCustomFiles(replayed.customFiles);
@@ -1074,9 +1142,121 @@ export function App() {
     notify(`已重做：${snap.description}`);
   }, [activeMap, notify, syncHistoryUi]);
 
-  // Keyboard shortcuts: Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z
+  const openGlobalSearchModal = useCallback(() => {
+    setGlobalSearchSnapshot({
+      modifiedMaps: new Map(modifiedMapsRef.current),
+      decompScripts: decompScriptsRef.current,
+    });
+  }, []);
+
+  const applyDialogueScriptUpdate = useCallback(
+    (
+      group: number,
+      num: number,
+      nextScriptsInc: string,
+      description: string
+    ): boolean => {
+      if (!engine) return false;
+      const key = `${group}:${num}`;
+      let target = modifiedMapsRef.current.get(key);
+      if (!target) {
+        try {
+          const raw = engine.readMap(group, num);
+          target = attachDecompMetadataToMap(raw, decompScriptsRef.current?.[raw.name]);
+        } catch {
+          return false;
+        }
+      }
+      const before = createMapSnapshot(target, description);
+      const updated: EditableMapState = {
+        ...target,
+        scriptsInc: nextScriptsInc,
+        scriptsDirty: true,
+      };
+      modifiedMapsRef.current.set(key, updated);
+      pushSnapshotToUndo(key, before);
+      if (activeMap && activeMap.key === key) {
+        setActiveMap(updated);
+      }
+      return true;
+    },
+    [activeMap, engine, pushSnapshotToUndo]
+  );
+
+  const handleUpdateMapDialogue = useCallback(
+    (args: {
+      group: number;
+      num: number;
+      mapName: string;
+      nextScriptsInc: string;
+      description: string;
+    }) => {
+      const ok = applyDialogueScriptUpdate(args.group, args.num, args.nextScriptsInc, args.description);
+      if (!ok) {
+        notify(`⚠️ 无法更新地图「${args.mapName}」的脚本，请检查底座 ROM 是否已载入。`);
+        return;
+      }
+      setGlobalSearchSnapshot((prev) =>
+        prev ? { ...prev, modifiedMaps: new Map(modifiedMapsRef.current) } : prev
+      );
+      notify(`✅ ${args.description}`);
+    },
+    [applyDialogueScriptUpdate, notify]
+  );
+
+  const handleBatchUpdateMapDialogues = useCallback(
+    (
+      updates: {
+        group: number;
+        num: number;
+        mapName: string;
+        nextScriptsInc: string;
+      }[],
+      description: string
+    ) => {
+      let appliedCount = 0;
+      for (const u of updates) {
+        if (applyDialogueScriptUpdate(u.group, u.num, u.nextScriptsInc, description)) {
+          appliedCount++;
+        }
+      }
+      setGlobalSearchSnapshot((prev) =>
+        prev ? { ...prev, modifiedMaps: new Map(modifiedMapsRef.current) } : prev
+      );
+      if (appliedCount > 0) {
+        notify(`⚡ ${description}（已更新 ${appliedCount} 张地图，可逐图 Ctrl+Z 撤销）`);
+      } else {
+        notify('⚠️ 未能写入任何地图对话，请重试。');
+      }
+    },
+    [applyDialogueScriptUpdate, notify]
+  );
+
+  // Keyboard shortcuts: Ctrl+K (Global Search), Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const lowerKey = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && lowerKey === 'k') {
+        if (
+          engine &&
+          activeMap &&
+          manifest &&
+          !emulatorRomBytes &&
+          !isDownloadingRom &&
+          sourceIdeLaunch === null
+        ) {
+          e.preventDefault();
+          setGlobalSearchSnapshot((prev) =>
+            prev
+              ? null
+              : {
+                  modifiedMaps: new Map(modifiedMapsRef.current),
+                  decompScripts: decompScriptsRef.current,
+                }
+          );
+        }
+        return;
+      }
       if (
         showImportModal ||
         showRomManagerModal ||
@@ -1087,6 +1267,8 @@ export function App() {
         showUiThemeWorkshopModal ||
         portraitWorkshopLaunch !== null ||
         showSpeciesMoveModal ||
+        showCreateMapModal ||
+        globalSearchSnapshot !== null ||
         worldToolsSnapshot !== null ||
         showGlobalBackupModal ||
         sourceIdeLaunch !== null ||
@@ -1100,11 +1282,11 @@ export function App() {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      if ((e.ctrlKey || e.metaKey) && lowerKey === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+      } else if ((e.ctrlKey || e.metaKey) && lowerKey === 'y') {
         e.preventDefault();
         handleRedo();
       }
@@ -1112,6 +1294,9 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    engine,
+    activeMap,
+    manifest,
     handleUndo,
     handleRedo,
     showImportModal,
@@ -1123,6 +1308,8 @@ export function App() {
     showUiThemeWorkshopModal,
     portraitWorkshopLaunch,
     showSpeciesMoveModal,
+    showCreateMapModal,
+    globalSearchSnapshot,
     worldToolsSnapshot,
     showGlobalBackupModal,
     sourceIdeLaunch,
@@ -1131,6 +1318,215 @@ export function App() {
     emulatorRomBytes,
     isDownloadingRom,
   ]);
+
+  // v8.0 #6B: Create Blank Map or Clone Existing Map (with optional 2-way paired warp)
+  const handleCreateMap = useCallback(
+    (req: CreateMapRequest) => {
+      if (!engine || !manifest || !activeMap) return;
+      const targetGroup = manifest.groups.find((g) => g.index === req.groupIndex);
+      if (!targetGroup) {
+        notify('⚠️ 未找到所选地图组，请重新选择！');
+        return;
+      }
+      const tplKey = `${req.templateGroup}:${req.templateNum}`;
+      let tplMap = modifiedMapsRef.current.get(tplKey);
+      if (!tplMap) {
+        try {
+          tplMap = engine.readMap(req.templateGroup, req.templateNum);
+        } catch {
+          tplMap = activeMap;
+        }
+      }
+      const maxExistingNum = targetGroup.maps.reduce((mx, m) => Math.max(mx, m.num), -1);
+      const nextNum = maxExistingNum + 1;
+      const newKey = `${req.groupIndex}:${nextNum}`;
+
+      const width = Math.max(10, Math.min(64, Math.round(req.width)));
+      const height = Math.max(10, Math.min(64, Math.round(req.height)));
+      const borderWidth = tplMap.borderWidth > 0 ? tplMap.borderWidth : 2;
+      const borderHeight = tplMap.borderHeight > 0 ? tplMap.borderHeight : 2;
+      const fillBlock = packBlock(req.fillMetatileId & 0x03ff, 0, 3);
+
+      const blockdata = new Uint16Array(width * height);
+      blockdata.fill(fillBlock);
+      if (req.mode === 'clone') {
+        const copyW = Math.min(width, tplMap.width);
+        const copyH = Math.min(height, tplMap.height);
+        for (let y = 0; y < copyH; y++) {
+          for (let x = 0; x < copyW; x++) {
+            blockdata[y * width + x] = tplMap.blockdata[y * tplMap.width + x];
+          }
+        }
+      }
+
+      const border = new Uint16Array(borderWidth * borderHeight);
+      if (tplMap.border.length === border.length) {
+        border.set(tplMap.border);
+      } else {
+        border.fill(req.fillMetatileId & 0x03ff);
+      }
+
+      const clonedObjects =
+        req.mode === 'clone' && req.copyEvents
+          ? tplMap.objectEvents
+              .filter((ev) => ev.x >= 0 && ev.x < width && ev.y >= 0 && ev.y < height)
+              .map((ev, i) => ({
+                ...ev,
+                localId: i + 1,
+                origIndex: -1,
+                localIdSymbol: undefined,
+                scriptPtr: 0,
+                scriptSymbol: undefined,
+                flagId: 0,
+                flagSymbol: undefined,
+              }))
+          : [];
+      const clonedBg =
+        req.mode === 'clone' && req.copyEvents
+          ? tplMap.bgEvents
+              .filter((bg) => bg.x >= 0 && bg.x < width && bg.y >= 0 && bg.y < height)
+              .map((bg) => ({
+                ...bg,
+                origIndex: -1,
+                payloadU32: 0,
+                scriptSymbol: undefined,
+              }))
+          : [];
+
+      const warps: WarpEventData[] = [];
+      let pairedWarpNote = '';
+      if (req.createPairedWarp) {
+        const srcWarpIdx = activeMap.warps.length;
+        const srcX = Math.max(0, Math.min(activeMap.width - 1, Math.round(req.activeMapWarpX)));
+        const srcY = Math.max(0, Math.min(activeMap.height - 1, Math.round(req.activeMapWarpY)));
+        const returnX = Math.floor(width / 2);
+        const returnY = Math.max(0, height - 2);
+        warps.push({
+          x: returnX,
+          y: returnY,
+          elevation: 0,
+          destWarpId: srcWarpIdx,
+          destMapNum: activeMap.num,
+          destMapGroup: activeMap.group,
+        });
+
+        const srcBefore = createMapSnapshot(activeMap, `添加前往新地图「${req.name}」的传送门`);
+        const updatedSrc: EditableMapState = {
+          ...activeMap,
+          warps: [
+            ...activeMap.warps.map((w) => ({ ...w })),
+            {
+              x: srcX,
+              y: srcY,
+              elevation: 0,
+              destWarpId: 0,
+              destMapNum: nextNum,
+              destMapGroup: req.groupIndex,
+            },
+          ],
+        };
+        engine.writeMapToRom(updatedSrc);
+        modifiedMapsRef.current.set(updatedSrc.key, updatedSrc);
+        pushSnapshotToUndo(updatedSrc.key, srcBefore);
+        pairedWarpNote = `，并已在「${activeMap.label}」(${srcX},${srcY}) 建立双向传送门`;
+      }
+
+      const displayLabel =
+        req.cnLabel.trim() && req.cnLabel.trim() !== req.name
+          ? `${req.cnLabel.trim()} · ${req.name}`
+          : req.name;
+
+      const newMap: EditableMapState = {
+        key: newKey,
+        group: req.groupIndex,
+        num: nextNum,
+        id: req.id,
+        name: req.name,
+        label: displayLabel,
+        headerOffset: -1,
+        layoutOffset: -1,
+        width,
+        height,
+        borderWidth,
+        borderHeight,
+        isFrlg: false,
+        music: req.musicId,
+        weather: req.weatherId,
+        mapType: req.mapTypeId,
+        regionMapSectionId: tplMap.regionMapSectionId,
+        floorNumber: 0,
+        nightMusic: req.musicId,
+        flagsByte: req.flagsByte & 0xff,
+        battleType: tplMap.battleType,
+        mapScriptsPtr: 0,
+        blockdata,
+        border,
+        primaryTileset: cloneDecodedTileset(tplMap.primaryTileset),
+        secondaryTileset: cloneDecodedTileset(tplMap.secondaryTileset),
+        secondaryTilesetDirty: false,
+        objectEvents: clonedObjects,
+        warps,
+        coordEvents: [],
+        bgEvents: clonedBg,
+        connections: [],
+        scriptsInc: `${req.name}_MapScripts::\n\t.byte 0\n`,
+        scriptsDirty: true,
+        wildEncounters: null,
+        wildEncountersDirty: false,
+        isNewMap: true,
+        newMapMeta: {
+          layoutId: req.layoutId,
+          groupName: req.groupName,
+          primaryTilesetName: tplMap.primaryTileset.name,
+          regionMapSection: req.regionMapSection || 'MAPSEC_LITTLEROOT_TOWN',
+          battleScene: req.battleScene || 'MAP_BATTLE_SCENE_NORMAL',
+          requiresFlash: Boolean(req.requiresFlash),
+          sourceMapName: req.mode === 'clone' ? req.templateMapName : undefined,
+        },
+      };
+
+      modifiedMapsRef.current.set(newKey, newMap);
+      dirtyMapKeysRef.current.add(newKey);
+      sessionTouchedMapKeysRef.current.add(newKey);
+      setManifest(mergePendingNewMapsIntoManifest(engine.manifest, modifiedMapsRef.current));
+      setActiveMap(newMap);
+      setResizeW(width);
+      setResizeH(height);
+      setSelectedEvent(null);
+      setLayer('metatile');
+      syncHistoryUi(newKey);
+      setShowCreateMapModal(false);
+      notify(
+        `✨ 已${req.mode === 'clone' ? '克隆' : '新建'}地图「${displayLabel}」(${width}×${height})${pairedWarpNote}！推送「源码合体」后即可实机进入！`
+      );
+    },
+    [activeMap, engine, manifest, notify, pushSnapshotToUndo, syncHistoryUi]
+  );
+
+  const handleDeleteDraftNewMap = useCallback(
+    (target: EditableMapState) => {
+      if (!engine || !target.isNewMap) return;
+      if (
+        !window.confirm(
+          `确定删除新建草稿地图「${target.label}」吗？\n（仅删除本次未云编译的新建草稿；若之前在其他地图放过指向它的传送门，请记得一并清理。）`
+        )
+      ) {
+        return;
+      }
+      modifiedMapsRef.current.delete(target.key);
+      dirtyMapKeysRef.current.delete(target.key);
+      sessionTouchedMapKeysRef.current.delete(target.key);
+      historyMapRef.current.delete(target.key);
+      const nextManifest = mergePendingNewMapsIntoManifest(engine.manifest, modifiedMapsRef.current);
+      setManifest(nextManifest);
+      const fallback = nextManifest.groups[0]?.maps.find((m) => m.num === 9) || nextManifest.groups[0]?.maps[0];
+      if (fallback) {
+        selectMap(fallback.group, fallback.num);
+      }
+      notify(`🗑️ 已删除新建草稿地图「${target.label}」`);
+    },
+    [engine, notify, selectMap]
+  );
 
   const handleCreateManualBackup = useCallback(
     async (name: string): Promise<GlobalBackupSnapshot> => {
@@ -1232,7 +1628,7 @@ export function App() {
       historyMapRef.current.clear();
 
       setEngine(restored.engine);
-      setManifest(restored.engine.manifest);
+      setManifest(mergePendingNewMapsIntoManifest(restored.engine.manifest, restored.restoredMaps));
       setConfigFlags(restored.configFlags);
       setItemConfigFlags(restored.itemConfigFlags);
       setCustomFiles(restored.customFiles);
@@ -2544,6 +2940,20 @@ export function App() {
             重做{historyUi.redoCount > 0 ? ` (${historyUi.redoCount})` : ''}
           </button>
 
+          {/* Global Search & Quick Cross-Map Dialogue Replace (Ctrl+K) */}
+          <button
+            className="btn btn-sm"
+            id="btn-open-global-search"
+            onClick={openGlobalSearchModal}
+            title="全局搜索 & 对话快改 (Ctrl+K)：跨全地图搜中文台词并原地快改/批量替换、搜地图/NPC/定点精灵/脚本标签/旗标/训练家/精灵/道具"
+            style={{
+              borderColor: 'hsla(198, 90%, 58%, 0.45)',
+              color: '#38bdf8',
+            }}
+          >
+            <Search size={14} /> 全局搜索
+          </button>
+
           {/* Art Studio: 4-Direction NPC & Gen 1-9 Pokémon Sprite Workshop */}
           <button
             className="btn btn-sm btn-amber"
@@ -2923,7 +3333,7 @@ export function App() {
               关闭
             </button>
           </div>
-          <div style={{ padding: 8, borderBottom: '1px solid var(--border-subtle)' }}>
+          <div style={{ padding: 8, borderBottom: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div style={{ position: 'relative' }}>
               <Search
                 size={13}
@@ -2937,6 +3347,18 @@ export function App() {
                 onChange={(e) => setMapSearch(e.target.value)}
               />
             </div>
+            <button
+              className="btn btn-sm btn-primary"
+              id="btn-open-create-map"
+              style={{ width: '100%', justifyContent: 'center' }}
+              onClick={() => {
+                setMobileMapDrawerOpen(false);
+                setShowCreateMapModal(true);
+              }}
+              title="新建空白地图（城镇/道路/室内/洞窟预设）或克隆现有地图，并可一键放双向传送门"
+            >
+              <Plus size={13} /> 新建 / 克隆地图
+            </button>
           </div>
 
           <div className="panel-body">
@@ -2955,6 +3377,7 @@ export function App() {
                 {grp.maps.map((m) => {
                   const k = `${m.group}:${m.num}`;
                   const isDirty = historyUi.dirtyKeys.includes(k);
+                  const isPendingNew = m.headerOffset < 0;
                   return (
                     <button
                       key={k}
@@ -2970,14 +3393,21 @@ export function App() {
                       >
                         {m.label}
                       </span>
-                      {isDirty && (
+                      {isPendingNew ? (
+                        <span
+                          className="badge"
+                          style={{ color: 'var(--accent-jade-bright)', borderColor: 'var(--accent-jade)' }}
+                        >
+                          新建
+                        </span>
+                      ) : isDirty ? (
                         <span
                           className="badge"
                           style={{ color: 'var(--accent-amber)', borderColor: 'var(--accent-amber)' }}
                         >
                           已改
                         </span>
-                      )}
+                      ) : null}
                     </button>
                   );
                 })}
@@ -3019,6 +3449,37 @@ export function App() {
           ) : layer === 'header' ? (
             <div className="panel-body" style={{ padding: 18, maxWidth: 780, margin: '0 auto', width: '100%' }}>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                {activeMap.isNewMap && (
+                  <div
+                    className="card-box"
+                    style={{
+                      borderColor: 'hsla(38, 92%, 56%, 0.55)',
+                      background: 'hsla(38, 92%, 56%, 0.08)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ fontSize: 12, lineHeight: 1.5, color: 'var(--text-primary)', flex: '1 1 260px' }}>
+                      <b style={{ color: 'var(--accent-amber)' }}>✨ 新建草稿地图（尚未云编译进底座 ROM）</b>
+                      <br />
+                      现在即可直接画地形、改 BGM、放 NPC/定点神兽、绑头像与写中文脚本；点击顶部
+                      <b>「源码合体」</b>完成云编译后，即可在实机模拟器里走进这张新地图！
+                      <span className="mono" style={{ display: 'block', fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                        {activeMap.id} · {activeMap.newMapMeta?.layoutId} · {activeMap.newMapMeta?.groupName}
+                      </span>
+                    </div>
+                    <button
+                      className="btn btn-sm"
+                      style={{ color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.45)' }}
+                      onClick={() => handleDeleteDraftNewMap(activeMap)}
+                    >
+                      <Trash2 size={12} /> 删除此新建草稿
+                    </button>
+                  </div>
+                )}
                 <div className="card-box">
                   <div style={{ fontWeight: 600, fontSize: 14 }}>
                     地图尺寸与边界块 ({activeMap.label})
@@ -3073,7 +3534,96 @@ export function App() {
                 </div>
 
                 <div className="card-box">
-                  <div style={{ fontWeight: 600, fontSize: 14 }}>环境天气、类型与地图连接</div>
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>环境音乐 (BGM)、天气、类型与地图连接</div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                      padding: '8px 10px',
+                      borderRadius: 7,
+                      background: 'var(--bg-elevated)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <label
+                        className="field-lbl"
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 5, margin: 0 }}
+                      >
+                        <Music size={12} style={{ color: 'var(--accent-jade-bright)' }} /> 背景音乐 (BGM)
+                      </label>
+                      <span
+                        className="mono"
+                        style={{ fontSize: 10.5, color: 'var(--accent-jade-bright)' }}
+                      >
+                        #{activeMap.music}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <input
+                        className="input"
+                        style={{ flex: '1 1 120px', minWidth: 0, fontSize: 12, padding: '4px 8px' }}
+                        placeholder="搜中文曲名或 MUS_（如 未白 / 琉璃 / 洞窟 / 真新镇）"
+                        value={bgmSearch}
+                        onChange={(e) => setBgmSearch(e.target.value)}
+                      />
+                      <select
+                        className="select"
+                        style={{ width: 96, fontSize: 11.5, padding: '4px 6px' }}
+                        value={bgmCategory}
+                        onChange={(e) => setBgmCategory(e.target.value as MusicCategory | 'all')}
+                        aria-label="筛选 BGM 分类"
+                      >
+                        {(Object.keys(MUSIC_CATEGORY_LABELS) as (MusicCategory | 'all')[]).map(
+                          (cat) => (
+                            <option key={cat} value={cat}>
+                              {MUSIC_CATEGORY_LABELS[cat]}
+                            </option>
+                          )
+                        )}
+                      </select>
+                    </div>
+                    <select
+                      className="select mono"
+                      id="select-map-header-bgm"
+                      value={activeMap.music}
+                      onChange={(e) => {
+                        const val = parseInt(e.target.value, 10);
+                        if (Number.isNaN(val)) return;
+                        const label = getMusicCnLabel(val, manifest);
+                        applyAtomicMutation(`修改地图 BGM 为 ${label}`, (d) => {
+                          if (d.nightMusic === d.music || d.nightMusic === 0) {
+                            d.nightMusic = val;
+                          }
+                          d.music = val;
+                        });
+                        notify(`🎵 地图 BGM 已设为：${label}`);
+                      }}
+                    >
+                      {!filteredMusicOptions.some((o) => o.id === activeMap.music) && (
+                        <option value={activeMap.music}>
+                          当前：{getMusicCnLabel(activeMap.music, manifest)}
+                        </option>
+                      )}
+                      {filteredMusicOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.cn} · {opt.macro}
+                        </option>
+                      ))}
+                    </select>
+                    <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                      💡 含丰缘 &amp; 火红叶绿经典曲库（共 {allMusicOptions.length} 首），实机模拟即时生效，推送源码同步写入 map.json。
+                    </div>
+                  </div>
                   <div className="field-grid-2">
                     <div>
                       <label className="field-lbl">天气 (Weather)</label>
@@ -4445,10 +4995,81 @@ export function App() {
         />
       )}
 
+      {globalSearchSnapshot && (
+        <GlobalSearchModal
+          manifest={manifest}
+          activeMapKey={activeMap.key}
+          modifiedMaps={globalSearchSnapshot.modifiedMaps}
+          decompScripts={globalSearchSnapshot.decompScripts}
+          speciesList={speciesList}
+          itemsList={effectiveItemsList}
+          trainersCatalog={trainersCatalog}
+          onJumpToMap={(group, num, opts) => {
+            selectMap(group, num);
+            if (opts && typeof opts.selectNpcIndex === 'number' && opts.selectNpcIndex >= 0) {
+              setLayer('events');
+              setSelectedEvent({ kind: 'npc', index: opts.selectNpcIndex });
+            }
+            setGlobalSearchSnapshot(null);
+          }}
+          onUpdateMapDialogue={handleUpdateMapDialogue}
+          onBatchUpdateMapDialogues={handleBatchUpdateMapDialogues}
+          onOpenSourceIde={(filePath, searchQuery) => {
+            setGlobalSearchSnapshot(null);
+            setSourceIdeLaunch({ filePath, searchQuery });
+          }}
+          onOpenWorkshop={(kind) => {
+            setGlobalSearchSnapshot(null);
+            if (kind === 'species') {
+              if (!speciesData || !movesAbilities) {
+                notify('精灵与招式数据库仍在加载中，请稍候 1 秒再试~');
+                return;
+              }
+              setShowSpeciesMoveModal(true);
+            } else if (kind === 'items') {
+              setShowItemWorkshopModal(true);
+            } else if (kind === 'trainers') {
+              if (!trainersCatalog || !movesAbilities) {
+                notify('训练家数据库仍在加载中，请稍候 1 秒再试~');
+                return;
+              }
+              setShowTrainerWorkshopModal(true);
+            }
+          }}
+          onNotify={notify}
+          onClose={() => setGlobalSearchSnapshot(null)}
+        />
+      )}
+
+      {showCreateMapModal && (
+        <CreateMapModal
+          engine={engine}
+          manifest={manifest}
+          activeMap={activeMap}
+          existingMapNames={manifest.groups.flatMap((g) => g.maps.map((m) => m.name))}
+          existingMapIds={manifest.groups.flatMap((g) => g.maps.map((m) => m.id))}
+          onCreateMap={handleCreateMap}
+          onClose={() => setShowCreateMapModal(false)}
+        />
+      )}
+
       {emulatorRomBytes && (
         <EmulatorModal
           patchedRomBytes={emulatorRomBytes}
           activeMapLabel={activeMap.label}
+          activeMapGroup={activeMap.group}
+          activeMapNum={activeMap.num}
+          debugFlags={{
+            DEBUG_OVERWORLD_MENU: configFlags.DEBUG_OVERWORLD_MENU ?? true,
+            DEBUG_BATTLE_MENU: configFlags.DEBUG_BATTLE_MENU ?? true,
+            DEBUG_POKEMON_SPRITE_VISUALIZER: configFlags.DEBUG_POKEMON_SPRITE_VISUALIZER ?? true,
+          }}
+          onToggleDebugFlag={(key, value) => {
+            setConfigFlags((prev) => ({ ...prev, [key]: value }));
+            notify(
+              `${value ? '✅ 已开启' : '🔒 已关闭'} ${key}（点击顶部「源码合体」云编译后生效）`
+            );
+          }}
           onNotify={notify}
           onClose={() => setEmulatorRomBytes(null)}
         />

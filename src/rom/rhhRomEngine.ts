@@ -1485,6 +1485,9 @@ export class RhhRomEngine {
    * (and reusing Studio-allocated blocks in-place on subsequent saves of the same map!).
    */
   public writeMapToRom(map: EditableMapState): void {
+    if (map.isNewMap || map.headerOffset < 0) {
+      return;
+    }
     const headerOff = map.headerOffset;
     const liveLayoutOff = ptrToOffset(this.dv.getUint32(headerOff, true), this.rom.length);
     let layoutOff = liveLayoutOff >= 0 ? liveLayoutOff : map.layoutOffset;

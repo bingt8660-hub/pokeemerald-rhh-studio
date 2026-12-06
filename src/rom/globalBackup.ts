@@ -30,6 +30,7 @@ import type {
   SpeciesEvolutionEntry,
   StudioConfigFlags,
   StudioItemConfigFlags,
+  StudioNewMapMeta,
   StudioUiThemePatch,
   TrainerCategory,
   TrainerPartyMon,
@@ -116,6 +117,8 @@ export interface SerializedBackupMap {
   secondaryTilesetDirty: boolean;
   secondaryTilesetName?: string;
   secondaryTileset?: SerializedDecodedTileset;
+  isNewMap?: boolean;
+  newMapMeta?: StudioNewMapMeta;
 }
 
 export interface SerializedEditableItemData {
@@ -1113,6 +1116,9 @@ export function createGlobalBackupSnapshot(args: CreateGlobalBackupArgs): Global
       secondaryTileset: includeSecondaryTileset
         ? serializeDecodedTileset(m.secondaryTileset)
         : undefined,
+      ...(m.isNewMap && m.newMapMeta
+        ? { isNewMap: true, newMapMeta: { ...m.newMapMeta } }
+        : {}),
     };
   });
 
@@ -1670,6 +1676,31 @@ function validateSerializedMap(raw: unknown, idx: number): SerializedBackupMap {
     secondaryTilesetDirty: Boolean(secondaryTileset) || asBoolean(raw.secondaryTilesetDirty, false),
     secondaryTilesetName,
     secondaryTileset,
+    ...(raw.isNewMap === true && isPlainObject(raw.newMapMeta)
+      ? {
+          isNewMap: true,
+          newMapMeta: {
+            layoutId: asString(raw.newMapMeta.layoutId, `新建地图「${label}」layoutId`).slice(0, 64),
+            groupName: asString(raw.newMapMeta.groupName, `新建地图「${label}」groupName`).slice(0, 64),
+            primaryTilesetName: asString(
+              raw.newMapMeta.primaryTilesetName,
+              `新建地图「${label}」primaryTilesetName`
+            ).slice(0, 64),
+            regionMapSection:
+              typeof raw.newMapMeta.regionMapSection === 'string' && raw.newMapMeta.regionMapSection.trim()
+                ? raw.newMapMeta.regionMapSection.trim().slice(0, 64)
+                : 'MAPSEC_LITTLEROOT_TOWN',
+            battleScene:
+              typeof raw.newMapMeta.battleScene === 'string' && raw.newMapMeta.battleScene.trim()
+                ? raw.newMapMeta.battleScene.trim().slice(0, 64)
+                : 'MAP_BATTLE_SCENE_NORMAL',
+            requiresFlash: asBoolean(raw.newMapMeta.requiresFlash, false),
+            ...(typeof raw.newMapMeta.sourceMapName === 'string' && raw.newMapMeta.sourceMapName.trim()
+              ? { sourceMapName: raw.newMapMeta.sourceMapName.trim().slice(0, 64) }
+              : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -1921,6 +1952,15 @@ function validateConfigFlags(raw: unknown): StudioConfigFlags {
       raw.FNPC_ENABLE_NPC_FOLLOWERS,
       DEFAULT_STUDIO_CONFIG_FLAGS.FNPC_ENABLE_NPC_FOLLOWERS
     ),
+    ...(typeof raw.DEBUG_OVERWORLD_MENU === 'boolean'
+      ? { DEBUG_OVERWORLD_MENU: raw.DEBUG_OVERWORLD_MENU }
+      : {}),
+    ...(typeof raw.DEBUG_BATTLE_MENU === 'boolean'
+      ? { DEBUG_BATTLE_MENU: raw.DEBUG_BATTLE_MENU }
+      : {}),
+    ...(typeof raw.DEBUG_POKEMON_SPRITE_VISUALIZER === 'boolean'
+      ? { DEBUG_POKEMON_SPRITE_VISUALIZER: raw.DEBUG_POKEMON_SPRITE_VISUALIZER }
+      : {}),
   };
 }
 
@@ -3205,7 +3245,85 @@ export function restoreGlobalBackupOntoBase(
       continue;
     }
     const manifestGroup = eng.manifest.groups.find((g) => g.index === sm.group);
-    const manifestMap = manifestGroup?.maps.find((m) => m.num === sm.num);
+    const manifestMap =
+      manifestGroup?.maps.find((m) => m.num === sm.num && (!sm.isNewMap || m.name === sm.name)) ??
+      (sm.isNewMap ? manifestGroup?.maps.find((m) => m.name === sm.name) : undefined);
+
+    if (sm.isNewMap && sm.newMapMeta && manifestGroup && !manifestMap) {
+      seenPreparedKeys.add(canonicalKey);
+      try {
+        const primaryEntry =
+          eng.manifest.tilesets.find((t) => t.name === sm.newMapMeta!.primaryTilesetName) ??
+          eng.manifest.tilesets.find((t) => t.name === 'gTileset_General') ??
+          eng.manifest.tilesets[0];
+        const secondaryEntry =
+          (sm.secondaryTilesetName
+            ? eng.manifest.tilesets.find((t) => t.name === sm.secondaryTilesetName)
+            : undefined) ??
+          eng.manifest.tilesets.find((t) => t.name === 'gTileset_Petalburg') ??
+          eng.manifest.tilesets[1] ??
+          primaryEntry;
+        if (!primaryEntry || !secondaryEntry) {
+          throw new Error('当前底座 ROM 清单缺少可用图块集');
+        }
+        const primaryTileset = eng.decodeTilesetAtOffset(
+          primaryEntry.offset,
+          false,
+          primaryEntry.name
+        );
+        const secondaryTileset = eng.decodeTilesetAtOffset(
+          secondaryEntry.offset,
+          false,
+          secondaryEntry.name
+        );
+        const syntheticBase: EditableMapState = {
+          key: canonicalKey,
+          group: sm.group,
+          num: sm.num,
+          id: sm.id,
+          name: sm.name,
+          label: sm.label,
+          headerOffset: -1,
+          layoutOffset: -1,
+          width: sm.width,
+          height: sm.height,
+          borderWidth: sm.borderWidth,
+          borderHeight: sm.borderHeight,
+          isFrlg: false,
+          music: sm.music,
+          weather: sm.weather,
+          mapType: sm.mapType,
+          regionMapSectionId: sm.regionMapSectionId,
+          floorNumber: sm.floorNumber,
+          nightMusic: sm.nightMusic,
+          flagsByte: sm.flagsByte,
+          battleType: sm.battleType,
+          mapScriptsPtr: 0,
+          blockdata: new Uint16Array(sm.width * sm.height),
+          border: new Uint16Array(sm.borderWidth * sm.borderHeight),
+          primaryTileset,
+          secondaryTileset,
+          secondaryTilesetDirty: false,
+          objectEvents: [],
+          warps: [],
+          coordEvents: [],
+          bgEvents: [],
+          connections: [],
+          scriptsInc: sm.scriptsInc ?? `${sm.name}_MapScripts::\n\t.byte 0\n`,
+          scriptsDirty: true,
+          wildEncounters: null,
+          wildEncountersDirty: false,
+          isNewMap: true,
+          newMapMeta: { ...sm.newMapMeta },
+        };
+        preparedMaps.push({ sm, baseMap: syntheticBase });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`恢复新建地图「${sm.label || sm.name} (${canonicalKey})」失败：${msg}`);
+      }
+      continue;
+    }
+
     if (!manifestGroup || !manifestMap) {
       warnings.push(
         `跳过越界或不存在的地图「${sm.label || sm.name} (${canonicalKey})」：当前底座 ROM 清单中无此地图`
@@ -3214,7 +3332,7 @@ export function restoreGlobalBackupOntoBase(
     }
     seenPreparedKeys.add(canonicalKey);
     try {
-      const rawBaseMap = eng.readMap(sm.group, sm.num);
+      const rawBaseMap = eng.readMap(sm.group, manifestMap.num);
       const baseMap = attachMeta(rawBaseMap, decompScripts?.[rawBaseMap.name]);
       preparedMaps.push({ sm, baseMap });
     } catch (err: unknown) {
@@ -3393,6 +3511,9 @@ export function restoreGlobalBackupOntoBase(
           ? cloneWildEncounters(sm.wildEncounters)
           : (baseMap.wildEncounters ?? cloneWildEncounters(sm.wildEncounters)),
         wildEncountersDirty: Boolean(sm.wildEncountersDirty),
+        ...(baseMap.isNewMap && baseMap.newMapMeta
+          ? { isNewMap: true, newMapMeta: { ...baseMap.newMapMeta } }
+          : {}),
       };
 
       eng.writeMapToRom(restoredMap);

@@ -491,6 +491,8 @@ export interface EmulatorStateSlotRecord {
   bytes: Uint8Array;
   updatedAt: number;
   mapLabel?: string;
+  thumbnailDataUrl?: string;
+  note?: string;
 }
 
 function toIndependentUint8Array(raw: unknown): Uint8Array | null {
@@ -592,9 +594,17 @@ export async function clearEmulatorSramFromDb(): Promise<void> {
 export async function saveEmulatorStateSlotToDb(
   slot: number,
   bytes: Uint8Array,
-  mapLabel?: string
+  mapLabel?: string,
+  thumbnailDataUrl?: string,
+  note?: string
 ): Promise<void> {
   const copy = new Uint8Array(bytes);
+  const cleanThumb =
+    typeof thumbnailDataUrl === 'string' && thumbnailDataUrl.startsWith('data:image/')
+      ? thumbnailDataUrl.slice(0, 64 * 1024)
+      : undefined;
+  const cleanNote =
+    typeof note === 'string' && note.trim().length > 0 ? note.trim().slice(0, 48) : undefined;
   const db = await openIdb();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -607,12 +617,45 @@ export async function saveEmulatorStateSlotToDb(
           updatedAt: Date.now(),
           size: copy.byteLength,
           mapLabel,
+          thumbnailDataUrl: cleanThumb,
+          note: cleanNote,
         },
         getEmulatorStateSlotKey(slot)
       );
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(formatIdbError(tx.error, `保存即时存档槽 #${slot} 失败`));
       tx.onabort = () => reject(formatIdbError(tx.error, `保存即时存档槽 #${slot} 事务已中止`));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function updateEmulatorStateSlotNoteInDb(
+  slot: number,
+  note: string
+): Promise<boolean> {
+  const cleanNote = note.trim().slice(0, 48);
+  const db = await openIdb();
+  try {
+    return await new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const store = tx.objectStore(STORE_NAME);
+      const key = getEmulatorStateSlotKey(slot);
+      const req = store.get(key);
+      let updated = false;
+      req.onsuccess = () => {
+        const raw = req.result;
+        if (!raw || typeof raw !== 'object') return;
+        const rec = { ...(raw as Record<string, unknown>) };
+        if (cleanNote) rec.note = cleanNote;
+        else delete rec.note;
+        store.put(rec, key);
+        updated = true;
+      };
+      tx.oncomplete = () => resolve(updated);
+      tx.onerror = () => reject(formatIdbError(tx.error, `更新即时存档槽 #${slot} 备注失败`));
+      tx.onabort = () => reject(formatIdbError(tx.error, `更新即时存档槽 #${slot} 备注事务已中止`));
     });
   } finally {
     db.close();
@@ -638,6 +681,8 @@ export async function loadEmulatorStateSlotFromDb(
         bytes?: unknown;
         updatedAt?: unknown;
         mapLabel?: unknown;
+        thumbnailDataUrl?: unknown;
+        note?: unknown;
       };
       const bytes = toIndependentUint8Array(rec.bytes);
       if (!bytes) return null;
@@ -646,6 +691,11 @@ export async function loadEmulatorStateSlotFromDb(
         bytes,
         updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : Date.now(),
         mapLabel: typeof rec.mapLabel === 'string' ? rec.mapLabel : undefined,
+        thumbnailDataUrl:
+          typeof rec.thumbnailDataUrl === 'string' && rec.thumbnailDataUrl.startsWith('data:image/')
+            ? rec.thumbnailDataUrl
+            : undefined,
+        note: typeof rec.note === 'string' ? rec.note : undefined,
       };
     } finally {
       db.close();
